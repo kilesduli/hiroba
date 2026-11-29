@@ -193,11 +193,12 @@ class StatusNotifierTray:
 
     MENU_TOGGLE = 1
     MENU_SEP_1 = 2
-    MENU_OCR_SCREEN = 3
-    MENU_OCR_CLIP = 4
-    MENU_SETTINGS = 5
-    MENU_SEP_2 = 6
-    MENU_QUIT = 7
+    MENU_CLIP_TEXT = 3
+    MENU_OCR_SCREEN = 4
+    MENU_OCR_CLIP = 5
+    MENU_SETTINGS = 6
+    MENU_SEP_2 = 7
+    MENU_QUIT = 8
 
     def __init__(
         self,
@@ -206,6 +207,7 @@ class StatusNotifierTray:
         title: str = "Hiroba",
         tooltip: str = "Hiroba · Anki Lapis 制卡（点击显示/隐藏）",
         on_toggle: Callable[[], None] | None = None,
+        on_clipboard_text: Callable[[], None] | None = None,
         on_screenshot_ocr: Callable[[], None] | None = None,
         on_clipboard_ocr: Callable[[], None] | None = None,
         on_settings: Callable[[], None] | None = None,
@@ -218,6 +220,7 @@ class StatusNotifierTray:
         self.title = title
         self.tooltip = tooltip
         self._on_toggle = on_toggle
+        self._on_clipboard_text = on_clipboard_text
         self._on_screenshot_ocr = on_screenshot_ocr
         self._on_clipboard_ocr = on_clipboard_ocr
         self._on_settings = on_settings
@@ -401,6 +404,11 @@ class StatusNotifierTray:
                 "type": GLib.Variant("s", "separator"),
                 "visible": GLib.Variant("b", True),
             },
+            self.MENU_CLIP_TEXT: {
+                "label": GLib.Variant("s", "剪贴板文本取词"),
+                "enabled": GLib.Variant("b", True),
+                "visible": GLib.Variant("b", True),
+            },
             self.MENU_OCR_SCREEN: {
                 "label": GLib.Variant("s", "截图 OCR 取词"),
                 "enabled": GLib.Variant("b", True),
@@ -459,6 +467,7 @@ class StatusNotifierTray:
     def _dispatch_menu_click(self, item_id: int) -> None:
         cb_map: dict[int, Callable[[], None] | None] = {
             self.MENU_TOGGLE: self._on_toggle,
+            self.MENU_CLIP_TEXT: self._on_clipboard_text,
             self.MENU_OCR_SCREEN: self._on_screenshot_ocr,
             self.MENU_OCR_CLIP: self._on_clipboard_ocr,
             self.MENU_SETTINGS: self._on_settings,

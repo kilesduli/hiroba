@@ -52,6 +52,7 @@ class BridgeServer:
         on_capture: Callable[[CapturePayload], None] | None = None,
         on_quick_add: Callable[[CapturePayload], dict[str, Any]] | None = None,
         lookup_prefix_fn: Callable[[str, int], LookupResult] | None = None,
+        on_action: Callable[[str], bool] | None = None,
     ) -> None:
         self.host = host
         self._requested_port = int(port)
@@ -59,6 +60,7 @@ class BridgeServer:
         self.lookup_prefix_fn = lookup_prefix_fn
         self.on_capture = on_capture
         self.on_quick_add = on_quick_add
+        self.on_action = on_action
 
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -278,6 +280,40 @@ class BridgeServer:
                         self._send_json(HTTPStatus.OK, response_body)
                     except Exception as exc:
                         logger.exception("Bridge /api/quick-add error")
+                        self._send_json(
+                            HTTPStatus.INTERNAL_SERVER_ERROR,
+                            {"ok": False, "error": str(exc)},
+                        )
+                    return
+
+                if path == "/api/action":
+                    data = self._read_json_body()
+                    if data is None:
+                        return
+                    action = str(data.get("action", "") or "").strip()
+                    if not action:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"ok": False, "error": "Missing required 'action' field."},
+                        )
+                        return
+                    if bridge.on_action is None:
+                        self._send_json(
+                            HTTPStatus.NOT_IMPLEMENTED,
+                            {"ok": False, "error": "Action handler is not configured."},
+                        )
+                        return
+                    try:
+                        handled = bool(bridge.on_action(action))
+                        if not handled:
+                            self._send_json(
+                                HTTPStatus.BAD_REQUEST,
+                                {"ok": False, "error": f"Unknown action: {action}"},
+                            )
+                            return
+                        self._send_json(HTTPStatus.OK, {"ok": True, "action": action})
+                    except Exception as exc:
+                        logger.exception("Bridge /api/action error")
                         self._send_json(
                             HTTPStatus.INTERNAL_SERVER_ERROR,
                             {"ok": False, "error": str(exc)},

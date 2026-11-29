@@ -359,3 +359,51 @@ def get_clipboard_image(output_path: Path | None = None) -> Path | None:
                 return saved
 
     return None
+
+
+def get_clipboard_text() -> str | None:
+    """Read plain text from the Wayland (wl-paste) or X11 (xclip) clipboard."""
+    is_wayland = bool(
+        os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    )
+
+    def _try_wl_paste() -> str | None:
+        wl_paste = shutil.which("wl-paste")
+        if not wl_paste:
+            return None
+        for extra in (["--no-newline", "--type", "text/plain;charset=utf-8"], ["--no-newline"]):
+            res = subprocess.run(
+                [wl_paste, *extra],
+                capture_output=True,
+                check=False,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout:
+                txt = res.stdout.decode("utf-8", errors="replace").strip()
+                if txt:
+                    return txt
+        return None
+
+    def _try_xclip() -> str | None:
+        xclip = shutil.which("xclip")
+        if not xclip:
+            return None
+        res = subprocess.run(
+            [xclip, "-selection", "clipboard", "-o"],
+            capture_output=True,
+            check=False,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout:
+            txt = res.stdout.decode("utf-8", errors="replace").strip()
+            if txt:
+                return txt
+        return None
+
+    try:
+        if is_wayland:
+            return _try_wl_paste() or _try_xclip()
+        return _try_xclip() or _try_wl_paste()
+    except Exception:
+        return None

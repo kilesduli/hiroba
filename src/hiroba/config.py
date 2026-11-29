@@ -68,6 +68,21 @@ class AppConfig:
     # Dictionary scan directories (path-mounted MDX folders)
     mdx_folders: list[str] = field(default_factory=list)
 
+    # In-window keyboard shortcuts (GTK accelerator format)
+    shortcut_clear: str = "<Alt>r"
+    shortcut_add_note: str = "<Control>Return"
+    shortcut_focus_expr: str = "<Control>l"
+    shortcut_llm_analyze: str = "<Control><Shift>a"
+    shortcut_ocr_screenshot: str = "<Control><Shift>s"
+    shortcut_ocr_clipboard: str = "<Control><Shift>v"
+    shortcut_clipboard_text: str = "<Alt>c"
+
+    # System-wide global shortcuts (synced to GNOME custom keybindings)
+    global_shortcut_clipboard_text: str = "<Alt><Shift>c"
+    global_shortcut_ocr_screenshot: str = "<Alt><Shift>s"
+    global_shortcut_ocr_clipboard: str = "<Alt><Shift>v"
+    global_shortcut_toggle_window: str = "<Alt><Shift>h"
+
     # UI & Background Resident Tray
     window_width: int = 460
     window_height: int = 640

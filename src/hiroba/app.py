@@ -36,6 +36,7 @@ class HirobaApplication(Adw.Application):
         services: UIServices | None = None,
         application_id: str = "io.github.hiroba.App",
         start_minimized: bool = False,
+        initial_action: str | None = None,
     ) -> None:
         super().__init__(
             application_id=application_id,
@@ -46,6 +47,7 @@ class HirobaApplication(Adw.Application):
         self.main_window: MainWindow | None = None
         self.tray: Any | None = None
         self._start_minimized = bool(start_minimized)
+        self._initial_action = (initial_action or "").strip() or None
         self._initial_activate_done = False
         self._holding = False
         self._force_quit = False
@@ -53,8 +55,49 @@ class HirobaApplication(Adw.Application):
         self._bridge_port: int = self.config.bridge_port
         self._bridge_enabled: bool = self.config.bridge_enabled
 
+        self._register_app_actions()
         self.connect("activate", self._on_activate)
         self.connect("shutdown", self._on_shutdown)
+
+    def _register_app_actions(self) -> None:
+        """Register Gio.SimpleActions callable remotely via D-Bus or global hotkeys."""
+        action_names = (
+            "toggle-window",
+            "clipboard-text",
+            "ocr-screenshot",
+            "ocr-clipboard",
+            "open-settings",
+            "quit",
+        )
+        for name in action_names:
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", lambda _a, _p, n=name: self.trigger_action(n))
+            self.add_action(act)
+
+    def trigger_action(self, action_name: str) -> bool:
+        """Execute a named global/remote action on the GTK main thread."""
+        name = (action_name or "").strip().lower()
+        if name == "toggle-window":
+            self.toggle_window()
+            return True
+        if name == "clipboard-text":
+            self.show_window()
+            if self.main_window is not None:
+                self.main_window.trigger_clipboard_text_capture()
+            return True
+        if name == "ocr-screenshot":
+            self._tray_screenshot_ocr()
+            return True
+        if name == "ocr-clipboard":
+            self._tray_clipboard_ocr()
+            return True
+        if name == "open-settings":
+            self._tray_open_settings()
+            return True
+        if name == "quit":
+            self.quit_app()
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Service Initialization & Reconfiguration
@@ -151,6 +194,7 @@ class HirobaApplication(Adw.Application):
                 lookup_prefix_fn=self._bridge_lookup_prefix,
                 on_capture=self._bridge_on_capture,
                 on_quick_add=self._bridge_on_quick_add,
+                on_action=self._bridge_on_action,
             )
             bridge.start()
             self.services.bridge = bridge
@@ -190,6 +234,7 @@ class HirobaApplication(Adw.Application):
                     title="Hiroba",
                     tooltip="Hiroba · Anki Lapis 制卡（点击显示/隐藏）",
                     on_toggle=self.toggle_window,
+                    on_clipboard_text=lambda: self.trigger_action("clipboard-text"),
                     on_screenshot_ocr=self._tray_screenshot_ocr,
                     on_clipboard_ocr=self._tray_clipboard_ocr,
                     on_settings=self._tray_open_settings,
@@ -297,6 +342,14 @@ class HirobaApplication(Adw.Application):
     def _bridge_on_capture(self, payload: CapturePayload) -> None:
         GLib.idle_add(self._handle_capture_on_main_thread, payload)
 
+    def _bridge_on_action(self, action_name: str) -> bool:
+        valid = {"toggle-window", "clipboard-text", "ocr-screenshot", "ocr-clipboard", "open-settings", "quit"}
+        name = (action_name or "").strip().lower()
+        if name not in valid:
+            return False
+        GLib.idle_add(lambda n=name: (self.trigger_action(n), False)[1])
+        return True
+
     def _handle_capture_on_main_thread(self, payload: CapturePayload) -> bool:
         if self.main_window is None:
             self._on_activate(self)
@@ -379,11 +432,18 @@ class HirobaApplication(Adw.Application):
     def _on_activate(self, _app: Adw.Application) -> None:
         win = self._ensure_main_window()
         self._sync_tray_and_hold()
-        if not self._initial_activate_done and self._start_minimized and self.config.minimize_to_tray:
-            self._initial_activate_done = True
+        first = not self._initial_activate_done
+        self._initial_activate_done = True
+
+        if first and self._initial_action:
+            act = self._initial_action
+            self._initial_action = None
+            GLib.idle_add(lambda n=act: (self.trigger_action(n), False)[1])
+            return
+
+        if first and self._start_minimized and self.config.minimize_to_tray:
             win.set_visible(False)
             return
-        self._initial_activate_done = True
         win.set_visible(True)
         win.present()
 

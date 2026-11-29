@@ -5,6 +5,7 @@ from hiroba.ocr.screenshot import (
     ScreenshotError,
     capture_area_screenshot,
     get_clipboard_image,
+    get_clipboard_text,
 )
 
 __all__ = [
@@ -12,5 +13,6 @@ __all__ = [
     "capture_area_screenshot",
     "detect_available_backends",
     "get_clipboard_image",
+    "get_clipboard_text",
     "run_ocr",
 ]

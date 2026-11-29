@@ -584,24 +584,64 @@ class MainWindow(Adw.ApplicationWindow):
         self.toolbar_view.add_bottom_bar(bar)
 
     def _setup_shortcuts(self) -> None:
+        self._shortcut_controller: Gtk.ShortcutController | None = None
+        self.reload_shortcuts()
+
+    def reload_shortcuts(self) -> None:
+        """Bind or rebind in-window keyboard shortcuts from self.config."""
+        from hiroba.hotkeys import format_accel_human
+
+        if self._shortcut_controller is not None:
+            self.remove_controller(self._shortcut_controller)
+            self._shortcut_controller = None
+
         controller = Gtk.ShortcutController()
         controller.set_scope(Gtk.ShortcutScope.MANAGED)
 
-        shortcuts = [
-            ("<Control>Return", lambda *_: self.trigger_add_to_anki()),
-            ("<Control>KP_Enter", lambda *_: self.trigger_add_to_anki()),
-            ("<Control>l", lambda *_: self.focus_expression()),
-            ("<Control><Shift>a", lambda *_: self.trigger_llm_analyze()),
-            ("<Control><Shift>s", lambda *_: self.trigger_screenshot_ocr()),
-            ("<Control><Shift>v", lambda *_: self.trigger_clipboard_ocr()),
-            ("<Control>q", lambda *_: self._trigger_quit()),
+        def _clear_with_toast() -> None:
+            self.clear_fields()
+            self.show_toast("已清空当前卡片")
+
+        bindings: list[tuple[str, Callable[[], Any]]] = [
+            (self.config.shortcut_clear, _clear_with_toast),
+            (self.config.shortcut_add_note, self.trigger_add_to_anki),
+            ("<Control>KP_Enter", self.trigger_add_to_anki),
+            (self.config.shortcut_focus_expr, self.focus_expression),
+            (self.config.shortcut_llm_analyze, self.trigger_llm_analyze),
+            (self.config.shortcut_ocr_screenshot, self.trigger_screenshot_ocr),
+            (self.config.shortcut_ocr_clipboard, self.trigger_clipboard_ocr),
+            (self.config.shortcut_clipboard_text, self.trigger_clipboard_text_capture),
+            ("<Control>q", self._trigger_quit),
         ]
-        for accel, callback in shortcuts:
-            trigger = Gtk.ShortcutTrigger.parse_string(accel)
+        for accel, callback in bindings:
+            raw = (accel or "").strip()
+            if not raw:
+                continue
+            trigger = Gtk.ShortcutTrigger.parse_string(raw)
+            if trigger is None:
+                continue
             action = Gtk.CallbackAction.new(lambda _w, _a, cb=callback: (cb(), True)[1])
             controller.add_shortcut(Gtk.Shortcut.new(trigger, action))
 
+        self._shortcut_controller = controller
         self.add_controller(controller)
+
+        # Keep button tooltips synchronized with current shortcuts
+        clear_hint = format_accel_human(self.config.shortcut_clear)
+        add_hint = format_accel_human(self.config.shortcut_add_note)
+        llm_hint = format_accel_human(self.config.shortcut_llm_analyze)
+        ocr_s_hint = format_accel_human(self.config.shortcut_ocr_screenshot)
+        ocr_c_hint = format_accel_human(self.config.shortcut_ocr_clipboard)
+        if hasattr(self, "clear_btn"):
+            self.clear_btn.set_tooltip_text(f"清空所有字段 ({clear_hint})")
+        if hasattr(self, "add_btn"):
+            self.add_btn.set_tooltip_text(f"添加到 Anki ({add_hint})")
+        if hasattr(self, "ai_btn"):
+            self.ai_btn.set_tooltip_text(f"使用 LLM 补全读音与释义 ({llm_hint})")
+        if hasattr(self, "screenshot_ocr_btn"):
+            self.screenshot_ocr_btn.set_tooltip_text(f"区域截图 OCR 取词/取句 ({ocr_s_hint})")
+        if hasattr(self, "clipboard_ocr_btn"):
+            self.clipboard_ocr_btn.set_tooltip_text(f"剪贴板图片 OCR ({ocr_c_hint})")
 
     def _apply_initial_config(self) -> None:
         try:
@@ -1434,6 +1474,34 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services.run_async(_work, _ok, _err)
 
+    def trigger_clipboard_text_capture(self) -> None:
+        """Read text from the system clipboard, populate Hiroba, and auto-lookup."""
+        self._set_busy(True, "正在读取剪贴板文本...")
+
+        def _work() -> str | None:
+            return self.services.clipboard_text_fn()
+
+        def _ok(text: str | None) -> None:
+            self._set_busy(False)
+            cleaned = (text or "").strip()
+            if not cleaned:
+                self.show_toast("剪贴板中没有文本")
+                return
+            is_sent = len(cleaned) >= 14 or any(p in cleaned for p in ("。", "！", "？", "\n"))
+            payload = CapturePayload(
+                expression=cleaned,
+                sentence=cleaned if is_sent else "",
+                is_sentence=is_sent,
+            )
+            self.apply_capture_payload(payload, auto_lookup=True)
+            self.show_toast(f"已从剪贴板取词: {cleaned[:18]}")
+
+        def _err(exc: Exception) -> None:
+            self._set_busy(False, "剪贴板取词失败")
+            self.show_toast(f"剪贴板取词失败: {exc}")
+
+        self.services.run_async(_work, _ok, _err)
+
     def trigger_add_to_anki(self) -> None:
         draft = self.build_note_draft()
         if not draft.expression and draft.sentence and draft.card_type == CardType.SENTENCE:
@@ -1485,6 +1553,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_selected_deck(self.config.default_deck)
         self.tags_entry.set_text(" ".join(self.config.default_tags or ["hiroba"]))
         self.picture_attach_check.set_active(bool(self.config.ocr_attach_screenshot))
+        self.reload_shortcuts()
         if self.services.on_config_changed is not None:
             self.services.on_config_changed(self.config)
         self.refresh_anki_status()

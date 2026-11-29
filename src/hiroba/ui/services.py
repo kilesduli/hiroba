@@ -229,6 +229,12 @@ def default_clipboard_image() -> Path | None:
     return get_clipboard_image()
 
 
+def default_clipboard_text() -> str | None:
+    from hiroba.ocr import get_clipboard_text
+
+    return get_clipboard_text()
+
+
 def default_run_ocr(image_path: Path | str, config: AppConfig, backend: str | None = None) -> Any:
     from hiroba.ocr import run_ocr
 
@@ -248,6 +254,7 @@ class UIServices:
     bridge: Any | None = None
     ocr_capture_fn: Callable[[], Path] = default_capture_screenshot
     ocr_clipboard_fn: Callable[[], Path | None] = default_clipboard_image
+    clipboard_text_fn: Callable[[], str | None] = default_clipboard_text
     ocr_run_fn: Callable[[Path | str, AppConfig, str | None], Any] = default_run_ocr
     ocr_detect_fn: Callable[[AppConfig], list[dict[str, Any]]] = default_detect_ocr_backends
     on_config_changed: Callable[[AppConfig], None] | None = None

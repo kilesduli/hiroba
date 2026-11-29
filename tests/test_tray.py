@@ -158,9 +158,10 @@ class TestStatusNotifierTray(unittest.TestCase):
             self.assertGreaterEqual(out["revision"], 1)
             root_id, _root_props, children = out["root"]
             self.assertEqual(root_id, 0)
-            self.assertEqual(len(children), 7)
+            self.assertEqual(len(children), 8)
             labels = [c[1].get("label") for c in children if "label" in c[1]]
             self.assertIn("显示 / 隐藏 Hiroba", labels)
+            self.assertIn("剪贴板文本取词", labels)
             self.assertIn("退出 Hiroba", labels)
             self.assertIn("toggle", events)
             self.assertIn("quit", events)

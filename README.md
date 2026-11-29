@@ -50,15 +50,29 @@ hiroba
 
 详细说明见 [browser-extension/README.md](browser-extension/README.md)。
 
-## 快捷键
+## 快捷键（均可在「设置 → 快捷键」自定义）
+
+### 窗口内快捷键
 
 | 快捷键 | 功能 |
 | :--- | :--- |
+| `Alt + R` | 一键清空当前卡片表单 |
+| `Alt + C` | 从剪贴板文本取词并查词 |
 | `Ctrl + Enter` | 添加当前卡片到 Anki |
 | `Ctrl + L` | 聚焦词条输入框 |
 | `Ctrl + Shift + A` | 调用 LLM AI 补全读音与释义 |
 | `Ctrl + Shift + S` | 区域截图 OCR 取词/取句 |
 | `Ctrl + Shift + V` | 从剪贴板图片 OCR |
+| `Ctrl + Q` | 彻底退出 Hiroba |
+
+### 全局快捷键（后台常驻生效，可在设置页一键同步到 GNOME）
+
+| 默认快捷键 | 功能 |
+| :--- | :--- |
+| `Alt + Shift + C` | 全局剪贴板文本取词（自动呼出窗口并查词） |
+| `Alt + Shift + S` | 全局区域截图 OCR 取词 |
+| `Alt + Shift + V` | 全局剪贴板图片 OCR |
+| `Alt + Shift + H` | 全局显示 / 隐藏 Hiroba 窗口 |
 
 ## 运行测试
 
