@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lapis Miner Companion — 设置</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #cbd5e1;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok-bg: #dcfce7;
+      --ok-fg: #15803d;
+      --err-bg: #fee2e2;
+      --err-fg: #b91c1c;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --surface: #1e293b;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --border: #334155;
+        --accent: #3b82f6;
+        --accent-hover: #2563eb;
+        --ok-bg: rgba(34, 197, 94, 0.2);
+        --ok-fg: #86efac;
+        --err-bg: rgba(239, 68, 68, 0.22);
+        --err-fg: #fca5a5;
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 28px 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", "Noto Sans CJK SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .container {
+      max-width: 580px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 26px;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    .title-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .title-row h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+    }
+
+    .title-row p {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .field {
+      margin-bottom: 18px;
+    }
+
+    .field label.field-label {
+      display: block;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .help {
+      margin: 4px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+    }
+
+    input[type="url"],
+    input[type="text"],
+    input[type="number"],
+    select {
+      width: 100%;
+      padding: 8px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13.5px;
+      font-family: inherit;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: pointer;
+    }
+
+    .checkbox-row input {
+      margin-top: 3px;
+      width: 16px;
+      height: 16px;
+    }
+
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 22px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    .btn {
+      appearance: none;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      white-space: nowrap;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .banner {
+      margin-top: 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .banner.ok {
+      background: var(--ok-bg);
+      color: var(--ok-fg);
+    }
+
+    .banner.err {
+      background: var(--err-bg);
+      color: var(--err-fg);
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <div class="title-row">
+      <img src="icons/icon48.png" alt="" width="36" height="36">
+      <div>
+        <h1>Lapis Miner Companion 设置</h1>
+        <p>配置本地桌面桥接地址、悬停取词按键与划词制卡行为</p>
+      </div>
+    </div>
+
+    <form id="options-form">
+      <div class="field">
+        <label class="field-label" for="bridge-url">本地桥接地址 (Bridge URL)</label>
+        <div class="row">
+          <input id="bridge-url" type="url" placeholder="http://127.0.0.1:18765" required>
+          <button type="button" id="test-btn" class="btn btn-secondary">测试连接</button>
+        </div>
+        <p class="help">需与 Lapis Miner 桌面端设置的本地 HTTP Bridge 端口一致（默认 http://127.0.0.1:18765）。</p>
+        <div id="test-status" class="banner" hidden></div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="hover-modifier">鼠标悬停取词修饰键</label>
+        <select id="hover-modifier">
+          <option value="shift">Shift（推荐：按住 Shift 移动鼠标取词）</option>
+          <option value="alt">Alt（按住 Alt 移动鼠标取词）</option>
+          <option value="ctrl">Ctrl（按住 Ctrl 移动鼠标取词）</option>
+          <option value="always">无修饰键（直接悬停即取词）</option>
+          <option value="off">关闭（禁用悬停取词，仅使用划词或右键）</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="scan-length">悬停最大扫描字符数</label>
+        <input id="scan-length" type="number" min="6" max="64" step="1" value="24">
+        <p class="help">悬停取词时从光标起向右截取的最大长度（默认 24）。</p>
+      </div>
+
+      <div class="field">
+        <label class="checkbox-row">
+          <input type="checkbox" id="enable-selection-pill" checked>
+          <span>
+            <strong>启用划词浮动按钮 (+ Lapis 制卡 / 查词)</strong>
+            <div class="help">在网页上拖动选中复合词（如「中国人」）或整句时，在选区旁显示一键制卡按钮。</div>
+          </span>
+        </label>
+      </div>
+
+      <div class="field">
+        <label class="checkbox-row">
+          <input type="checkbox" id="auto-close-capture" checked>
+          <span>
+            <strong>发送制卡后自动关闭悬浮弹窗</strong>
+            <div class="help">点击「发送到 Lapis 制卡」或「整句制卡」成功后自动收起弹窗。</div>
+          </span>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button type="submit" class="btn btn-primary">保存设置</button>
+        <button type="button" id="reset-btn" class="btn btn-secondary">恢复默认</button>
+      </div>
+
+      <div id="save-status" class="banner" hidden></div>
+    </form>
+  </main>
+
+  <script src="text_scanner.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

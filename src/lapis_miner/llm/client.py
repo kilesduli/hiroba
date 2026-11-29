@@ -1,0 +1,336 @@
+"""OpenAI-compatible LLM client for Japanese expression analysis and Vision OCR."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+from PIL import Image
+
+from lapis_miner.config import AppConfig
+from lapis_miner.models import LLMAnalysisResult
+
+
+class LLMError(Exception):
+    """Raised when an LLM API call fails or returns an unusable response."""
+
+
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json|text|markdown)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+_MAX_IMAGE_EDGE = 2048
+
+
+def _is_local_url(url: str) -> bool:
+    """Return True if ``url`` points to a local loopback host."""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+
+
+def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
+    """Robustly extract a JSON object from LLM output (stripping think tags / fences)."""
+    cleaned = _THINK_TAG_RE.sub("", raw_text).strip()
+    if not cleaned:
+        return None
+
+    candidates: list[str] = [cleaned]
+
+    # Prefer fenced blocks if present
+    for match in _CODE_FENCE_RE.finditer(cleaned):
+        inner = match.group(1).strip()
+        if inner:
+            candidates.insert(0, inner)
+
+    # Also try slicing from the outermost '{' to '}'
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidates.append(cleaned[start : end + 1])
+
+    for candidate in candidates:
+        for attempt in (candidate, _TRAILING_COMMA_RE.sub(r"\1", candidate)):
+            try:
+                parsed = json.loads(attempt)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+
+    return None
+
+
+def _coerce_str(value: Any) -> str:
+    """Safely convert a parsed JSON value into a trimmed string."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return "\n".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip()
+
+
+def _encode_image_to_data_uri(image_path: Path, max_edge: int = _MAX_IMAGE_EDGE) -> str:
+    """Load an image, resize down if huge, and return a base64 data URI."""
+    if not image_path.is_file():
+        raise LLMError(f"Image file not found: {image_path}")
+
+    try:
+        with Image.open(image_path) as img:
+            width, height = img.size
+            needs_resize = max(width, height) > max_edge
+            if needs_resize:
+                img = img.copy()
+                img.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
+            # Keep lossless PNG for crisp Japanese text; convert exotic modes cleanly.
+            if img.mode not in {"RGB", "RGBA", "L"}:
+                img = img.convert("RGB")
+            img.save(buf, format="PNG", optimize=True)
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
+    except LLMError:
+        raise
+    except Exception as exc:
+        raise LLMError(f"Failed to read or encode image {image_path}: {exc}") from exc
+
+
+class LLMClient:
+    """OpenAI-compatible Chat & Vision API client."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+
+    @property
+    def chat_completions_url(self) -> str:
+        base = self.config.llm_base_url.strip().rstrip("/")
+        if not base:
+            raise LLMError("LLM base URL is not configured.")
+        if base.endswith("/chat/completions"):
+            return base
+        return f"{base}/chat/completions"
+
+    def _build_headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        api_key = self.config.llm_api_key.strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        elif not _is_local_url(self.config.llm_base_url):
+            raise LLMError(
+                "LLM API key is required for non-local endpoints. "
+                "Please set llm_api_key in Settings."
+            )
+        return headers
+
+    def _chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        """Send a chat completion request and return the assistant message content."""
+        target_model = (model or self.config.llm_model).strip()
+        if not target_model:
+            raise LLMError("LLM model name is not configured.")
+
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": (
+                self.config.llm_temperature if temperature is None else temperature
+            ),
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        try:
+            response = requests.post(
+                self.chat_completions_url,
+                headers=self._build_headers(),
+                json=payload,
+                timeout=self.config.llm_timeout,
+            )
+        except requests.RequestException as exc:
+            raise LLMError(f"LLM request failed: {exc}") from exc
+
+        if response.status_code >= 400:
+            detail = response.text.strip()[:300]
+            try:
+                err_json = response.json()
+                if isinstance(err_json, dict) and "error" in err_json:
+                    err_obj = err_json["error"]
+                    detail = (
+                        err_obj.get("message", detail)
+                        if isinstance(err_obj, dict)
+                        else str(err_obj)
+                    )
+            except ValueError:
+                pass
+            raise LLMError(f"LLM API error (HTTP {response.status_code}): {detail}")
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise LLMError(f"LLM API returned invalid JSON: {exc}") from exc
+
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not choices or not isinstance(choices, list):
+            raise LLMError(f"Unexpected LLM API response structure: {body!r}")
+
+        message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
+        content = message.get("content", "")
+        if isinstance(content, list):
+            # Some providers return a list of text segments
+            parts = [
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            content = "\n".join(parts)
+
+        text = str(content or "").strip()
+        if not text:
+            raise LLMError("LLM API returned an empty response.")
+        return text
+
+    def analyze_expression(
+        self,
+        expression: str,
+        sentence: str = "",
+        reading_hint: str = "",
+        is_sentence: bool = False,
+    ) -> LLMAnalysisResult:
+        """Analyze a Japanese word, compound, or sentence and return structured fields."""
+        expr = expression.strip()
+        if not expr:
+            raise LLMError("Cannot analyze an empty expression.")
+
+        target_lang = self.config.llm_target_lang.strip() or "简体中文"
+
+        system_prompt = (
+            "You are an expert Japanese linguistics assistant helping build Anki Lapis flashcards. "
+            "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
+            "containing these exact string keys:\n"
+            '- "reading": pure hiragana reading of the expression\n'
+            '- "furigana": Anki Japanese furigana syntax with brackets on kanji only, '
+            'e.g. "中国人[ちゅうごくじん]", "食[た]べる", "日本語[にほんご]を 勉強[べんきょう]する"\n'
+            f'- "main_definition": concise, natural meaning in {target_lang}\n'
+            f'- "glossary_html": clean HTML (using <div>, <ul>, <li>, <b>, <br>) giving '
+            f"a structured explanation in {target_lang} including compound word breakdown, "
+            "grammar/usage notes, and nuances\n"
+            f'- "sentence_translation": natural translation of the context sentence in {target_lang} '
+            '(empty string if no sentence provided)\n'
+            '- "sentence_furigana": Anki furigana bracket syntax for the context sentence '
+            '(empty string if no sentence provided)\n'
+            '- "pitch_hint": Japanese pitch accent hint if known (e.g. "0 (平板)", "3 (中高)"), '
+            "or empty string if uncertain\n"
+            f'- "notes": brief memory tip or nuance in {target_lang} (may be empty)\n'
+        )
+
+        mode_desc = "full Japanese sentence" if is_sentence else "Japanese word or compound expression"
+        user_lines = [
+            f"Analyze the following {mode_desc}:",
+            f"Expression: {expr}",
+        ]
+        if reading_hint.strip():
+            user_lines.append(f"Reading hint: {reading_hint.strip()}")
+        if sentence.strip():
+            user_lines.append(f"Context sentence: {sentence.strip()}")
+        elif is_sentence:
+            user_lines.append(f"Context sentence: {expr}")
+
+        raw_response = self._chat_completion(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "\n".join(user_lines)},
+            ]
+        )
+
+        parsed = _extract_json_dict(raw_response)
+        if parsed is None:
+            # Graceful fallback when a smaller/local model ignores strict JSON formatting.
+            cleaned = _THINK_TAG_RE.sub("", raw_response).strip()
+            return LLMAnalysisResult(
+                expression=expr,
+                reading=reading_hint.strip(),
+                furigana="",
+                main_definition=cleaned,
+                glossary_html=f"<div>{cleaned}</div>" if cleaned else "",
+                sentence_translation=cleaned if is_sentence else "",
+                sentence_furigana="",
+                pitch_hint="",
+                notes="",
+                raw_response=raw_response,
+            )
+
+        return LLMAnalysisResult(
+            expression=expr,
+            reading=_coerce_str(parsed.get("reading")) or reading_hint.strip(),
+            furigana=_coerce_str(parsed.get("furigana")),
+            main_definition=_coerce_str(parsed.get("main_definition")),
+            glossary_html=_coerce_str(parsed.get("glossary_html")),
+            sentence_translation=_coerce_str(parsed.get("sentence_translation")),
+            sentence_furigana=_coerce_str(parsed.get("sentence_furigana")),
+            pitch_hint=_coerce_str(parsed.get("pitch_hint")),
+            notes=_coerce_str(parsed.get("notes")),
+            raw_response=raw_response,
+        )
+
+    def ocr_image(self, image_path: Path | str) -> str:
+        """Extract Japanese text from an image using an OpenAI-compatible Vision model."""
+        data_uri = _encode_image_to_data_uri(Path(image_path))
+        vision_model = (
+            self.config.llm_vision_model.strip() or self.config.llm_model.strip()
+        )
+
+        prompt = (
+            "Extract all Japanese text visible in this image verbatim. "
+            "Handle both horizontal and vertical (tategaki) layouts accurately in natural reading order. "
+            "Output ONLY the extracted text without explanations, translations, or markdown code fences."
+        )
+
+        raw = self._chat_completion(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                    ],
+                }
+            ],
+            model=vision_model,
+            temperature=0.0,
+        )
+
+        cleaned = _THINK_TAG_RE.sub("", raw).strip()
+        fence_match = _CODE_FENCE_RE.fullmatch(cleaned)
+        if fence_match:
+            cleaned = fence_match.group(1).strip()
+        return cleaned
+
+    def test_connection(self) -> tuple[bool, str]:
+        """Verify connectivity and credentials against the configured LLM endpoint."""
+        try:
+            reply = self._chat_completion(
+                messages=[{"role": "user", "content": "Reply with OK."}],
+                temperature=0.0,
+                max_tokens=16,
+            )
+            preview = reply.splitlines()[0][:60]
+            return True, f"Connected to {self.config.llm_model}: {preview}"
+        except LLMError as exc:
+            return False, str(exc)

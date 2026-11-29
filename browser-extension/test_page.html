@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lapis Miner 浏览器插件测试页</title>
+  <style>
+    body {
+      max-width: 780px;
+      margin: 36px auto;
+      padding: 0 20px 60px;
+      font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans CJK JP", sans-serif;
+      line-height: 1.95;
+      color: #1e293b;
+      background: #f8fafc;
+    }
+    .banner {
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 28px;
+      font-size: 14px;
+      line-height: 1.7;
+    }
+    .banner strong { color: #1d4ed8; }
+    section {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 18px 22px;
+      margin-bottom: 18px;
+    }
+    h2 {
+      margin: 0 0 10px;
+      font-size: 16px;
+      color: #334155;
+      border-bottom: 1px solid #f1f5f9;
+      padding-bottom: 6px;
+    }
+    p {
+      font-size: 19px;
+      margin: 8px 0;
+    }
+    ruby rt {
+      font-size: 11px;
+      color: #64748b;
+    }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <strong>Lapis Miner Companion 测试页</strong><br>
+    1. 按住 <strong>Shift</strong> 将鼠标悬停在下方任意日语单词上测试「悬停取词」。<br>
+    2. 用鼠标拖选复合词（如 <strong>中国人</strong>、<strong>図書館員</strong>）测试「划词浮动按钮」或按 <strong>Alt+L</strong> 一键制卡。<br>
+    3. 右键点击选中文本测试「发送到 Lapis Miner 制卡」。
+  </div>
+
+  <section>
+    <h2>1. 基础例句与复合词 (Compound Words)</h2>
+    <p>私は中国人です。東京で働いています。</p>
+    <p>兄は大学生で、姉は図書館員として毎日忙しく働いています。</p>
+    <p>来週、新幹線に乗って京都へ旅行に行く予定です。</p>
+  </section>
+
+  <section>
+    <h2>2. 带 Ruby 注音的文本 (自动忽略振假名)</h2>
+    <p>
+      <ruby>私<rt>わたし</rt></ruby>は<ruby>中国<rt>ちゅうごく</rt></ruby>人です。
+      <ruby>日本語<rt>にほんご</rt></ruby>の<ruby>勉強<rt>べんきょう</rt></ruby>がとても<ruby>楽<rt>たの</rt></ruby>しいです。
+    </p>
+  </section>
+
+  <section>
+    <h2>3. 动词活用变形 (Deinflection)</h2>
+    <p>昨日、駅前のおいしいラーメン屋で晩ご飯を食べました。</p>
+    <p>静かなカフェで小説を読んでいる時間が一番好きです。</p>
+    <p>雨が降っていたので、今日は公園へ行かなかった。</p>
+  </section>
+
+  <section>
+    <h2>4. 对话引号与多句切分 (Sentence Extraction)</h2>
+    <p>「明日はきっと晴れるでしょう！」と彼女は笑顔で言った。本当にそうなればいいな。</p>
+  </section>
+</body>
+</html>

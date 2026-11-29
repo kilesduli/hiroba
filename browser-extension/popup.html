@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lapis Miner</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="" class="logo" width="24" height="24">
+        <div>
+          <h1>Lapis Miner</h1>
+          <div class="subtitle" id="bridge-url-label">http://127.0.0.1:18765</div>
+        </div>
+      </div>
+      <div class="status-group">
+        <span class="status-badge status-checking" id="status-badge">
+          <span class="dot"></span>
+          <span id="status-text">检测中…</span>
+        </span>
+        <button class="icon-btn" id="refresh-btn" title="重新检测连接">↻</button>
+      </div>
+    </header>
+
+    <section class="section">
+      <label class="label" for="query-input">快速查词 / 手动发送到制卡</label>
+      <div class="search-row">
+        <input
+          id="query-input"
+          type="text"
+          class="input"
+          placeholder="输入日语词或句子，例如 中国人…"
+          autocomplete="off"
+        >
+        <button id="lookup-btn" class="btn btn-primary">查词</button>
+      </div>
+      <div class="quick-actions">
+        <button id="quick-send-word-btn" class="btn btn-secondary btn-sm">直接发送到 Lapis 制卡</button>
+        <button id="quick-send-sentence-btn" class="btn btn-secondary btn-sm">整句制卡</button>
+      </div>
+      <div id="feedback" class="feedback" hidden></div>
+    </section>
+
+    <section id="result-section" class="section result-card" hidden>
+      <div class="result-header">
+        <span id="res-expr" class="res-expr"></span>
+        <span id="res-reading" class="res-reading"></span>
+      </div>
+      <div id="res-components" class="res-components" hidden></div>
+      <div id="res-pills" class="res-pills" hidden></div>
+      <div id="res-defs" class="res-defs"></div>
+      <div class="result-footer">
+        <button id="res-capture-btn" class="btn btn-primary btn-full">发送到 Lapis 制卡</button>
+      </div>
+    </section>
+
+    <section class="section controls">
+      <div class="control-row">
+        <span class="control-label">悬停取词按键</span>
+        <div class="segmented" id="modifier-group" role="group" aria-label="悬停取词按键">
+          <button type="button" class="seg-btn" data-mod="shift">Shift</button>
+          <button type="button" class="seg-btn" data-mod="alt">Alt</button>
+          <button type="button" class="seg-btn" data-mod="ctrl">Ctrl</button>
+          <button type="button" class="seg-btn" data-mod="off">关闭</button>
+        </div>
+      </div>
+
+      <label class="toggle-row">
+        <span class="control-label">划词浮动按钮 (+ Lapis 制卡 / 查词)</span>
+        <input type="checkbox" id="selection-pill-toggle" checked>
+      </label>
+    </section>
+
+    <footer class="footer">
+      <span class="hint">快捷键: 选中文本后按 <kbd>Alt+L</kbd></span>
+      <button id="open-options-btn" class="link-btn">更多设置 ⚙</button>
+    </footer>
+  </div>
+
+  <script src="text_scanner.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

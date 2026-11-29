@@ -1,0 +1,688 @@
+"""Unit tests for Lapis Miner backend services (Anki, LLM, OCR, Audio, Bridge)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import requests
+from PIL import Image, ImageDraw
+
+from lapis_miner.anki import AnkiConnectClient, AnkiConnectError
+from lapis_miner.audio import AudioError, AudioService, RecordingSession
+from lapis_miner.bridge import BridgeServer
+from lapis_miner.config import AppConfig
+from lapis_miner.llm import LLMClient, LLMError
+from lapis_miner.models import (
+    CapturePayload,
+    CardType,
+    CompoundComponent,
+    LapisNoteDraft,
+    LookupResult,
+    TermEntry,
+)
+from lapis_miner.ocr import (
+    ScreenshotError,
+    capture_area_screenshot,
+    detect_available_backends,
+    get_clipboard_image,
+    run_ocr,
+)
+from lapis_miner.ocr.screenshot import _UserCancelledError
+
+LAPIS_22_FIELDS = [
+    "Expression",
+    "ExpressionFurigana",
+    "ExpressionReading",
+    "ExpressionAudio",
+    "SelectionText",
+    "MainDefinition",
+    "DefinitionPicture",
+    "Sentence",
+    "SentenceFurigana",
+    "SentenceAudio",
+    "Picture",
+    "Glossary",
+    "Hint",
+    "IsWordAndSentenceCard",
+    "IsClickCard",
+    "IsSentenceCard",
+    "IsAudioCard",
+    "PitchPosition",
+    "PitchCategories",
+    "Frequency",
+    "FreqSort",
+    "MiscInfo",
+]
+
+
+def _mock_response(
+    status_code: int = 200,
+    json_data: object = None,
+    content: bytes = b"",
+    headers: dict[str, str] | None = None,
+    text: str = "",
+) -> mock.Mock:
+    resp = mock.Mock()
+    resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.content = content
+    resp.text = text or (json.dumps(json_data) if json_data is not None else "")
+    if json_data is not None:
+        resp.json.return_value = json_data
+    else:
+        resp.json.side_effect = ValueError("No JSON payload")
+    return resp
+
+
+def _make_png_bytes(size: tuple[int, int] = (120, 40), text: str = "") -> bytes:
+    img = Image.new("RGB", size, color="white")
+    if text:
+        draw = ImageDraw.Draw(img)
+        draw.text((10, 10), text, fill="black")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class TestAnkiConnectClient(unittest.TestCase):
+    def setUp(self) -> None:
+        self.client = AnkiConnectClient(
+            url="http://127.0.0.1:8765",
+            api_key="secret-key",
+            timeout=5.0,
+        )
+
+    @mock.patch("lapis_miner.anki.client.requests.post")
+    def test_basic_queries_and_field_caching(self, mock_post: mock.Mock) -> None:
+        mock_post.side_effect = [
+            _mock_response(json_data={"result": 6, "error": None}),
+            _mock_response(json_data={"result": 6, "error": None}),
+            _mock_response(json_data={"result": ["japanese", "Default"], "error": None}),
+            _mock_response(json_data={"result": ["Lapis", "Basic"], "error": None}),
+            _mock_response(json_data={"result": LAPIS_22_FIELDS, "error": None}),
+        ]
+
+        self.assertEqual(self.client.version(), 6)
+        self.assertTrue(self.client.is_connected())
+        self.assertEqual(self.client.deck_names(), ["japanese", "Default"])
+        self.assertEqual(self.client.model_names(), ["Lapis", "Basic"])
+
+        fields_first = self.client.model_field_names("Lapis")
+        fields_second = self.client.model_field_names("Lapis")
+        self.assertEqual(fields_first, LAPIS_22_FIELDS)
+        self.assertEqual(fields_second, LAPIS_22_FIELDS)
+        # Fifth call fetched modelFieldNames; second call used cache.
+        self.assertEqual(mock_post.call_count, 5)
+
+        # Verify API key & v6 were included
+        first_payload = mock_post.call_args_list[0].kwargs["json"]
+        self.assertEqual(first_payload["version"], 6)
+        self.assertEqual(first_payload["key"], "secret-key")
+
+    @mock.patch("lapis_miner.anki.client.requests.post")
+    def test_is_connected_false_on_network_error(self, mock_post: mock.Mock) -> None:
+        mock_post.side_effect = requests.ConnectionError("refused")
+        self.assertFalse(self.client.is_connected())
+
+    @mock.patch("lapis_miner.anki.client.requests.post")
+    def test_error_response_raises(self, mock_post: mock.Mock) -> None:
+        mock_post.return_value = _mock_response(
+            json_data={"result": None, "error": "cannot create note because it is a duplicate"}
+        )
+        with self.assertRaises(AnkiConnectError) as ctx:
+            self.client.invoke("addNote", note={})
+        self.assertIn("duplicate", str(ctx.exception))
+
+    @mock.patch("lapis_miner.anki.client.requests.post")
+    def test_find_duplicates_escapes_query(self, mock_post: mock.Mock) -> None:
+        mock_post.return_value = _mock_response(json_data={"result": [101, 202], "error": None})
+        ids = self.client.find_duplicates('中国"人', deck_name="japanese", model_name="Lapis")
+        self.assertEqual(ids, [101, 202])
+        sent = mock_post.call_args.kwargs["json"]["params"]["query"]
+        self.assertIn('Expression:"中国\\"人"', sent)
+        self.assertIn('deck:"japanese"', sent)
+        self.assertIn('note:"Lapis"', sent)
+
+    def test_card_type_flags_and_22_lapis_fields(self) -> None:
+        cases = {
+            CardType.VOCAB: set(),
+            CardType.WORD_AND_SENTENCE: {"IsWordAndSentenceCard"},
+            CardType.SENTENCE: {"IsSentenceCard"},
+            CardType.CLICK: {"IsClickCard"},
+            CardType.AUDIO: {"IsAudioCard"},
+        }
+        flag_fields = {
+            "IsWordAndSentenceCard",
+            "IsClickCard",
+            "IsSentenceCard",
+            "IsAudioCard",
+        }
+        for card_type, expected_set in cases.items():
+            draft = LapisNoteDraft(expression="中国人", card_type=card_type)
+            fields = draft.to_anki_fields()
+            self.assertEqual(list(fields.keys()), LAPIS_22_FIELDS)
+            for flag in flag_fields:
+                self.assertEqual(fields[flag], "x" if flag in expected_set else "")
+
+    @mock.patch("lapis_miner.anki.client.requests.post")
+    def test_add_lapis_note_uploads_media_and_sets_tags(self, mock_post: mock.Mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            expr_audio = tmp_path / "expr.mp3"
+            sent_audio = tmp_path / "sent.wav"
+            pic_file = tmp_path / "shot.png"
+            expr_audio.write_bytes(b"FAKE-MP3-DATA")
+            sent_audio.write_bytes(b"FAKE-WAV-DATA")
+            pic_file.write_bytes(_make_png_bytes((16, 16)))
+
+            stored_calls: list[dict[str, object]] = []
+
+            def fake_post(url: str, json: dict[str, object], timeout: float) -> mock.Mock:
+                action = json["action"]
+                params = json.get("params", {})
+                if action == "storeMediaFile":
+                    stored_calls.append(params)
+                    return _mock_response(json_data={"result": params["filename"], "error": None})
+                if action == "modelFieldNames":
+                    return _mock_response(json_data={"result": LAPIS_22_FIELDS, "error": None})
+                if action == "addNote":
+                    self._captured_add_note = params["note"]
+                    return _mock_response(json_data={"result": 1700000001, "error": None})
+                raise AssertionError(f"Unexpected action: {action}")
+
+            mock_post.side_effect = fake_post
+
+            draft = LapisNoteDraft(
+                deck_name="japanese",
+                model_name="Lapis",
+                expression="中国人",
+                expression_furigana="中国人[ちゅうごくじん]",
+                expression_reading="ちゅうごくじん",
+                main_definition="中国人",
+                sentence="私は中国人です。",
+                card_type=CardType.WORD_AND_SENTENCE,
+                expression_audio_path=str(expr_audio),
+                sentence_audio_path=str(sent_audio),
+                picture_path=str(pic_file),
+                tags=["lapis-miner", "vocab"],
+            )
+            note_id = self.client.add_lapis_note(draft, allow_duplicate=True)
+            self.assertEqual(note_id, 1700000001)
+            self.assertEqual(len(stored_calls), 3)
+
+            # Verify base64 content of first upload
+            self.assertEqual(
+                base64.b64decode(stored_calls[0]["data"]),
+                b"FAKE-MP3-DATA",
+            )
+            self.assertTrue(str(stored_calls[0]["filename"]).startswith("lapis_miner_"))
+            self.assertTrue(str(stored_calls[0]["filename"]).endswith(".mp3"))
+
+            fields = self._captured_add_note["fields"]
+            self.assertEqual(set(fields.keys()), set(LAPIS_22_FIELDS))
+            self.assertEqual(fields["ExpressionAudio"], f"[sound:{stored_calls[0]['filename']}]")
+            self.assertEqual(fields["SentenceAudio"], f"[sound:{stored_calls[1]['filename']}]")
+            self.assertEqual(fields["Picture"], f'<img src="{stored_calls[2]["filename"]}">')
+            self.assertEqual(fields["IsWordAndSentenceCard"], "x")
+            self.assertTrue(self._captured_add_note["options"]["allowDuplicate"])
+
+    @mock.patch("lapis_miner.anki.client.requests.post")
+    def test_add_lapis_note_filters_to_custom_model_fields(self, mock_post: mock.Mock) -> None:
+        subset_fields = ["Expression", "ExpressionReading", "MainDefinition", "Sentence"]
+
+        def fake_post(url: str, json: dict[str, object], timeout: float) -> mock.Mock:
+            action = json["action"]
+            if action == "modelFieldNames":
+                return _mock_response(json_data={"result": subset_fields, "error": None})
+            if action == "addNote":
+                self._captured_note = json["params"]["note"]
+                return _mock_response(json_data={"result": 999, "error": None})
+            raise AssertionError(f"Unexpected action: {action}")
+
+        mock_post.side_effect = fake_post
+        draft = LapisNoteDraft(
+            model_name="LapisLite",
+            expression="食べる",
+            expression_reading="たべる",
+            main_definition="吃",
+            sentence="リンゴを食べる。",
+            misc_info="should be dropped",
+        )
+        note_id = self.client.add_lapis_note(draft)
+        self.assertEqual(note_id, 999)
+        self.assertEqual(set(self._captured_note["fields"].keys()), set(subset_fields))
+        self.assertNotIn("MiscInfo", self._captured_note["fields"])
+
+
+class TestLLMClient(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = AppConfig(
+            llm_base_url="https://api.example.com/v1",
+            llm_api_key="sk-test-123",
+            llm_model="gpt-4o-mini",
+            llm_vision_model="gpt-4o",
+            llm_target_lang="简体中文",
+        )
+        self.client = LLMClient(self.config)
+
+    @mock.patch("lapis_miner.llm.client.requests.post")
+    def test_analyze_expression_parses_fenced_and_think_json(self, mock_post: mock.Mock) -> None:
+        raw_content = (
+            "<think>Let's break down 中国人 into 中国 + 人.</think>\n"
+            "```json\n"
+            "{\n"
+            '  "reading": "ちゅうごくじん",\n'
+            '  "furigana": "中国人[ちゅうごくじん]",\n'
+            '  "main_definition": "中国人",\n'
+            '  "glossary_html": "<div><b>中国</b>（中国）+ <b>人</b>（人）</div>",\n'
+            '  "sentence_translation": "我是中国人。",\n'
+            '  "sentence_furigana": "私[わたし]は 中国人[ちゅうごくじん]です。",\n'
+            '  "pitch_hint": "4 (中高)",\n'
+            '  "notes": "表示国籍时后缀「人」读作じん",\n'
+            "}\n"
+            "```"
+        )
+        mock_post.return_value = _mock_response(
+            json_data={"choices": [{"message": {"content": raw_content}}]}
+        )
+
+        result = self.client.analyze_expression("中国人", sentence="私は中国人です。")
+        self.assertEqual(result.expression, "中国人")
+        self.assertEqual(result.reading, "ちゅうごくじん")
+        self.assertEqual(result.furigana, "中国人[ちゅうごくじん]")
+        self.assertEqual(result.main_definition, "中国人")
+        self.assertIn("中国", result.glossary_html)
+        self.assertEqual(result.sentence_translation, "我是中国人。")
+        self.assertEqual(result.pitch_hint, "4 (中高)")
+        self.assertEqual(result.raw_response, raw_content)
+
+        # Verify Authorization header and endpoint
+        call_args = mock_post.call_args
+        self.assertEqual(call_args.args[0], "https://api.example.com/v1/chat/completions")
+        self.assertEqual(call_args.kwargs["headers"]["Authorization"], "Bearer sk-test-123")
+
+    @mock.patch("lapis_miner.llm.client.requests.post")
+    def test_analyze_expression_graceful_fallback_on_non_json(self, mock_post: mock.Mock) -> None:
+        mock_post.return_value = _mock_response(
+            json_data={"choices": [{"message": {"content": "意思是：吃（动词）"}}]}
+        )
+        result = self.client.analyze_expression("食べる", reading_hint="たべる")
+        self.assertEqual(result.reading, "たべる")
+        self.assertEqual(result.main_definition, "意思是：吃（动词）")
+        self.assertIn("意思是：吃", result.glossary_html)
+
+    @mock.patch("lapis_miner.llm.client.requests.post")
+    def test_ocr_image_resizes_and_formats_vision_payload(self, mock_post: mock.Mock) -> None:
+        mock_post.return_value = _mock_response(
+            json_data={"choices": [{"message": {"content": "```text\n私は中国人です。\n```"}}]}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "huge.png"
+            Image.new("RGB", (3000, 1500), color="white").save(img_path, format="PNG")
+
+            extracted = self.client.ocr_image(img_path)
+            self.assertEqual(extracted, "私は中国人です。")
+
+            payload = mock_post.call_args.kwargs["json"]
+            self.assertEqual(payload["model"], "gpt-4o")
+            content_parts = payload["messages"][0]["content"]
+            self.assertEqual(content_parts[0]["type"], "text")
+            self.assertEqual(content_parts[1]["type"], "image_url")
+            data_uri = content_parts[1]["image_url"]["url"]
+            self.assertTrue(data_uri.startswith("data:image/png;base64,"))
+
+            # Confirm the encoded PNG was resized down to <= 2048px
+            decoded = base64.b64decode(data_uri.split(",", 1)[1])
+            with Image.open(io.BytesIO(decoded)) as encoded_img:
+                self.assertLessEqual(max(encoded_img.size), 2048)
+
+    @mock.patch("lapis_miner.llm.client.requests.post")
+    def test_test_connection_and_local_endpoint_without_api_key(self, mock_post: mock.Mock) -> None:
+        local_cfg = AppConfig(
+            llm_base_url="http://127.0.0.1:11434/v1",
+            llm_api_key="",
+            llm_model="qwen2.5:7b",
+        )
+        mock_post.return_value = _mock_response(
+            json_data={"choices": [{"message": {"content": "OK"}}]}
+        )
+        ok, msg = LLMClient(local_cfg).test_connection()
+        self.assertTrue(ok)
+        self.assertIn("qwen2.5:7b", msg)
+        self.assertNotIn("Authorization", mock_post.call_args.kwargs["headers"])
+
+    def test_remote_endpoint_without_api_key_raises(self) -> None:
+        remote_no_key = AppConfig(
+            llm_base_url="https://api.openai.com/v1",
+            llm_api_key="",
+        )
+        with self.assertRaises(LLMError):
+            LLMClient(remote_no_key).analyze_expression("猫")
+
+
+class TestOCRAndScreenshot(unittest.TestCase):
+    def test_detect_available_backends_reports_all_four(self) -> None:
+        cfg = AppConfig(llm_api_key="", llm_base_url="https://api.openai.com/v1")
+        with mock.patch("lapis_miner.ocr.backends._get_tesseract_langs", return_value=["eng", "chi_sim"]):
+            with mock.patch("lapis_miner.ocr.backends.shutil.which", return_value="/usr/bin/tesseract"):
+                backends = {b["id"]: b for b in detect_available_backends(cfg)}
+
+        self.assertEqual(
+            set(backends.keys()),
+            {"vision_llm", "manga_ocr", "rapidocr", "tesseract"},
+        )
+        self.assertFalse(backends["vision_llm"]["available"])
+        self.assertTrue(backends["tesseract"]["available"])
+        self.assertIn("eng", backends["tesseract"]["detail"])
+        self.assertIn("tesseract-langpack-jpn", backends["tesseract"]["detail"])
+
+        cfg_with_key = AppConfig(llm_api_key="sk-live", llm_base_url="https://api.openai.com/v1")
+        backends_key = {b["id"]: b for b in detect_available_backends(cfg_with_key)}
+        self.assertTrue(backends_key["vision_llm"]["available"])
+
+    @mock.patch("lapis_miner.ocr.backends.subprocess.run")
+    @mock.patch("lapis_miner.ocr.backends._get_tesseract_langs", return_value=["eng", "jpn"])
+    @mock.patch("lapis_miner.ocr.backends.shutil.which", return_value="/usr/bin/tesseract")
+    def test_run_ocr_tesseract_filters_missing_langs(
+        self,
+        _mock_which: mock.Mock,
+        _mock_langs: mock.Mock,
+        mock_run: mock.Mock,
+    ) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["tesseract"], returncode=0, stdout="日本語テスト\n", stderr=""
+        )
+        cfg = AppConfig(ocr_backend="tesseract", ocr_tesseract_lang="jpn+jpn_vert+eng")
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "sample.png"
+            img_path.write_bytes(_make_png_bytes())
+
+            res = run_ocr(img_path, cfg, backend="tesseract")
+            self.assertIsNone(res.error)
+            self.assertEqual(res.backend, "tesseract")
+            self.assertEqual(res.text, "日本語テスト")
+
+            called_cmd = mock_run.call_args.args[0]
+            self.assertIn("-l", called_cmd)
+            self.assertEqual(called_cmd[called_cmd.index("-l") + 1], "jpn+eng")
+
+    def test_run_ocr_auto_prefers_vision_llm_over_tesseract_when_configured(self) -> None:
+        cfg = AppConfig(ocr_backend="auto", llm_api_key="sk-abc")
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "shot.png"
+            img_path.write_bytes(_make_png_bytes())
+
+            with mock.patch("lapis_miner.ocr.backends.importlib.util.find_spec", return_value=None):
+                with mock.patch("lapis_miner.ocr.backends.LLMClient.ocr_image", return_value="東京"):
+                    res = run_ocr(img_path, cfg)
+
+        self.assertEqual(res.backend, "vision_llm")
+        self.assertEqual(res.text, "東京")
+        self.assertIsNone(res.error)
+
+    def test_run_ocr_missing_file_returns_error(self) -> None:
+        res = run_ocr("/nonexistent/path/image.png", AppConfig(), backend="tesseract")
+        self.assertEqual(res.text, "")
+        self.assertIsNotNone(res.error)
+
+    @mock.patch("lapis_miner.ocr.screenshot.subprocess.run")
+    @mock.patch("lapis_miner.ocr.screenshot.shutil.which")
+    def test_get_clipboard_image_wayland(self, mock_which: mock.Mock, mock_run: mock.Mock) -> None:
+        mock_which.side_effect = lambda cmd: "/usr/bin/wl-paste" if cmd == "wl-paste" else None
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["wl-paste"], returncode=0, stdout=_make_png_bytes((32, 32)), stderr=b""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "clip.png"
+            with mock.patch.dict("os.environ", {"XDG_SESSION_TYPE": "wayland"}):
+                saved = get_clipboard_image(out)
+            self.assertEqual(saved, out)
+            self.assertTrue(out.is_file())
+            self.assertGreater(out.stat().st_size, 0)
+
+    def test_capture_area_screenshot_falls_back_from_portal_to_grim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "cap.png"
+
+            def fake_grim(target: Path) -> Path:
+                target.write_bytes(_make_png_bytes((20, 20)))
+                return target
+
+            with mock.patch(
+                "lapis_miner.ocr.screenshot._capture_via_portal",
+                side_effect=ScreenshotError("portal unavailable"),
+            ):
+                with mock.patch(
+                    "lapis_miner.ocr.screenshot.shutil.which",
+                    side_effect=lambda name: f"/usr/bin/{name}" if name in {"grim", "slurp"} else None,
+                ):
+                    with mock.patch("lapis_miner.ocr.screenshot._capture_via_grim_slurp", side_effect=fake_grim):
+                        result = capture_area_screenshot(out)
+            self.assertEqual(result, out)
+            self.assertTrue(out.is_file())
+
+    def test_capture_area_screenshot_does_not_fallback_on_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "cap.png"
+            with mock.patch(
+                "lapis_miner.ocr.screenshot._capture_via_portal",
+                side_effect=_UserCancelledError("cancelled"),
+            ):
+                with mock.patch("lapis_miner.ocr.screenshot._capture_via_grim_slurp") as mock_grim:
+                    with self.assertRaises(ScreenshotError):
+                        capture_area_screenshot(out)
+                    mock_grim.assert_not_called()
+
+
+class TestAudioService(unittest.TestCase):
+    @mock.patch("lapis_miner.audio.service.requests.post")
+    @mock.patch("lapis_miner.audio.service.requests.get")
+    def test_auto_cascade_skips_jpod_placeholder_and_falls_back_to_google_tts(
+        self,
+        mock_get: mock.Mock,
+        mock_post: mock.Mock,
+    ) -> None:
+        # 1. JPod101 returns the 52,288-byte invalid placeholder
+        # 2. VOICEVOX is not running (ConnectionError)
+        # 3. Google TTS returns valid MP3 bytes
+        mock_get.side_effect = [
+            _mock_response(
+                status_code=200,
+                content=b"\x00" * 52288,
+                headers={"Content-Type": "audio/mpeg"},
+            ),
+            _mock_response(
+                status_code=200,
+                content=b"ID3" + b"\x11" * 2048,
+                headers={"Content-Type": "audio/mpeg"},
+            ),
+        ]
+        mock_post.side_effect = requests.ConnectionError("voicevox offline")
+
+        service = AudioService(AppConfig(audio_source="auto"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = service.fetch_audio("中国人", reading="ちゅうごくじん", output_dir=Path(tmp))
+            self.assertTrue(path.is_file())
+            self.assertIn("google_tts", path.name)
+            self.assertEqual(path.suffix, ".mp3")
+
+    @mock.patch("lapis_miner.audio.service.requests.post")
+    def test_voicevox_two_step_synthesis(self, mock_post: mock.Mock) -> None:
+        mock_post.side_effect = [
+            _mock_response(status_code=200, json_data={"accent_phrases": [], "speedScale": 1.0}),
+            _mock_response(status_code=200, content=b"RIFF" + b"\x00" * 512),
+        ]
+        cfg = AppConfig(audio_source="voicevox", voicevox_url="http://127.0.0.1:50021", voicevox_speaker=3)
+        service = AudioService(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = service.fetch_audio("食べる", output_dir=Path(tmp))
+            self.assertTrue(wav_path.is_file())
+            self.assertEqual(wav_path.suffix, ".wav")
+            self.assertTrue(wav_path.read_bytes().startswith(b"RIFF"))
+            self.assertEqual(mock_post.call_count, 2)
+
+    def test_audio_source_none_raises(self) -> None:
+        service = AudioService(AppConfig(audio_source="none"))
+        with self.assertRaises(AudioError):
+            service.fetch_audio("猫")
+
+    @mock.patch("lapis_miner.audio.service.subprocess.Popen")
+    @mock.patch("lapis_miner.audio.service.shutil.which")
+    def test_play_audio_invokes_mpv(self, mock_which: mock.Mock, mock_popen: mock.Mock) -> None:
+        mock_which.side_effect = lambda name: "/usr/bin/mpv" if name == "mpv" else None
+        service = AudioService(AppConfig())
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "test.mp3"
+            clip.write_bytes(b"ID3DATA")
+            service.play_audio(clip)
+            cmd = mock_popen.call_args.args[0]
+            self.assertEqual(cmd[:3], ["/usr/bin/mpv", "--no-video", "--really-quiet"])
+            self.assertEqual(cmd[3], str(clip))
+
+    @mock.patch("lapis_miner.audio.service.subprocess.Popen")
+    @mock.patch("lapis_miner.audio.service.shutil.which")
+    def test_start_and_stop_recording(self, mock_which: mock.Mock, mock_popen: mock.Mock) -> None:
+        mock_which.side_effect = lambda name: "/usr/bin/pw-record" if name == "pw-record" else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mic.wav"
+            fake_proc = mock.Mock()
+            fake_proc.poll.return_value = None
+
+            def fake_wait(timeout: float = 5.0) -> int:
+                target.write_bytes(b"RIFF1234WAVEfmt ")
+                fake_proc.poll.return_value = 0
+                return 0
+
+            fake_proc.wait.side_effect = fake_wait
+            mock_popen.return_value = fake_proc
+
+            service = AudioService(AppConfig())
+            session = service.start_recording(target)
+            self.assertIsInstance(session, RecordingSession)
+            self.assertTrue(session.is_recording)
+            out = session.stop()
+            self.assertEqual(out, target)
+            self.assertFalse(session.is_recording)
+
+
+class TestBridgeServer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.captured: list[CapturePayload] = []
+        self.quick_added: list[CapturePayload] = []
+        self.lookup_queries: list[str] = []
+
+        def fake_lookup(query: str) -> LookupResult:
+            self.lookup_queries.append(query)
+            return LookupResult(
+                query=query,
+                suggested_reading="ちゅうごくじん",
+                suggested_furigana="中国人[ちゅうごくじん]",
+                is_compound_fallback=True,
+                exact_entries=[
+                    TermEntry(
+                        expression="中国人",
+                        reading="ちゅうごくじん",
+                        dictionary="JMdict",
+                        glossary_text=["Chinese person"],
+                    )
+                ],
+                components=[
+                    CompoundComponent(text="中国", reading="ちゅうごく", furigana="中国[ちゅうごく]", summary="China"),
+                    CompoundComponent(text="人", reading="じん", furigana="人[じん]", summary="person"),
+                ],
+            )
+
+        def fake_capture(payload: CapturePayload) -> None:
+            self.captured.append(payload)
+
+        def fake_quick_add(payload: CapturePayload) -> dict[str, object]:
+            self.quick_added.append(payload)
+            return {"ok": True, "note_id": 424242}
+
+        self.server = BridgeServer(
+            host="127.0.0.1",
+            port=0,
+            lookup_fn=fake_lookup,
+            on_capture=fake_capture,
+            on_quick_add=fake_quick_add,
+        )
+        self.server.start()
+        self.base_url = f"http://127.0.0.1:{self.server.port}"
+
+    def tearDown(self) -> None:
+        self.server.stop()
+
+    def test_health_and_cors_preflight(self) -> None:
+        self.assertTrue(self.server.is_running)
+
+        r = requests.get(f"{self.base_url}/api/health", timeout=3)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+        data = r.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["app"], "lapis-miner")
+        self.assertEqual(data["version"], "0.1.0")
+
+        opt = requests.options(f"{self.base_url}/api/capture", timeout=3)
+        self.assertEqual(opt.status_code, 204)
+        self.assertEqual(opt.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertIn("POST", opt.headers.get("Access-Control-Allow-Methods", ""))
+
+    def test_lookup_get_and_post_with_offset(self) -> None:
+        r_get = requests.get(f"{self.base_url}/api/lookup", params={"text": "中国人"}, timeout=3)
+        self.assertEqual(r_get.status_code, 200)
+        body = r_get.json()
+        self.assertEqual(body["query"], "中国人")
+        self.assertEqual(body["suggested_reading"], "ちゅうごくじん")
+        self.assertEqual(len(body["components"]), 2)
+
+        r_post = requests.post(
+            f"{self.base_url}/api/lookup",
+            json={"text": "私は中国人です。", "offset": 2},
+            timeout=3,
+        )
+        self.assertEqual(r_post.status_code, 200)
+        self.assertEqual(r_post.json()["query"], "中国人です。")
+        self.assertEqual(self.lookup_queries[-1], "中国人です。")
+
+    def test_capture_and_quick_add_round_trip(self) -> None:
+        payload = {
+            "expression": "中国人",
+            "sentence": "私は中国人です。",
+            "reading": "ちゅうごくじん",
+            "definition": "Chinese person",
+            "url": "https://example.jp/article",
+            "title": "Example Page",
+            "is_sentence": False,
+        }
+        r = requests.post(f"{self.base_url}/api/capture", json=payload, timeout=3)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"ok": True})
+        self.assertEqual(len(self.captured), 1)
+        self.assertEqual(self.captured[0].expression, "中国人")
+        self.assertEqual(self.captured[0].url, "https://example.jp/article")
+
+        r_qa = requests.post(f"{self.base_url}/api/quick-add", json=payload, timeout=3)
+        self.assertEqual(r_qa.status_code, 200)
+        self.assertEqual(r_qa.json(), {"ok": True, "note_id": 424242})
+        self.assertEqual(len(self.quick_added), 1)
+
+    def test_error_responses(self) -> None:
+        r_bad = requests.post(f"{self.base_url}/api/capture", json={"sentence": ""}, timeout=3)
+        self.assertEqual(r_bad.status_code, 400)
+        self.assertFalse(r_bad.json()["ok"])
+
+        r_not_found = requests.get(f"{self.base_url}/api/unknown", timeout=3)
+        self.assertEqual(r_not_found.status_code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

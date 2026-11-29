@@ -1,0 +1,505 @@
+"""Unit tests for Lapis Miner GTK4 + Libadwaita UI."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk
+
+from lapis_miner.app import LapisMinerApplication
+from lapis_miner.config import AppConfig
+from lapis_miner.models import (
+    CapturePayload,
+    CardType,
+    CompoundComponent,
+    DictionaryInfo,
+    FrequencyEntry,
+    LLMAnalysisResult,
+    LapisNoteDraft,
+    LookupResult,
+    OCRResult,
+    PitchAccentEntry,
+    TermEntry,
+)
+from lapis_miner.ui.main_window import MainWindow, _get_text, _set_text
+from lapis_miner.ui.services import UIServices
+from lapis_miner.ui.settings_window import SettingsWindow
+
+
+def _sync_run_async(fn, on_success=None, on_error=None):
+    """Synchronous runner for deterministic unit tests."""
+    try:
+        res = fn()
+    except Exception as exc:  # noqa: BLE001
+        if on_error is not None:
+            on_error(exc)
+    else:
+        if on_success is not None:
+            on_success(res)
+
+
+def _flush_gtk_events(max_iters: int = 30) -> None:
+    ctx = GLib.MainContext.default()
+    for _ in range(max_iters):
+        if not ctx.pending():
+            break
+        ctx.iteration(False)
+
+
+class MockAnkiClient:
+    def __init__(self, duplicates: list[int] | None = None) -> None:
+        self.duplicates = duplicates or []
+        self.added_notes: list[tuple[LapisNoteDraft, bool]] = []
+        self.decks = ["japanese", "japanese::mining", "Default"]
+
+    def version(self) -> int:
+        return 6
+
+    def is_connected(self) -> bool:
+        return True
+
+    def deck_names(self) -> list[str]:
+        return list(self.decks)
+
+    def find_duplicates(
+        self, expression: str, deck_name: str | None = None, model_name: str = "Lapis"
+    ) -> list[int]:
+        return list(self.duplicates)
+
+    def add_lapis_note(self, draft: LapisNoteDraft, allow_duplicate: bool = False) -> int:
+        self.added_notes.append((draft, allow_duplicate))
+        return 1700000000 + len(self.added_notes)
+
+
+class MockLookupEngine:
+    def __init__(self, results: dict[str, LookupResult] | None = None) -> None:
+        self.results = results or {}
+
+    def lookup(self, text: str, max_results: int = 20) -> LookupResult:
+        return self.results.get(text, LookupResult(query=text))
+
+
+class MockLLMClient:
+    def __init__(self, analysis: LLMAnalysisResult | None = None) -> None:
+        self.analysis = analysis
+        self.calls: list[dict[str, Any]] = []
+
+    def analyze_expression(
+        self,
+        expression: str,
+        sentence: str = "",
+        reading_hint: str = "",
+        is_sentence: bool = False,
+    ) -> LLMAnalysisResult:
+        self.calls.append(
+            {
+                "expression": expression,
+                "sentence": sentence,
+                "reading_hint": reading_hint,
+                "is_sentence": is_sentence,
+            }
+        )
+        return self.analysis or LLMAnalysisResult(
+            expression=expression,
+            reading="ちゅうごくじん",
+            furigana="中国人[ちゅうごくじん]",
+            main_definition="中国人，中国籍人士",
+            sentence_translation="我是中国人。",
+            sentence_furigana="私[わたし]は中国人[ちゅうごくじん]です。",
+            pitch_hint="起伏 [4]",
+            notes="由「中国」与后缀「人（じん）」构成",
+        )
+
+    def test_connection(self) -> tuple[bool, str]:
+        return True, "Connected (gpt-4o-mini)"
+
+
+class MockRecordingSession:
+    def __init__(self, out_path: Path) -> None:
+        self._out_path = out_path
+        self.stopped = False
+
+    def stop(self) -> Path:
+        self.stopped = True
+        self._out_path.write_bytes(b"RIFF....WAVE")
+        return self._out_path
+
+
+class MockAudioService:
+    def __init__(self, tmp_dir: Path) -> None:
+        self.tmp_dir = tmp_dir
+        self.played: list[str] = []
+
+    def fetch_audio(self, expression: str, reading: str = "", output_dir: Path | None = None) -> Path:
+        out = self.tmp_dir / f"{expression}.mp3"
+        out.write_bytes(b"ID3fake")
+        return out
+
+    def play_audio(self, path: Path | str) -> None:
+        self.played.append(str(path))
+
+    def start_recording(self, output_path: Path | None = None) -> MockRecordingSession:
+        return MockRecordingSession(output_path or (self.tmp_dir / "recorded.wav"))
+
+
+class MockDictDB:
+    def __init__(self) -> None:
+        self.dicts = [
+            DictionaryInfo(
+                id=1,
+                title="JMdict (English)",
+                revision="2025.01",
+                format_version=3,
+                enabled=True,
+                priority=0,
+                term_count=180500,
+                meta_count=0,
+            ),
+            DictionaryInfo(
+                id=2,
+                title="Kanjium Pitch",
+                revision="2024.11",
+                format_version=3,
+                enabled=True,
+                priority=1,
+                term_count=0,
+                meta_count=124000,
+            ),
+        ]
+
+    def list_dictionaries(self) -> list[DictionaryInfo]:
+        return sorted(self.dicts, key=lambda d: d.priority)
+
+    def set_enabled(self, dict_id: int, enabled: bool) -> None:
+        for d in self.dicts:
+            if d.id == dict_id:
+                d.enabled = enabled
+
+    def set_priority(self, dict_id: int, priority: int) -> None:
+        for d in self.dicts:
+            if d.id == dict_id:
+                d.priority = priority
+
+    def delete_dictionary(self, dict_id: int) -> None:
+        self.dicts = [d for d in self.dicts if d.id != dict_id]
+
+
+def _make_compound_lookup_result() -> LookupResult:
+    return LookupResult(
+        query="中国人",
+        exact_entries=[],
+        components=[
+            CompoundComponent(
+                text="中国",
+                reading="ちゅうごく",
+                furigana="中国[ちゅうごく]",
+                summary="China; 中国",
+                entries=[
+                    TermEntry(
+                        expression="中国",
+                        reading="ちゅうごく",
+                        dictionary="JMdict",
+                        glossary_text=["China", "中国"],
+                    )
+                ],
+            ),
+            CompoundComponent(
+                text="人",
+                reading="じん",
+                furigana="人[じん]",
+                summary="person; -ian (nationality suffix)",
+                entries=[
+                    TermEntry(
+                        expression="人",
+                        reading="じん",
+                        dictionary="JMdict",
+                        glossary_text=["-ian", "person (suffix)"],
+                    )
+                ],
+            ),
+        ],
+        suggested_reading="ちゅうごくじん",
+        suggested_furigana="中国人[ちゅうごくじん]",
+        pitches=[PitchAccentEntry(dictionary="Kanjium", reading="ちゅうごくじん", position=4)],
+        frequencies=[FrequencyEntry(dictionary="JPDB", display_value="#1842", value=1842)],
+        is_compound_fallback=True,
+    )
+
+
+class TestLapisMinerUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        Adw.init()
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.anki = MockAnkiClient()
+        self.lookup_engine = MockLookupEngine({"中国人": _make_compound_lookup_result()})
+        self.llm = MockLLMClient()
+        self.audio = MockAudioService(self.tmp_path)
+        self.db = MockDictDB()
+        self.config = AppConfig(default_deck="japanese", default_model="Lapis")
+        self.services = UIServices(
+            config=self.config,
+            db=self.db,
+            lookup_engine=self.lookup_engine,
+            anki=self.anki,
+            llm=self.llm,
+            audio=self.audio,
+            run_async=_sync_run_async,
+        )
+        self.window = MainWindow(services=self.services, auto_refresh_anki=True)
+
+    def tearDown(self) -> None:
+        self.window.destroy()
+        _flush_gtk_events()
+        self._tmp.cleanup()
+
+    def test_window_creation_and_compact_dimensions(self) -> None:
+        self.assertEqual(self.window.get_title(), "Lapis Miner")
+        w, h = self.window.get_default_size()
+        self.assertEqual((w, h), (460, 640))
+        req_w, req_h = self.window.get_size_request()
+        self.assertEqual((req_w, req_h), (380, 500))
+        # Connected status & decks populated from MockAnkiClient
+        self.assertTrue(self.window._anki_connected)
+        self.assertEqual(self.window.get_selected_deck(), "japanese")
+
+    def test_auto_furigana_and_manual_override(self) -> None:
+        self.window.expression_entry.set_text("中国人")
+        self.window.reading_entry.set_text("ちゅうごくじん")
+        self.assertEqual(self.window.furigana_entry.get_text(), "中国人[ちゅうごくじん]")
+
+        self.window.expression_entry.set_text("食べる")
+        self.window.reading_entry.set_text("たべる")
+        self.assertEqual(self.window.furigana_entry.get_text(), "食[た]べる")
+
+        self.window.expression_entry.set_text("おいしい")
+        self.window.reading_entry.set_text("おいしい")
+        self.assertEqual(self.window.furigana_entry.get_text(), "おいしい")
+
+        # Manual override persists across reading edits until reset
+        self.window.expression_entry.set_text("中国人")
+        self.window.reading_entry.set_text("ちゅうごくじん")
+        self.window.furigana_entry.set_text("中国[ちゅうごく] 人[じん]")
+        self.assertTrue(self.window._furigana_manual)
+        self.window.reading_entry.set_text("ちゅうごくひと")
+        self.assertEqual(self.window.furigana_entry.get_text(), "中国[ちゅうごく] 人[じん]")
+
+        self.window.reset_auto_furigana()
+        self.assertFalse(self.window._furigana_manual)
+        self.assertEqual(self.window.furigana_entry.get_text(), "中国人[ちゅうごくひと]")
+
+    def test_draft_mapping_and_card_types(self) -> None:
+        self.window.expression_entry.set_text("中国人")
+        self.window.reading_entry.set_text("ちゅうごくじん")
+        _set_text(self.window.main_def_view, "中国人，中国籍人士")
+        _set_text(self.window.sentence_view, "私は中国人です。")
+        self.window.sentence_furigana_entry.set_text("私[わたし]は中国人[ちゅうごくじん]です。")
+        self.window.hint_entry.set_text("国籍表达")
+        self.window.misc_info_entry.set_text("NHK News")
+        self.window.tags_entry.set_text("lapis-miner jlpt-n5")
+
+        img_file = self.tmp_path / "shot.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.window.set_picture_attachment(img_file)
+        self.window.picture_attach_check.set_active(True)
+
+        self.window.set_card_type(CardType.WORD_AND_SENTENCE)
+        draft = self.window.build_note_draft()
+        fields = draft.to_anki_fields()
+
+        self.assertEqual(draft.deck_name, "japanese")
+        self.assertEqual(draft.model_name, "Lapis")
+        self.assertEqual(fields["Expression"], "中国人")
+        self.assertEqual(fields["ExpressionReading"], "ちゅうごくじん")
+        self.assertEqual(fields["ExpressionFurigana"], "中国人[ちゅうごくじん]")
+        self.assertEqual(fields["MainDefinition"], "中国人，中国籍人士")
+        self.assertEqual(fields["Sentence"], "私は中国人です。")
+        self.assertEqual(fields["SentenceFurigana"], "私[わたし]は中国人[ちゅうごくじん]です。")
+        self.assertEqual(fields["Hint"], "国籍表达")
+        self.assertEqual(fields["MiscInfo"], "NHK News")
+        self.assertEqual(fields["IsWordAndSentenceCard"], "x")
+        self.assertEqual(fields["IsSentenceCard"], "")
+        self.assertEqual(fields["IsClickCard"], "")
+        self.assertEqual(fields["IsAudioCard"], "")
+        self.assertEqual(draft.tags, ["lapis-miner", "jlpt-n5"])
+        self.assertEqual(draft.picture_path, str(img_file))
+
+        # Unchecking picture attachment omits picture_path from draft
+        self.window.picture_attach_check.set_active(False)
+        self.assertIsNone(self.window.build_note_draft().picture_path)
+
+        # Verify all other Lapis card types toggle the right field
+        for ct, field_key in [
+            (CardType.VOCAB, None),
+            (CardType.SENTENCE, "IsSentenceCard"),
+            (CardType.CLICK, "IsClickCard"),
+            (CardType.AUDIO, "IsAudioCard"),
+        ]:
+            self.window.set_card_type(ct)
+            f = self.window.build_note_draft().to_anki_fields()
+            for key in ("IsWordAndSentenceCard", "IsSentenceCard", "IsClickCard", "IsAudioCard"):
+                self.assertEqual(f[key], "x" if key == field_key else "")
+
+    def test_compound_lookup_and_fill_in(self) -> None:
+        self.window.expression_entry.set_text("中国人")
+        self.window.trigger_lookup()
+
+        self.assertTrue(self.window.lookup_revealer.get_reveal_child())
+        self.assertTrue(self.window.compound_box.get_visible())
+        self.assertTrue(self.window.pitch_badge.get_visible())
+        self.assertTrue(self.window.freq_badge.get_visible())
+
+        # Fill reading & definition from compound breakdown
+        assert self.window._last_lookup is not None
+        self.window._apply_compound_fill(self.window._last_lookup, include_reading=True)
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
+        self.assertEqual(self.window.furigana_entry.get_text(), "中国人[ちゅうごくじん]")
+        self.assertIn("中国", _get_text(self.window.main_def_view))
+        self.assertIn("人", _get_text(self.window.main_def_view))
+        self.assertIn("yomitan-glossary", _get_text(self.window.glossary_view))
+
+        # Fill definition only preserves custom reading
+        self.window.reading_entry.set_text("カスタム")
+        self.window._apply_compound_fill(self.window._last_lookup, include_reading=False)
+        self.assertEqual(self.window.reading_entry.get_text(), "カスタム")
+
+    def test_llm_audio_ocr_duplicate_and_add_to_anki(self) -> None:
+        self.anki.duplicates = [999]
+        self.window.expression_entry.set_text("中国人")
+        self.window.check_duplicate_async("中国人")
+        self.assertTrue(self.window.dup_badge.get_visible())
+
+        # LLM analysis populates reading, furigana, definition, sentence furigana, hint
+        self.window.trigger_llm_analyze()
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
+        self.assertIn("中国人，中国籍人士", _get_text(self.window.main_def_view))
+        self.assertIn("例句翻译：我是中国人。", _get_text(self.window.main_def_view))
+
+        # Audio fetch & play
+        self.window.trigger_fetch_audio()
+        self.assertIsNotNone(self.window._audio_path)
+        self.assertTrue(self.window.play_audio_btn.get_sensitive())
+        self.window.trigger_play_audio()
+        self.assertEqual(len(self.audio.played), 1)
+
+        # Microphone recording toggle start/stop
+        self.window.record_audio_btn.set_active(True)
+        self.assertIsNotNone(self.window._recording_session)
+        self.window.record_audio_btn.set_active(False)
+        self.assertIsNone(self.window._recording_session)
+        self.assertTrue(str(self.window._audio_path).endswith("recorded.wav"))
+
+        # Add to Anki
+        self.window.allow_dup_check.set_active(True)
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), 1)
+        draft, allow_dup = self.anki.added_notes[0]
+        self.assertEqual(draft.expression, "中国人")
+        self.assertTrue(allow_dup)
+        # Form cleared after successful add
+        self.assertEqual(self.window.expression_entry.get_text(), "")
+
+    def test_capture_payload_and_ocr_result(self) -> None:
+        payload = CapturePayload(
+            expression="中国人",
+            sentence="私は中国人です。",
+            reading="",
+            definition="",
+            url="https://example.jp/article",
+            title="日本語記事",
+            is_sentence=False,
+        )
+        self.window.apply_capture_payload(payload, auto_lookup=True)
+        self.assertEqual(self.window.expression_entry.get_text(), "中国人")
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は中国人です。")
+        self.assertIn("日本語記事", self.window.misc_info_entry.get_text())
+
+        # Sentence capture switches card type
+        sent_payload = CapturePayload(
+            expression="東京で働いています。",
+            sentence="東京で働いています。",
+            is_sentence=True,
+        )
+        self.window.apply_capture_payload(sent_payload, auto_lookup=False)
+        self.assertEqual(self.window.get_card_type(), CardType.SENTENCE)
+
+        # OCR result with screenshot
+        img_file = self.tmp_path / "ocr.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.window.clear_fields()
+        self.window.apply_ocr_result(
+            OCRResult(text="中国人", image_path=str(img_file), backend="vision_llm")
+        )
+        self.assertEqual(self.window.expression_entry.get_text(), "中国人")
+        self.assertTrue(self.window.picture_revealer.get_reveal_child())
+
+    def test_app_bridge_quick_add(self) -> None:
+        app = LapisMinerApplication(config=self.config, services=self.services)
+        res = app._bridge_on_quick_add(
+            CapturePayload(
+                expression="中国人",
+                sentence="私は中国人です。",
+                title="Test Page",
+                url="https://example.com",
+            )
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(self.anki.added_notes), 1)
+        draft, _ = self.anki.added_notes[0]
+        self.assertEqual(draft.expression_reading, "ちゅうごくじん")
+        self.assertEqual(draft.expression_furigana, "中国人[ちゅうごくじん]")
+
+    def test_settings_window_presets_dicts_and_persistence(self) -> None:
+        saved_callbacks: list[AppConfig] = []
+        settings = SettingsWindow(
+            services=self.services,
+            on_saved=lambda cfg: saved_callbacks.append(cfg),
+        )
+        try:
+            # Verify LLM preset (DeepSeek = index 2) fills Base URL & Model
+            settings.llm_preset_row.set_selected(2)
+            self.assertEqual(settings.llm_base_url_row.get_text(), "https://api.deepseek.com/v1")
+            self.assertEqual(settings.llm_model_row.get_text(), "deepseek-chat")
+
+            # Edit Anki & Bridge settings
+            settings.default_deck_row.set_text("japanese::immersive")
+            settings.default_card_type_row.set_selected(1)  # word_and_sentence
+            settings.default_tags_row.set_text("lapis-miner anime")
+            settings.bridge_port_row.set_value(19876)
+
+            # Dictionary reorder & disable & delete
+            self.assertEqual(len(self.db.list_dictionaries()), 2)
+            settings._move_dict(self.db.list_dictionaries(), 1, -1)
+            self.assertEqual(self.db.list_dictionaries()[0].title, "Kanjium Pitch")
+            settings._toggle_dict(1, False)
+            self.assertFalse(next(d for d in self.db.dicts if d.id == 1).enabled)
+
+            cfg_file = self.tmp_path / "config.json"
+            settings.save_settings(path=cfg_file)
+            self.assertEqual(len(saved_callbacks), 1)
+
+            reloaded = AppConfig.load(cfg_file)
+            self.assertEqual(reloaded.default_deck, "japanese::immersive")
+            self.assertEqual(reloaded.default_card_type, "word_and_sentence")
+            self.assertEqual(reloaded.default_tags, ["lapis-miner", "anime"])
+            self.assertEqual(reloaded.llm_base_url, "https://api.deepseek.com/v1")
+            self.assertEqual(reloaded.llm_model, "deepseek-chat")
+            self.assertEqual(reloaded.bridge_port, 19876)
+        finally:
+            settings.destroy()
+            _flush_gtk_events()
+
+
+if __name__ == "__main__":
+    unittest.main()
