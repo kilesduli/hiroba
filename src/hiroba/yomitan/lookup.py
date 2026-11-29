@@ -20,6 +20,7 @@ from hiroba.yomitan.furigana import (
     katakana_to_hiragana,
 )
 from hiroba.yomitan.structured_content import render_glossary
+from hiroba.yomitan.tokenizer import MorphTokenizer
 
 _MAX_SCAN_LEN = 24
 _MAX_COMPOUND_SPAN = 16
@@ -175,10 +176,29 @@ def _join_furigana_parts(parts: list[str]) -> str:
 
 
 class YomitanLookupEngine:
-    """High-level Japanese dictionary lookup engine backed by DictionaryDatabase."""
+    """High-level Japanese lookup engine combining MeCab/Sudachi with Yomitan & MDX dictionaries."""
 
-    def __init__(self, db: DictionaryDatabase) -> None:
+    def __init__(
+        self,
+        db: DictionaryDatabase,
+        tokenizer: MorphTokenizer | None = None,
+        use_morphological: bool = True,
+    ) -> None:
         self.db = db
+        self.use_morphological = bool(use_morphological)
+        self._tokenizer: MorphTokenizer | None = tokenizer
+        self._tokenizer_checked: bool = tokenizer is not None
+
+    @property
+    def tokenizer(self) -> MorphTokenizer | None:
+        if not self.use_morphological:
+            return None
+        if not self._tokenizer_checked:
+            self._tokenizer_checked = True
+            self._tokenizer = MorphTokenizer()
+            if self._tokenizer.is_available:
+                logger.info("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
+        return self._tokenizer
 
     def lookup(self, text: str, max_results: int = 20) -> LookupResult:
         """Look up a Japanese word, inflected form, compound word, or sentence."""
@@ -200,9 +220,30 @@ class YomitanLookupEngine:
             )
             return res
 
-        # Fallback: compound word / multi-word decomposition
-        logger.info("[查词] %r 无精确命中，进入复合词/句段 DP 切分", query)
+        # Stage 2: Hybrid morphological tokenizer (MeCab/Sudachi) + imported dictionaries
+        tok = self.tokenizer
+        if tok is not None and tok.is_available:
+            logger.info("[查词] %r 无精确命中，进入「%s + 词典」联合分词", query, tok.backend_name)
+            hybrid_res = self._decompose_with_tokenizer(query, tok)
+            if hybrid_res is not None:
+                return hybrid_res
+
+        # Stage 3: Built-in dictionary DP fallback
+        logger.info("[查词] %r 无精确命中，进入词典 DP 切分", query)
         return self._decompose_compound(query)
+
+    def annotate_sentence_furigana(self, sentence: str) -> str:
+        """Return Anki bracket furigana for a sentence using MeCab/Sudachi or dictionary DP."""
+        cleaned = (sentence or "").strip()
+        if not cleaned or not has_kanji(cleaned):
+            return cleaned
+        tok = self.tokenizer
+        if tok is not None and tok.is_available:
+            res = self._decompose_with_tokenizer(cleaned, tok)
+            if res is not None and res.suggested_furigana:
+                return res.suggested_furigana
+        res = self._decompose_compound(cleaned)
+        return res.suggested_furigana or cleaned
 
     def lookup_sentence_prefix(self, sentence: str, offset: int = 0) -> LookupResult:
         """Look up the longest matching word or compound starting at sentence[offset:]."""
@@ -413,6 +454,176 @@ class YomitanLookupEngine:
             pitches=pitches,
             frequencies=frequencies,
             is_compound_fallback=False,
+        )
+
+    def _decompose_with_tokenizer(
+        self,
+        text: str,
+        tok: MorphTokenizer,
+    ) -> LookupResult | None:
+        """Hybrid decomposition: MeCab/Sudachi segmentation + readings merged with imported dictionaries."""
+        raw_tokens = tok.tokenize(text)
+        if not raw_tokens:
+            return None
+
+        logger.info(
+            "[形态素:%s] %r -> %s",
+            tok.backend_name,
+            text,
+            " + ".join(
+                f"{t.surface}[{t.reading or '?'}]({t.pos or '-'})"
+                for t in raw_tokens
+            ),
+        )
+
+        # Collect 2-token and 3-token merged candidates so dictionary entries (e.g. 食べ物 / お願い)
+        # can reunite over-split morphemes while keeping MeCab's readings.
+        merge_exprs: list[str] = []
+        n_tok = len(raw_tokens)
+        for i in range(n_tok):
+            for span_len in (2, 3):
+                if i + span_len > n_tok:
+                    continue
+                slice_toks = raw_tokens[i : i + span_len]
+                # Never merge across sentence punctuation or whitespace
+                if any(
+                    t.pos in ("記号", "補助記号")
+                    or any(ch in _SENTENCE_BREAKS or ch.isspace() for ch in t.surface)
+                    for t in slice_toks
+                ):
+                    continue
+                joined = "".join(t.surface for t in slice_toks)
+                if joined != text:
+                    merge_exprs.append(joined)
+
+        # Also batch-fetch every single token's surface and base_form from imported dictionaries
+        single_exprs: list[str] = []
+        single_kana: list[str] = []
+        for t in raw_tokens:
+            single_exprs.append(t.surface)
+            if t.base_form and t.base_form != t.surface:
+                single_exprs.append(t.base_form)
+            if is_kana(t.surface):
+                single_kana.append(katakana_to_hiragana(t.surface, keep_prolonged=False))
+
+        expr_rows = self.db.find_terms_by_expressions(merge_exprs + single_exprs)
+        kana_rows = self.db.find_terms_by_readings(single_kana)
+        expr_index, kana_index = self._index_rows(expr_rows, kana_rows)
+
+        # Dictionary-guided merge pass (greedy longest 3 -> 2 -> 1)
+        merged_segments: list[tuple[str, str, str, list[TermEntry]]] = []
+        i = 0
+        while i < n_tok:
+            did_merge = False
+            for span_len in (3, 2):
+                if i + span_len > n_tok:
+                    continue
+                slice_toks = raw_tokens[i : i + span_len]
+                if any(
+                    t.pos in ("記号", "補助記号")
+                    or any(ch in _SENTENCE_BREAKS or ch.isspace() for ch in t.surface)
+                    for t in slice_toks
+                ):
+                    continue
+                joined = "".join(t.surface for t in slice_toks)
+                if joined == text:
+                    continue
+                cands = [DeinflectionCandidate(term=joined)]
+                entries = self._resolve_candidates(joined, cands, expr_index, kana_index, max_results=6)
+                if entries:
+                    morph_read = "".join(t.reading or t.surface for t in slice_toks)
+                    merged_segments.append((joined, joined, morph_read, entries))
+                    logger.info(
+                        "[词典合并] %s -> 合并为词典词条 %r (%d 条 @ %s)",
+                        " + ".join(t.surface for t in slice_toks),
+                        joined,
+                        len(entries),
+                        entries[0].dictionary,
+                    )
+                    i += span_len
+                    did_merge = True
+                    break
+            if did_merge:
+                continue
+
+            t = raw_tokens[i]
+            cands = [DeinflectionCandidate(term=t.surface)]
+            if t.base_form and t.base_form != t.surface:
+                cands.append(DeinflectionCandidate(term=t.base_form, reasons=[t.pos or "原形"]))
+            entries = self._resolve_candidates(t.surface, cands, expr_index, kana_index, max_results=8)
+            merged_segments.append((t.surface, t.base_form, t.reading, entries))
+            i += 1
+
+        # Build CompoundComponents combining MeCab readings with dictionary definitions
+        components: list[CompoundComponent] = []
+        dict_hit_notes: list[str] = []
+
+        for idx, (seg_text, _base_form, morph_read, entries) in enumerate(merged_segments):
+            prev_text = merged_segments[idx - 1][0] if idx > 0 else ""
+            next_text = merged_segments[idx + 1][0] if idx + 1 < len(merged_segments) else ""
+
+            reordered = (
+                self._rank_component_entries(seg_text, entries, prev_text=prev_text, next_text=next_text)
+                if entries
+                else []
+            )
+            chosen = reordered[0] if reordered else None
+
+            # Reading priority:
+            # 1) MeCab/Sudachi context-aware hiragana reading (handles multi-reading kanji & unknown-to-dict nouns!)
+            # 2) Ranked dictionary reading fallback (if MeCab returned empty/unknown '*')
+            # 3) Literal surface (kana/punctuation)
+            if morph_read and not has_kanji(morph_read):
+                comp_reading = morph_read
+            elif chosen is not None and chosen.reading and not has_kanji(chosen.reading):
+                if chosen.deinflection_reasons and seg_text != chosen.expression:
+                    comp_reading = _inflected_reading(seg_text, chosen.expression, chosen.reading)
+                else:
+                    comp_reading = chosen.reading
+            else:
+                comp_reading = seg_text
+
+            comp_furigana = build_furigana(seg_text, comp_reading)
+            summary = ""
+            if chosen is not None:
+                summary = "; ".join(chosen.glossary_text[:2])
+                if len(summary) > 120:
+                    summary = summary[:117] + "..."
+                dict_hit_notes.append(f"{seg_text}({len(reordered)}条@{chosen.dictionary})")
+
+            components.append(
+                CompoundComponent(
+                    text=seg_text,
+                    reading=comp_reading,
+                    furigana=comp_furigana,
+                    summary=summary,
+                    entries=reordered,
+                )
+            )
+
+        suggested_reading = "".join(c.reading for c in components)
+        suggested_furigana = _join_furigana_parts([c.furigana for c in components])
+
+        if dict_hit_notes:
+            logger.info("[词典关联] %s", ", ".join(dict_hit_notes))
+        logger.info(
+            "[分词:%s+词典] %r -> %s | 读音=%r, 振假名=%r",
+            tok.backend_name,
+            text,
+            " + ".join(f"{c.text}[{c.reading}]" for c in components),
+            suggested_reading,
+            suggested_furigana,
+        )
+
+        return LookupResult(
+            query=text,
+            exact_entries=[],
+            components=components,
+            suggested_reading=suggested_reading,
+            suggested_furigana=suggested_furigana,
+            pitches=[],
+            frequencies=[],
+            is_compound_fallback=True,
         )
 
     def _decompose_compound(self, text: str) -> LookupResult:

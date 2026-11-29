@@ -400,6 +400,33 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         page.add(import_group)
 
+        # Morphological Tokenizer (MeCab / Sudachi / fugashi) + Dictionary hybrid group
+        from hiroba.yomitan.tokenizer import detect_tokenizer_status
+
+        tok_info = detect_tokenizer_status()
+        tok_group = Adw.PreferencesGroup(
+            title="日语形态素分词引擎（MeCab / Sudachi）",
+            description="独立于导入词典进行复合词与整句分词注音，并与下方词典联合查询释义",
+        )
+        tok_status_row = Adw.ActionRow(
+            title=str(tok_info["name"]),
+            subtitle=str(tok_info["detail"]),
+        )
+        tok_dot = Gtk.Box()
+        tok_dot.set_valign(Gtk.Align.CENTER)
+        tok_dot.add_css_class("status-dot")
+        tok_dot.add_css_class("status-dot-ok" if tok_info["available"] else "status-dot-err")
+        tok_status_row.add_prefix(tok_dot)
+        tok_group.add(tok_status_row)
+
+        self.use_morph_tok_row = Adw.SwitchRow(
+            title="启用形态素引擎与词典联合分词",
+            subtitle="优先精确查词典，未命中时用 MeCab/Sudachi 切分注音并从导入词典补全释义",
+        )
+        self.use_morph_tok_row.set_active(bool(self.config.use_morphological_tokenizer))
+        tok_group.add(self.use_morph_tok_row)
+        page.add(tok_group)
+
         self.mdx_folders_group = Adw.PreferencesGroup(
             title="MDX 扫描目录",
             description="已记住的本地词典目录，可随时一键重新扫描新增 .mdx 文件",
@@ -1545,6 +1572,9 @@ class SettingsWindow(Adw.PreferencesWindow):
             self._voicevox_url_value.strip() or "http://127.0.0.1:50021"
         )
         self.config.voicevox_speaker = int(self._voicevox_speaker_value)
+
+        # Dictionary tokenizer
+        self.config.use_morphological_tokenizer = bool(self.use_morph_tok_row.get_active())
 
         # Bridge
         self.config.bridge_enabled = bool(self.bridge_enable_row.get_active())

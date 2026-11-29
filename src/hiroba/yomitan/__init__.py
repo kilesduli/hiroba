@@ -20,10 +20,14 @@ from hiroba.yomitan.structured_content import (
     render_structured_content_html,
     render_structured_content_text,
 )
+from hiroba.yomitan.tokenizer import MorphToken, MorphTokenizer, detect_tokenizer_status
 
 __all__ = [
     "DictionaryDatabase",
+    "MorphToken",
+    "MorphTokenizer",
     "YomitanLookupEngine",
+    "detect_tokenizer_status",
     "DeinflectionCandidate",
     "deinflect",
     "build_furigana",

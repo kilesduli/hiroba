@@ -115,7 +115,10 @@ class HirobaApplication(Adw.Application):
             from hiroba.yomitan import DictionaryDatabase, YomitanLookupEngine
 
             db = DictionaryDatabase(self.config.db_path)
-            lookup_engine = YomitanLookupEngine(db)
+            lookup_engine = YomitanLookupEngine(
+                db,
+                use_morphological=bool(self.config.use_morphological_tokenizer),
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to initialize Yomitan engine: %s", exc)
 
@@ -209,6 +212,12 @@ class HirobaApplication(Adw.Application):
         self.services.anki = self._build_anki_client()
         self.services.llm = self._build_llm_client()
         self.services.audio = self._build_audio_service()
+        if self.services.lookup_engine is not None and hasattr(
+            self.services.lookup_engine, "use_morphological"
+        ):
+            self.services.lookup_engine.use_morphological = bool(
+                new_config.use_morphological_tokenizer
+            )
 
         bridge_changed = (
             bool(new_config.bridge_enabled) != self._bridge_enabled
