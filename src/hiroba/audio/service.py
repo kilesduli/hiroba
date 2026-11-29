@@ -27,6 +27,22 @@ class AudioError(Exception):
 _JPOD101_INVALID_MD5 = "7e2c2f954ef6051373ba916f000168dc"
 _JPOD101_INVALID_SIZE = 52288
 
+DEFAULT_AUDIO_SOURCE_ORDER: tuple[str, ...] = ("jpod101", "voicevox", "google_tts")
+
+
+def normalize_audio_order(order: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Return deduplicated list of all concrete audio sources in priority order."""
+    known = set(DEFAULT_AUDIO_SOURCE_ORDER)
+    out: list[str] = []
+    for item in order or ():
+        key = str(item).strip().lower()
+        if key in known and key not in out:
+            out.append(key)
+    for item in DEFAULT_AUDIO_SOURCE_ORDER:
+        if item not in out:
+            out.append(item)
+    return out
+
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -242,7 +258,16 @@ class AudioService:
         }
 
         if chosen == "auto":
-            order = ["jpod101", "voicevox", "google_tts"]
+            ordered = normalize_audio_order(getattr(self.config, "audio_source_order", None))
+            enabled_raw = getattr(self.config, "audio_enabled_sources", None)
+            enabled = (
+                set(DEFAULT_AUDIO_SOURCE_ORDER)
+                if enabled_raw is None
+                else {str(x).strip().lower() for x in enabled_raw}
+            )
+            order = [s for s in ordered if s in enabled]
+            if not order:
+                raise AudioError("所有在线音频来源均已关闭，请在设置中启用至少一个音源。")
         elif chosen in fetchers:
             order = [chosen]
         else:

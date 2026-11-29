@@ -104,12 +104,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Active media & Lapis metadata state
         self._audio_path: str | None = None
+        self._recorded_audio_path: str | None = None
         self._last_audio_key: tuple[str, str, str] | None = None
-        self._current_audio_source: str = (
-            self.config.audio_source
-            if self.config.audio_source in _CONCRETE_AUDIO_SOURCE_IDS
-            else "jpod101"
-        )
+        self._current_audio_source: str = self._default_concrete_audio_source()
         self._audio_source_overridden: bool = False
         self._recording_session: Any | None = None
         self._picture_path: str | None = None
@@ -914,34 +911,80 @@ class MainWindow(Adw.ApplicationWindow):
             )
             box.append(btn)
 
+        # Local recording item (shown when a local recording exists or is active)
+        self._local_audio_menu_btn = Gtk.Button()
+        self._local_audio_menu_btn.add_css_class("flat")
+        local_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        local_lbl = Gtk.Label(label="本地录音（麦克风录制）")
+        local_lbl.set_xalign(0.0)
+        local_lbl.set_hexpand(True)
+        local_check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+        local_check.set_visible(False)
+        self._audio_source_checks["local"] = local_check
+        local_row.append(local_lbl)
+        local_row.append(local_check)
+        self._local_audio_menu_btn.set_child(local_row)
+        self._local_audio_menu_btn.set_visible(False)
+        self._local_audio_menu_btn.connect(
+            "clicked",
+            lambda *_, pop=popover: (pop.popdown(), self.set_audio_source("local")),
+        )
+        box.append(self._local_audio_menu_btn)
+
         popover.set_child(box)
         self.audio_source_btn.set_popover(popover)
         self._sync_audio_source_button()
 
     def _default_concrete_audio_source(self) -> str:
         cfg_src = (self.config.audio_source or "auto").strip().lower()
-        return cfg_src if cfg_src in _CONCRETE_AUDIO_SOURCE_IDS else "jpod101"
+        if cfg_src in _CONCRETE_AUDIO_SOURCE_IDS:
+            return cfg_src
+        enabled = set(getattr(self.config, "audio_enabled_sources", None) or _CONCRETE_AUDIO_SOURCE_IDS)
+        order = getattr(self.config, "audio_source_order", None) or ["jpod101", "voicevox", "google_tts"]
+        for s in order:
+            if s in _CONCRETE_AUDIO_SOURCE_IDS and s in enabled:
+                return s
+        return "jpod101"
 
     def _sync_audio_source_button(self) -> None:
-        cur = (
-            self._current_audio_source
-            if self._current_audio_source in _CONCRETE_AUDIO_SOURCE_IDS
-            else self._default_concrete_audio_source()
-        )
-        short_lbl = "JPod"
-        full_desc = "选择音频来源"
-        for src_id, short, desc in QUICK_AUDIO_SOURCES:
-            if src_id == cur:
-                short_lbl = short
-                full_desc = desc
-            chk = self._audio_source_checks.get(src_id)
-            if chk is not None:
-                chk.set_visible(src_id == cur)
+        cur = self._current_audio_source
+        if cur != "local" and cur not in _CONCRETE_AUDIO_SOURCE_IDS:
+            cur = self._default_concrete_audio_source()
+
+        has_local = bool(self._recorded_audio_path) or cur == "local"
+        if hasattr(self, "_local_audio_menu_btn"):
+            self._local_audio_menu_btn.set_visible(has_local)
+
+        if cur == "local":
+            short_lbl = "本地"
+            full_desc = "本地录音（麦克风录制）"
+        else:
+            short_lbl = "JPod"
+            full_desc = "选择音频来源"
+            for src_id, short, desc in QUICK_AUDIO_SOURCES:
+                if src_id == cur:
+                    short_lbl = short
+                    full_desc = desc
+                    break
+
+        for sid, chk in self._audio_source_checks.items():
+            chk.set_visible(sid == cur)
+
         self.audio_source_btn.set_label(short_lbl)
         self.audio_source_btn.set_tooltip_text(f"当前音频来源：{full_desc}（点击切换其他音源）")
 
     def set_audio_source(self, source_id: str, fetch_and_play: bool = True) -> None:
-        """Switch concrete audio source for the current card and optionally fetch + play immediately."""
+        """Switch concrete audio source (or local recording) for the current card."""
+        if source_id == "local":
+            self._current_audio_source = "local"
+            self._audio_source_overridden = True
+            self._sync_audio_source_button()
+            if self._recorded_audio_path and Path(self._recorded_audio_path).is_file():
+                self.set_audio_attachment(self._recorded_audio_path)
+                if fetch_and_play:
+                    self.trigger_play_audio()
+            return
+
         if source_id not in _CONCRETE_AUDIO_SOURCE_IDS:
             return
         self._current_audio_source = source_id
@@ -1040,6 +1083,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.dup_badge.set_visible(False)
         self.lookup_revealer.set_reveal_child(False)
         self.set_audio_attachment(None)
+        self._recorded_audio_path = None
         self._audio_source_overridden = False
         self._current_audio_source = self._default_concrete_audio_source()
         self._sync_audio_source_button()
@@ -1463,7 +1507,13 @@ class MainWindow(Adw.ApplicationWindow):
         """Automatically request audio in background after filling a result."""
         if (self.config.audio_source or "auto") == "none":
             return
+        if (self.config.audio_source or "auto") == "auto" and not getattr(
+            self.config, "audio_enabled_sources", ["jpod101"]
+        ):
+            return
         if self.services.audio is None or self._recording_session is not None:
+            return
+        if self._current_audio_source == "local" and self._audio_path:
             return
         expr = self.expression_entry.get_text().strip()
         reading = self.reading_entry.get_text().strip()
@@ -1498,6 +1548,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         if source_override is not None:
             req_source = source_override
+        elif self._current_audio_source == "local":
+            if not auto_triggered:
+                if self._audio_path and Path(self._audio_path).is_file():
+                    self.trigger_play_audio()
+                else:
+                    self.show_toast("请先点击麦克风录制本地发音，或切换其他音源")
+            return
         elif self._audio_source_overridden:
             req_source = self._current_audio_source
         else:
@@ -1578,6 +1635,9 @@ class MainWindow(Adw.ApplicationWindow):
         if btn.get_active():
             try:
                 self._recording_session = audio.start_recording()
+                self._current_audio_source = "local"
+                self._audio_source_overridden = True
+                self._sync_audio_source_button()
                 btn.set_icon_name("media-playback-stop-symbolic")
                 btn.add_css_class("recording-active")
                 self.audio_badge_label.set_text("● 录音中")
@@ -1594,7 +1654,11 @@ class MainWindow(Adw.ApplicationWindow):
             if session is not None:
                 try:
                     recorded_path = session.stop()
+                    self._recorded_audio_path = str(recorded_path)
+                    self._current_audio_source = "local"
+                    self._audio_source_overridden = True
                     self.set_audio_attachment(recorded_path)
+                    self._sync_audio_source_button()
                     self.status_label.set_text("录音完成")
                     self.show_toast("自定义发音已录制")
                 except Exception as exc:  # noqa: BLE001

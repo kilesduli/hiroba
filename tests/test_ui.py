@@ -430,12 +430,17 @@ class TestHirobaUI(unittest.TestCase):
         self.window.trigger_llm_analyze()
         self.assertEqual(len(self.audio.played), 3)
 
-        # Microphone recording toggle start/stop
+        # Microphone recording toggle start/stop -> audio source button switches to "本地"
         self.window.record_audio_btn.set_active(True)
         self.assertIsNotNone(self.window._recording_session)
+        self.assertEqual(self.window.audio_source_btn.get_label(), "本地")
         self.window.record_audio_btn.set_active(False)
         self.assertIsNone(self.window._recording_session)
+        self.assertEqual(self.window.audio_source_btn.get_label(), "本地")
         self.assertTrue(str(self.window._audio_path).endswith("recorded.wav"))
+        # Clicking fetch_audio_btn while in "本地" mode plays the local recording directly!
+        self.window.trigger_fetch_audio(auto_triggered=False)
+        self.assertEqual(len(self.audio.played), 4)
 
         # Add to Anki
         self.window.allow_dup_check.set_active(True)

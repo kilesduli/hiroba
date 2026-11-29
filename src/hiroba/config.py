@@ -62,7 +62,13 @@ class AppConfig:
     ocr_attach_screenshot: bool = True
 
     # Audio
-    audio_source: str = "auto"  # auto | jpod101 | google_tts | voicevox | none
+    audio_source: str = "auto"  # legacy override; "auto" uses audio_source_order + audio_enabled_sources
+    audio_source_order: list[str] = field(
+        default_factory=lambda: ["jpod101", "voicevox", "google_tts"]
+    )
+    audio_enabled_sources: list[str] = field(
+        default_factory=lambda: ["jpod101", "voicevox", "google_tts"]
+    )
     audio_auto_play_on_fetch: bool = False
     voicevox_url: str = "http://127.0.0.1:50021"
     voicevox_speaker: int = 1

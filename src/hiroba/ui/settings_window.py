@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from hiroba.config import AppConfig
 from hiroba.hotkeys import (
@@ -160,6 +160,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self._dict_rows: list[Gtk.Widget] = []
         self._folder_rows: list[Gtk.Widget] = []
         self._ocr_status_rows: list[Gtk.Widget] = []
+        self._audio_source_rows: list[Gtk.Widget] = []
         self._shortcut_values: dict[str, str] = {}
         self._shortcut_buttons: dict[str, Gtk.ToggleButton] = {}
         self._applying_preset = False
@@ -786,7 +787,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         # OCR Group
         self.ocr_group = Adw.PreferencesGroup(
             title="截图 OCR 设置",
-            description="按下方引擎优先级从上到下依次尝试已启用且可用的引擎，失败自动回退",
+            description="拖动左侧 ⋮⋮ 调整优先级，按从上到下顺序尝试已启用且可用的引擎",
         )
 
         self.ocr_attach_row = Adw.SwitchRow(
@@ -804,54 +805,37 @@ class SettingsWindow(Adw.PreferencesWindow):
             if self.config.ocr_enabled_backends is not None
             else DEFAULT_OCR_BACKEND_ORDER
         )
-        self._tesseract_lang_value: str = self.config.ocr_tesseract_lang
-        self.tesseract_lang_row: Adw.EntryRow | None = None
+        self._tesseract_lang_value: str = self.config.ocr_tesseract_lang or "jpn+jpn_vert+eng"
 
         self._populate_ocr_backend_statuses()
         page.add(self.ocr_group)
 
-        # Audio Group
-        audio_group = Adw.PreferencesGroup(
+        # Audio Group (same drag-priority + enable/disable logic as OCR)
+        self.audio_group = Adw.PreferencesGroup(
             title="日语发音音频",
-            description="支持真人词典音频、本地 VOICEVOX 及 TTS 回退",
+            description="拖动左侧 ⋮⋮ 调整获取顺序，按从上到下依次尝试已启用的音源",
         )
-
-        self.audio_source_row = Adw.ComboRow(title="音频来源")
-        self.audio_source_row.set_model(Gtk.StringList.new([lbl for _, lbl, _ in AUDIO_SOURCES]))
-        _configure_full_text_combo_row(
-            self.audio_source_row,
-            descriptions=[desc for _, _, desc in AUDIO_SOURCES],
-        )
-        src_ids = [sid for sid, _, _ in AUDIO_SOURCES]
-        sel_idx = src_ids.index(self.config.audio_source) if self.config.audio_source in src_ids else 0
-        self.audio_source_row.set_selected(sel_idx)
-        self.audio_source_row.set_subtitle(AUDIO_SOURCES[sel_idx][2])
-
-        def _on_audio_source_changed(row: Adw.ComboRow, _pspec: Any) -> None:
-            i = row.get_selected()
-            if 0 <= i < len(AUDIO_SOURCES):
-                row.set_subtitle(AUDIO_SOURCES[i][2])
-
-        self.audio_source_row.connect("notify::selected", _on_audio_source_changed)
-        audio_group.add(self.audio_source_row)
 
         self.audio_auto_play_row = Adw.SwitchRow(
             title="自动请求音频后自动播放",
             subtitle="仅在填入结果自动获取音频时生效；手动点击播放按钮始终自动播放",
         )
         self.audio_auto_play_row.set_active(bool(self.config.audio_auto_play_on_fetch))
-        audio_group.add(self.audio_auto_play_row)
+        self.audio_group.add(self.audio_auto_play_row)
 
-        self.voicevox_url_row = Adw.EntryRow(title="VOICEVOX URL")
-        self.voicevox_url_row.set_text(self.config.voicevox_url)
-        audio_group.add(self.voicevox_url_row)
+        from hiroba.audio.service import DEFAULT_AUDIO_SOURCE_ORDER, normalize_audio_order
 
-        self.voicevox_speaker_row = Adw.SpinRow.new_with_range(0, 200, 1)
-        self.voicevox_speaker_row.set_title("VOICEVOX 说话人 ID")
-        self.voicevox_speaker_row.set_value(int(self.config.voicevox_speaker))
-        audio_group.add(self.voicevox_speaker_row)
+        self._audio_order: list[str] = normalize_audio_order(self.config.audio_source_order)
+        self._audio_enabled: set[str] = set(
+            self.config.audio_enabled_sources
+            if self.config.audio_enabled_sources is not None
+            else DEFAULT_AUDIO_SOURCE_ORDER
+        )
+        self._voicevox_url_value: str = self.config.voicevox_url or "http://127.0.0.1:50021"
+        self._voicevox_speaker_value: int = int(self.config.voicevox_speaker)
 
-        page.add(audio_group)
+        self._populate_audio_source_rows()
+        page.add(self.audio_group)
 
         # Browser Extension Bridge Group
         bridge_group = Adw.PreferencesGroup(
@@ -1113,12 +1097,166 @@ class SettingsWindow(Adw.PreferencesWindow):
             btn.set_label(format_accel_human(val))
         self.add_toast(Adw.Toast.new("已恢复默认快捷键"))
 
-    def _populate_ocr_backend_statuses(self) -> None:
-        # Preserve any unsaved Tesseract lang edits across reorders
-        if self.tesseract_lang_row is not None:
-            self._tesseract_lang_value = self.tesseract_lang_row.get_text()
-            self.tesseract_lang_row = None
+    @staticmethod
+    def _reorder_id_list(items: list[str], src_id: str, dst_id: str) -> list[str]:
+        if src_id == dst_id or src_id not in items or dst_id not in items:
+            return list(items)
+        new_list = [x for x in items if x != src_id]
+        dst_idx = new_list.index(dst_id)
+        if items.index(src_id) < items.index(dst_id):
+            new_list.insert(dst_idx + 1, src_id)
+        else:
+            new_list.insert(dst_idx, src_id)
+        return new_list
 
+    def _attach_drag_reorder(
+        self,
+        row: Adw.ActionRow,
+        item_id: str,
+        group_tag: str,
+        on_reorder: Callable[[str, str], None],
+    ) -> Gtk.Image:
+        """Add a 2x3 drag-handle prefix icon and GTK4 drag-and-drop reordering to a row."""
+        handle = Gtk.Image.new_from_icon_name("list-drag-handle-symbolic")
+        handle.add_css_class("drag-handle")
+        handle.set_valign(Gtk.Align.CENTER)
+        handle.set_tooltip_text("上下拖动调整优先级")
+        handle.set_cursor(Gdk.Cursor.new_from_name("grab"))
+
+        drag_src = Gtk.DragSource()
+        drag_src.set_actions(Gdk.DragAction.MOVE)
+        token = f"{group_tag}:{item_id}"
+
+        def _on_prepare(_src: Gtk.DragSource, _x: float, _y: float) -> Gdk.ContentProvider:
+            return Gdk.ContentProvider.new_for_value(token)
+
+        def _on_drag_begin(src: Gtk.DragSource, _drag: Gdk.Drag) -> None:
+            paintable = Gtk.WidgetPaintable.new(row)
+            src.set_icon(paintable, 16, 16)
+
+        drag_src.connect("prepare", _on_prepare)
+        drag_src.connect("drag-begin", _on_drag_begin)
+        row.add_controller(drag_src)
+
+        drop_target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+
+        def _on_enter(_target: Gtk.DropTarget, _x: float, _y: float) -> Gdk.DragAction:
+            row.add_css_class("drag-drop-target")
+            return Gdk.DragAction.MOVE
+
+        def _on_leave(_target: Gtk.DropTarget) -> None:
+            row.remove_css_class("drag-drop-target")
+
+        def _on_drop(_target: Gtk.DropTarget, value: Any, _x: float, _y: float) -> bool:
+            row.remove_css_class("drag-drop-target")
+            if not isinstance(value, str) or not value.startswith(f"{group_tag}:"):
+                return False
+            src_id = value.split(":", 1)[1]
+            if src_id and src_id != item_id:
+                on_reorder(src_id, item_id)
+                return True
+            return False
+
+        drop_target.connect("enter", _on_enter)
+        drop_target.connect("leave", _on_leave)
+        drop_target.connect("drop", _on_drop)
+        row.add_controller(drop_target)
+        return handle
+
+    def _make_tesseract_config_button(self, parent_row: Adw.ActionRow, base_detail: str) -> Gtk.MenuButton:
+        """Create a compact gear popover button for Tesseract language settings."""
+        btn = Gtk.MenuButton(icon_name="emblem-system-symbolic")
+        btn.add_css_class("flat")
+        btn.add_css_class("circular")
+        btn.set_valign(Gtk.Align.CENTER)
+        btn.set_tooltip_text("配置 Tesseract 语言包")
+
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        box.set_size_request(260, -1)
+
+        title = Gtk.Label(label="Tesseract 语言包")
+        title.set_xalign(0.0)
+        title.add_css_class("heading")
+        box.append(title)
+
+        entry = Gtk.Entry()
+        entry.set_text(self._tesseract_lang_value)
+        entry.set_placeholder_text("jpn+jpn_vert+eng")
+
+        def _on_changed(e: Gtk.Entry) -> None:
+            self._tesseract_lang_value = e.get_text().strip() or "jpn+jpn_vert+eng"
+            parent_row.set_subtitle(f"语言包: {self._tesseract_lang_value} · {base_detail}")
+
+        entry.connect("changed", _on_changed)
+        box.append(entry)
+
+        hint = Gtk.Label(label="自动兼容 jpn 与 script/Japanese 模型，按图片横竖排切换")
+        hint.set_xalign(0.0)
+        hint.set_wrap(True)
+        hint.add_css_class("dim-label")
+        hint.add_css_class("caption")
+        box.append(hint)
+
+        pop.set_child(box)
+        btn.set_popover(pop)
+        return btn
+
+    def _make_voicevox_config_button(self, parent_row: Adw.ActionRow) -> Gtk.MenuButton:
+        """Create a compact gear popover button for VOICEVOX URL & speaker settings."""
+        btn = Gtk.MenuButton(icon_name="emblem-system-symbolic")
+        btn.add_css_class("flat")
+        btn.add_css_class("circular")
+        btn.set_valign(Gtk.Align.CENTER)
+        btn.set_tooltip_text("配置 VOICEVOX 地址与说话人 ID")
+
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(10)
+        box.set_margin_bottom(10)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+        box.set_size_request(280, -1)
+
+        url_lbl = Gtk.Label(label="VOICEVOX 服务地址")
+        url_lbl.set_xalign(0.0)
+        url_lbl.add_css_class("heading")
+        box.append(url_lbl)
+
+        url_entry = Gtk.Entry()
+        url_entry.set_text(self._voicevox_url_value)
+        url_entry.set_placeholder_text("http://127.0.0.1:50021")
+        box.append(url_entry)
+
+        spk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        spk_lbl = Gtk.Label(label="说话人 ID")
+        spk_lbl.set_xalign(0.0)
+        spk_lbl.set_hexpand(True)
+        spk_spin = Gtk.SpinButton.new_with_range(0, 200, 1)
+        spk_spin.set_value(self._voicevox_speaker_value)
+        spk_row.append(spk_lbl)
+        spk_row.append(spk_spin)
+        box.append(spk_row)
+
+        def _sync_vvx(*_args: Any) -> None:
+            self._voicevox_url_value = url_entry.get_text().strip() or "http://127.0.0.1:50021"
+            self._voicevox_speaker_value = int(spk_spin.get_value())
+            parent_row.set_subtitle(
+                f"本地语音合成 · {self._voicevox_url_value} (说话人 #{self._voicevox_speaker_value})"
+            )
+
+        url_entry.connect("changed", _sync_vvx)
+        spk_spin.connect("value-changed", _sync_vvx)
+
+        pop.set_child(box)
+        btn.set_popover(pop)
+        return btn
+
+    def _populate_ocr_backend_statuses(self) -> None:
         for row in self._ocr_status_rows:
             self.ocr_group.remove(row)
         self._ocr_status_rows.clear()
@@ -1128,7 +1266,6 @@ class SettingsWindow(Adw.PreferencesWindow):
             for info in self.services.ocr_detect_fn(self.config)
             if info.get("id")
         }
-        # Preserve any extra backends reported by custom detectors
         ordered_ids = list(self._ocr_order)
         for bid in detected:
             if bid not in ordered_ids:
@@ -1136,26 +1273,34 @@ class SettingsWindow(Adw.PreferencesWindow):
         self._ocr_order = ordered_ids
 
         visible_ids = [bid for bid in ordered_ids if bid in detected]
-        for idx, bid in enumerate(visible_ids):
+        for bid in visible_ids:
             info = detected[bid]
             avail = bool(info.get("available"))
             title = str(info.get("name") or bid)
-            subtitle = str(info.get("detail") or ("可用" if avail else "不可用"))
+            base_detail = str(info.get("detail") or ("可用" if avail else "不可用"))
+            subtitle = (
+                f"语言包: {self._tesseract_lang_value} · {base_detail}"
+                if bid == "tesseract"
+                else base_detail
+            )
 
-            if bid == "tesseract":
-                row: Adw.PreferencesRow = Adw.ExpanderRow(title=title, subtitle=subtitle)
-                lang_row = Adw.EntryRow(title="Tesseract 语言包")
-                lang_row.set_text(self._tesseract_lang_value)
-                row.add_row(lang_row)
-                self.tesseract_lang_row = lang_row
-            else:
-                row = Adw.ActionRow(title=title, subtitle=subtitle)
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
 
+            prefix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            prefix_box.set_valign(Gtk.Align.CENTER)
+            handle = self._attach_drag_reorder(row, bid, "ocr", self._reorder_ocr_backend)
             dot = Gtk.Box()
             dot.set_valign(Gtk.Align.CENTER)
             dot.add_css_class("status-dot")
             dot.add_css_class("status-dot-ok" if avail else "status-dot-err")
-            row.add_prefix(dot)
+            prefix_box.append(handle)
+            prefix_box.append(dot)
+            row.add_prefix(prefix_box)
+
+            suffix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            suffix_box.set_valign(Gtk.Align.CENTER)
+            if bid == "tesseract":
+                suffix_box.append(self._make_tesseract_config_button(row, base_detail))
 
             switch = Gtk.Switch()
             switch.set_active(bid in self._ocr_enabled)
@@ -1165,33 +1310,9 @@ class SettingsWindow(Adw.PreferencesWindow):
                 "state-set",
                 lambda _sw, state, b=bid: self._toggle_ocr_backend(b, state),
             )
+            suffix_box.append(switch)
+            row.add_suffix(suffix_box)
 
-            up_btn = Gtk.Button(icon_name="go-up-symbolic")
-            up_btn.add_css_class("flat")
-            up_btn.set_valign(Gtk.Align.CENTER)
-            up_btn.set_sensitive(idx > 0)
-            up_btn.set_tooltip_text("提高 OCR 优先级")
-            up_btn.connect(
-                "clicked",
-                lambda *_, b=bid: self._move_ocr_backend(b, -1),
-            )
-
-            down_btn = Gtk.Button(icon_name="go-down-symbolic")
-            down_btn.add_css_class("flat")
-            down_btn.set_valign(Gtk.Align.CENTER)
-            down_btn.set_sensitive(idx < len(visible_ids) - 1)
-            down_btn.set_tooltip_text("降低 OCR 优先级")
-            down_btn.connect(
-                "clicked",
-                lambda *_, b=bid: self._move_ocr_backend(b, 1),
-            )
-
-            controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            controls.set_valign(Gtk.Align.CENTER)
-            controls.append(switch)
-            controls.append(up_btn)
-            controls.append(down_btn)
-            row.add_suffix(controls)
             self.ocr_group.add(row)
             self._ocr_status_rows.append(row)
 
@@ -1202,18 +1323,62 @@ class SettingsWindow(Adw.PreferencesWindow):
             self._ocr_enabled.discard(backend_id)
         return False
 
-    def _move_ocr_backend(self, backend_id: str, delta: int) -> None:
-        if backend_id not in self._ocr_order:
-            return
-        idx = self._ocr_order.index(backend_id)
-        target = idx + delta
-        if target < 0 or target >= len(self._ocr_order):
-            return
-        self._ocr_order[idx], self._ocr_order[target] = (
-            self._ocr_order[target],
-            self._ocr_order[idx],
-        )
+    def _reorder_ocr_backend(self, src_id: str, dst_id: str) -> None:
+        self._ocr_order = self._reorder_id_list(self._ocr_order, src_id, dst_id)
         self._populate_ocr_backend_statuses()
+
+    def _populate_audio_source_rows(self) -> None:
+        for row in self._audio_source_rows:
+            self.audio_group.remove(row)
+        self._audio_source_rows.clear()
+
+        meta_map: dict[str, tuple[str, str]] = {
+            "jpod101": ("JapanesePod101", "JapanesePod101 真人日语词典发音"),
+            "voicevox": (
+                "VOICEVOX 本地",
+                f"本地语音合成 · {self._voicevox_url_value} (说话人 #{self._voicevox_speaker_value})",
+            ),
+            "google_tts": ("Google Translate TTS", "Google Translate 日语在线 TTS 发音"),
+        }
+
+        for sid in self._audio_order:
+            if sid not in meta_map:
+                continue
+            title, subtitle = meta_map[sid]
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+
+            handle = self._attach_drag_reorder(row, sid, "audio", self._reorder_audio_source)
+            row.add_prefix(handle)
+
+            suffix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            suffix_box.set_valign(Gtk.Align.CENTER)
+            if sid == "voicevox":
+                suffix_box.append(self._make_voicevox_config_button(row))
+
+            switch = Gtk.Switch()
+            switch.set_active(sid in self._audio_enabled)
+            switch.set_valign(Gtk.Align.CENTER)
+            switch.set_tooltip_text("启用 / 关闭此音频来源")
+            switch.connect(
+                "state-set",
+                lambda _sw, state, s=sid: self._toggle_audio_source(s, state),
+            )
+            suffix_box.append(switch)
+            row.add_suffix(suffix_box)
+
+            self.audio_group.add(row)
+            self._audio_source_rows.append(row)
+
+    def _toggle_audio_source(self, source_id: str, enabled: bool) -> bool:
+        if enabled:
+            self._audio_enabled.add(source_id)
+        else:
+            self._audio_enabled.discard(source_id)
+        return False
+
+    def _reorder_audio_source(self, src_id: str, dst_id: str) -> None:
+        self._audio_order = self._reorder_id_list(self._audio_order, src_id, dst_id)
+        self._populate_audio_source_rows()
 
     # ------------------------------------------------------------------
     # Connection Tests
@@ -1309,29 +1474,28 @@ class SettingsWindow(Adw.PreferencesWindow):
         if 0 <= lang_idx < len(self._target_langs):
             self.config.llm_target_lang = self._target_langs[lang_idx]
 
-        # OCR (order + enable switches supersede legacy single selector)
+        # OCR (drag-order + enable switches)
         self.config.ocr_backend = "auto"
         self.config.ocr_backend_order = list(self._ocr_order)
         self.config.ocr_enabled_backends = [
             bid for bid in self._ocr_order if bid in self._ocr_enabled
         ]
-        lang_val = (
-            self.tesseract_lang_row.get_text().strip()
-            if self.tesseract_lang_row is not None
-            else self._tesseract_lang_value.strip()
+        self.config.ocr_tesseract_lang = (
+            self._tesseract_lang_value.strip() or "jpn+jpn_vert+eng"
         )
-        self.config.ocr_tesseract_lang = lang_val or "jpn+jpn_vert+eng"
         self.config.ocr_attach_screenshot = bool(self.ocr_attach_row.get_active())
 
-        # Audio
-        audio_idx = self.audio_source_row.get_selected()
-        if 0 <= audio_idx < len(AUDIO_SOURCES):
-            self.config.audio_source = AUDIO_SOURCES[audio_idx][0]
+        # Audio (drag-order + enable switches)
+        self.config.audio_source = "auto"
+        self.config.audio_source_order = list(self._audio_order)
+        self.config.audio_enabled_sources = [
+            sid for sid in self._audio_order if sid in self._audio_enabled
+        ]
         self.config.audio_auto_play_on_fetch = bool(self.audio_auto_play_row.get_active())
         self.config.voicevox_url = (
-            self.voicevox_url_row.get_text().strip() or "http://127.0.0.1:50021"
+            self._voicevox_url_value.strip() or "http://127.0.0.1:50021"
         )
-        self.config.voicevox_speaker = int(self.voicevox_speaker_row.get_value())
+        self.config.voicevox_speaker = int(self._voicevox_speaker_value)
 
         # Bridge
         self.config.bridge_enabled = bool(self.bridge_enable_row.get_active())
