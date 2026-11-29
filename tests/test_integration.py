@@ -15,13 +15,13 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib
 
-from lapis_miner.anki import AnkiConnectClient
-from lapis_miner.bridge import BridgeServer
-from lapis_miner.config import AppConfig
-from lapis_miner.models import CapturePayload, CardType
-from lapis_miner.ui.main_window import MainWindow
-from lapis_miner.ui.services import UIServices
-from lapis_miner.yomitan import DictionaryDatabase, YomitanLookupEngine
+from hiroba.anki import AnkiConnectClient
+from hiroba.bridge import BridgeServer
+from hiroba.config import AppConfig
+from hiroba.models import CapturePayload, CardType
+from hiroba.ui.main_window import MainWindow
+from hiroba.ui.services import UIServices
+from hiroba.yomitan import DictionaryDatabase, YomitanLookupEngine
 
 
 def _build_compound_yomitan_zip(dest: Path) -> Path:
@@ -219,7 +219,7 @@ class TestEndToEndIntegration(unittest.TestCase):
         if "Lapis" not in models:
             self.skipTest("Lapis model not installed in local Anki")
         live_fields = client.model_field_names("Lapis")
-        from lapis_miner.models import LapisNoteDraft
+        from hiroba.models import LapisNoteDraft
 
         draft_fields = list(LapisNoteDraft().to_anki_fields().keys())
         self.assertEqual(set(live_fields), set(draft_fields))

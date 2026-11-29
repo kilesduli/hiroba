@@ -1,8 +1,8 @@
-/* Minimal host-page anchor for Lapis Miner Shadow DOM root.
+/* Minimal host-page anchor for Hiroba Shadow DOM root.
  * All popup, pill, and toast styling lives inside the Shadow Root
  * so page CSS can never break extension UI.
  */
-#lapis-miner-root {
+#hiroba-root {
   all: initial;
   position: fixed !important;
   inset: 0 !important;

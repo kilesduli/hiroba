@@ -1,0 +1,923 @@
+"""Libadwaita PreferencesWindow for configuring Hiroba."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, Callable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk, Pango
+
+from hiroba.config import AppConfig
+from hiroba.models import CardType, DictionaryInfo
+from hiroba.ui.main_window import CARD_TYPE_ITEMS, load_css
+from hiroba.ui.services import UIServices
+
+LLM_PRESETS: list[tuple[str, str, str, str]] = [
+    ("Custom (自定义)", "", "", ""),
+    ("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini", "gpt-4o-mini"),
+    ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", ""),
+    (
+        "Gemini (OpenAI 兼容)",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash",
+    ),
+    ("Ollama (本地)", "http://127.0.0.1:11434/v1", "qwen2.5:7b", ""),
+]
+
+TARGET_LANGUAGES: list[str] = ["简体中文", "English", "繁體中文", "日本語"]
+
+OCR_BACKENDS: list[tuple[str, str]] = [
+    ("auto", "自动选择 (Auto)"),
+    ("vision_llm", "Vision LLM (多模态)"),
+    ("manga_ocr", "Manga OCR (本地日语)"),
+    ("rapidocr", "RapidOCR (本地轻量)"),
+    ("tesseract", "Tesseract OCR (命令行)"),
+]
+
+AUDIO_SOURCES: list[tuple[str, str, str]] = [
+    ("auto", "自动回退", "依次尝试 JapanesePod101 → VOICEVOX → Google TTS"),
+    ("jpod101", "JapanesePod101", "JapanesePod101 真人日语词典发音"),
+    ("voicevox", "VOICEVOX 本地", "本地 VOICEVOX 语音合成引擎"),
+    ("google_tts", "Google TTS", "Google Translate 日语在线 TTS"),
+    ("none", "禁用自动获取", "不自动联网获取，仅保留手动录音"),
+]
+
+
+def _configure_full_text_combo_row(
+    row: Adw.ComboRow,
+    descriptions: list[str] | None = None,
+) -> None:
+    """Attach non-ellipsizing factories so Adw.ComboRow labels never clip with '...'."""
+    # Selected value shown on the right side of the row
+    value_factory = Gtk.SignalListItemFactory()
+
+    def _on_setup_value(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
+        lbl = Gtk.Label()
+        lbl.set_xalign(1.0)
+        lbl.set_ellipsize(Pango.EllipsizeMode.NONE)
+        lbl.set_single_line_mode(True)
+        item.set_child(lbl)
+
+    def _on_bind_value(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
+        lbl = item.get_child()
+        obj = item.get_item()
+        if isinstance(lbl, Gtk.Label) and obj is not None:
+            lbl.set_text(obj.get_string())
+
+    value_factory.connect("setup", _on_setup_value)
+    value_factory.connect("bind", _on_bind_value)
+    row.set_factory(value_factory)
+
+    # Full-width items inside the dropdown popover (no ellipsis truncation!)
+    list_factory = Gtk.SignalListItemFactory()
+
+    def _on_setup_list(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        outer.set_margin_top(4)
+        outer.set_margin_bottom(4)
+        outer.set_margin_start(4)
+        outer.set_margin_end(4)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        text_box.set_hexpand(True)
+
+        title_lbl = Gtk.Label()
+        title_lbl.set_xalign(0.0)
+        title_lbl.set_ellipsize(Pango.EllipsizeMode.NONE)
+        title_lbl.set_single_line_mode(True)
+        text_box.append(title_lbl)
+
+        desc_lbl = Gtk.Label()
+        desc_lbl.set_xalign(0.0)
+        desc_lbl.set_ellipsize(Pango.EllipsizeMode.NONE)
+        desc_lbl.set_wrap(False)
+        desc_lbl.add_css_class("dim-label")
+        desc_lbl.add_css_class("caption")
+        desc_lbl.set_visible(False)
+        text_box.append(desc_lbl)
+
+        check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+        check.set_valign(Gtk.Align.CENTER)
+        check.set_visible(False)
+
+        outer.append(text_box)
+        outer.append(check)
+        outer._title_lbl = title_lbl  # type: ignore[attr-defined]
+        outer._desc_lbl = desc_lbl  # type: ignore[attr-defined]
+        outer._check_img = check  # type: ignore[attr-defined]
+        item.set_child(outer)
+
+    def _on_bind_list(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
+        outer = item.get_child()
+        obj = item.get_item()
+        if outer is None or obj is None:
+            return
+        pos = item.get_position()
+        title_lbl: Gtk.Label = outer._title_lbl  # type: ignore[attr-defined]
+        desc_lbl: Gtk.Label = outer._desc_lbl  # type: ignore[attr-defined]
+        check: Gtk.Image = outer._check_img  # type: ignore[attr-defined]
+
+        title_lbl.set_text(obj.get_string())
+        if descriptions is not None and 0 <= pos < len(descriptions) and descriptions[pos]:
+            desc_lbl.set_text(descriptions[pos])
+            desc_lbl.set_visible(True)
+        else:
+            desc_lbl.set_visible(False)
+        check.set_visible(pos == row.get_selected())
+
+    list_factory.connect("setup", _on_setup_list)
+    list_factory.connect("bind", _on_bind_list)
+    row.set_list_factory(list_factory)
+
+
+class SettingsWindow(Adw.PreferencesWindow):
+    """4-tab Libadwaita preferences window for Anki, LLM, Yomitan, and OCR/Audio/Bridge."""
+
+    def __init__(
+        self,
+        services: UIServices | None = None,
+        transient_for: Gtk.Window | None = None,
+        on_saved: Callable[[AppConfig], None] | None = None,
+    ) -> None:
+        super().__init__(transient_for=transient_for, modal=transient_for is not None)
+        load_css()
+
+        self.services = services or UIServices()
+        self.config = self.services.config
+        self._on_saved = on_saved
+        self._dict_rows: list[Gtk.Widget] = []
+        self._ocr_status_rows: list[Gtk.Widget] = []
+        self._applying_preset = False
+
+        self.set_title("Hiroba 设置")
+        self.set_default_size(560, 580)
+        self.set_search_enabled(True)
+
+        self._build_anki_page()
+        self._build_llm_page()
+        self._build_yomitan_page()
+        self._build_ocr_audio_page()
+
+        self.connect("close-request", self._on_close_request)
+
+    # ------------------------------------------------------------------
+    # Tab 1: Anki
+    # ------------------------------------------------------------------
+
+    def _build_anki_page(self) -> None:
+        page = Adw.PreferencesPage(
+            title="Anki",
+            icon_name="network-server-symbolic",
+        )
+
+        conn_group = Adw.PreferencesGroup(
+            title="AnkiConnect 连接",
+            description="连接本地 Anki 桌面端（需安装 AnkiConnect 插件 2055492159）",
+        )
+
+        self.anki_url_row = Adw.EntryRow(title="AnkiConnect URL")
+        self.anki_url_row.set_text(self.config.ankiconnect_url)
+        conn_group.add(self.anki_url_row)
+
+        self.anki_key_row = Adw.PasswordEntryRow(title="API Key（可选）")
+        self.anki_key_row.set_text(self.config.ankiconnect_api_key)
+        conn_group.add(self.anki_key_row)
+
+        self.anki_test_row = Adw.ActionRow(
+            title="测试 AnkiConnect 连接",
+            subtitle="检查 Anki 是否正在运行及可用牌组",
+        )
+        self.anki_test_btn = Gtk.Button(label="测试连接")
+        self.anki_test_btn.set_valign(Gtk.Align.CENTER)
+        self.anki_test_btn.connect("clicked", lambda *_: self._test_anki_connection())
+        self.anki_test_row.add_suffix(self.anki_test_btn)
+        conn_group.add(self.anki_test_row)
+
+        page.add(conn_group)
+
+        note_group = Adw.PreferencesGroup(
+            title="Lapis 卡片默认设置",
+            description="匹配 Lapis 模板字段与默认牌组",
+        )
+
+        self.default_deck_row = Adw.EntryRow(title="默认牌组 (Deck)")
+        self.default_deck_row.set_text(self.config.default_deck)
+        note_group.add(self.default_deck_row)
+
+        self.default_model_row = Adw.EntryRow(title="默认笔记类型 (Model)")
+        self.default_model_row.set_text(self.config.default_model)
+        note_group.add(self.default_model_row)
+
+        self.default_card_type_row = Adw.ComboRow(title="默认卡片类型")
+        ct_labels = [f"{lbl} ({ct.value})" for ct, lbl, _ in CARD_TYPE_ITEMS]
+        self.default_card_type_row.set_model(Gtk.StringList.new(ct_labels))
+        ct_values = [ct.value for ct, _, _ in CARD_TYPE_ITEMS]
+        try:
+            ct_idx = ct_values.index(self.config.default_card_type)
+        except ValueError:
+            ct_idx = 0
+        self.default_card_type_row.set_selected(ct_idx)
+        note_group.add(self.default_card_type_row)
+
+        self.default_tags_row = Adw.EntryRow(title="默认标签（空格分隔）")
+        self.default_tags_row.set_text(" ".join(self.config.default_tags or ["hiroba"]))
+        note_group.add(self.default_tags_row)
+
+        page.add(note_group)
+        self.add(page)
+
+    # ------------------------------------------------------------------
+    # Tab 2: LLM
+    # ------------------------------------------------------------------
+
+    def _build_llm_page(self) -> None:
+        page = Adw.PreferencesPage(
+            title="LLM",
+            icon_name="starred-symbolic",
+        )
+
+        api_group = Adw.PreferencesGroup(
+            title="OpenAI 兼容大模型接口",
+            description="用于日语复合词/例句解析、释义生成以及 Vision OCR",
+        )
+
+        self.llm_preset_row = Adw.ComboRow(title="快速预设")
+        self.llm_preset_row.set_model(Gtk.StringList.new([p[0] for p in LLM_PRESETS]))
+        self.llm_preset_row.set_selected(self._detect_llm_preset_index())
+        self.llm_preset_row.connect("notify::selected", self._on_llm_preset_changed)
+        api_group.add(self.llm_preset_row)
+
+        self.llm_base_url_row = Adw.EntryRow(title="Base URL")
+        self.llm_base_url_row.set_text(self.config.llm_base_url)
+        api_group.add(self.llm_base_url_row)
+
+        self.llm_api_key_row = Adw.PasswordEntryRow(title="API Key")
+        self.llm_api_key_row.set_text(self.config.llm_api_key)
+        api_group.add(self.llm_api_key_row)
+
+        self.llm_model_row = Adw.EntryRow(title="文本模型 (Model)")
+        self.llm_model_row.set_text(self.config.llm_model)
+        api_group.add(self.llm_model_row)
+
+        self.llm_vision_model_row = Adw.EntryRow(title="视觉模型 (Vision Model，留空则复用文本模型)")
+        self.llm_vision_model_row.set_text(self.config.llm_vision_model)
+        api_group.add(self.llm_vision_model_row)
+
+        self.llm_lang_row = Adw.ComboRow(title="目标释义语言")
+        langs = list(TARGET_LANGUAGES)
+        if self.config.llm_target_lang and self.config.llm_target_lang not in langs:
+            langs.append(self.config.llm_target_lang)
+        self._target_langs = langs
+        self.llm_lang_row.set_model(Gtk.StringList.new(langs))
+        self.llm_lang_row.set_selected(
+            langs.index(self.config.llm_target_lang)
+            if self.config.llm_target_lang in langs
+            else 0
+        )
+        api_group.add(self.llm_lang_row)
+
+        self.llm_test_row = Adw.ActionRow(
+            title="测试 LLM 连接",
+            subtitle="发送轻量请求验证接口与密钥",
+        )
+        self.llm_test_btn = Gtk.Button(label="测试连接")
+        self.llm_test_btn.set_valign(Gtk.Align.CENTER)
+        self.llm_test_btn.connect("clicked", lambda *_: self._test_llm_connection())
+        self.llm_test_row.add_suffix(self.llm_test_btn)
+        api_group.add(self.llm_test_row)
+
+        page.add(api_group)
+        self.add(page)
+
+    def _detect_llm_preset_index(self) -> int:
+        cur = (self.config.llm_base_url or "").rstrip("/")
+        for idx, (_name, url, _m, _vm) in enumerate(LLM_PRESETS):
+            if url and cur == url.rstrip("/"):
+                return idx
+        return 0
+
+    def _on_llm_preset_changed(self, row: Adw.ComboRow, _pspec: Any) -> None:
+        if self._applying_preset:
+            return
+        idx = row.get_selected()
+        if idx <= 0 or idx >= len(LLM_PRESETS):
+            return
+        _name, base_url, model, vision_model = LLM_PRESETS[idx]
+        self._applying_preset = True
+        try:
+            if base_url:
+                self.llm_base_url_row.set_text(base_url)
+            if model:
+                self.llm_model_row.set_text(model)
+            self.llm_vision_model_row.set_text(vision_model)
+        finally:
+            self._applying_preset = False
+
+    # ------------------------------------------------------------------
+    # Tab 3: Yomitan Dictionaries
+    # ------------------------------------------------------------------
+
+    def _build_yomitan_page(self) -> None:
+        page = Adw.PreferencesPage(
+            title="词典",
+            icon_name="accessories-dictionary-symbolic",
+        )
+
+        import_group = Adw.PreferencesGroup(
+            title="添加词典（Yomitan ZIP / MDict MDX）",
+            description="支持导入 Yomitan v1/v3 词典，或直接挂载本地 .mdx 词典按需读取",
+        )
+
+        import_row = Adw.ActionRow(
+            title="导入 Yomitan / Yomichan 词典 (.zip)",
+            subtitle="导入词条库、音调库 (pitch) 与词频库 (freq) 至本地 SQLite",
+        )
+        self.import_dict_btn = Gtk.Button(label="导入 .zip")
+        self.import_dict_btn.add_css_class("suggested-action")
+        self.import_dict_btn.set_valign(Gtk.Align.CENTER)
+        self.import_dict_btn.connect("clicked", lambda *_: self._choose_dictionary_zip())
+        import_row.add_suffix(self.import_dict_btn)
+        import_group.add(import_row)
+
+        mdx_row = Adw.ActionRow(
+            title="直接挂载 MDict 词典 (.mdx)",
+            subtitle="直接从磁盘按需读取 .mdx，无需复制词条内容，支持复合词拆解",
+        )
+        self.add_mdx_btn = Gtk.Button(label="添加 .mdx")
+        self.add_mdx_btn.set_valign(Gtk.Align.CENTER)
+        self.add_mdx_btn.connect("clicked", lambda *_: self._choose_dictionary_mdx())
+        mdx_row.add_suffix(self.add_mdx_btn)
+        import_group.add(mdx_row)
+
+        # Import progress indicator row
+        self.import_progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.import_progress_box.set_margin_top(6)
+        self.import_progress_box.set_margin_bottom(6)
+        self.import_progress_box.set_margin_start(12)
+        self.import_progress_box.set_margin_end(12)
+        self.import_progress_box.set_visible(False)
+
+        self.import_progress_bar = Gtk.ProgressBar()
+        self.import_progress_label = Gtk.Label(label="")
+        self.import_progress_label.add_css_class("status-caption")
+        self.import_progress_label.set_halign(Gtk.Align.START)
+        self.import_progress_box.append(self.import_progress_bar)
+        self.import_progress_box.append(self.import_progress_label)
+
+        progress_row = Adw.PreferencesRow()
+        progress_row.set_activatable(False)
+        progress_row.set_child(self.import_progress_box)
+        self.import_progress_row = progress_row
+        self.import_progress_row.set_visible(False)
+        import_group.add(progress_row)
+
+        page.add(import_group)
+
+        self.dict_list_group = Adw.PreferencesGroup(
+            title="已导入词典",
+            description="按优先级从上到下排序，可启用、调整顺序或删除",
+        )
+        page.add(self.dict_list_group)
+        self.add(page)
+
+        self.refresh_dictionaries()
+
+    def refresh_dictionaries(self) -> None:
+        for row in self._dict_rows:
+            self.dict_list_group.remove(row)
+        self._dict_rows.clear()
+
+        db = self.services.db
+        if db is None:
+            empty = Adw.ActionRow(
+                title="词典数据库未初始化",
+                subtitle="请检查本地数据目录权限",
+            )
+            self.dict_list_group.add(empty)
+            self._dict_rows.append(empty)
+            return
+
+        try:
+            dicts: list[DictionaryInfo] = db.list_dictionaries()
+        except Exception as exc:  # noqa: BLE001
+            err_row = Adw.ActionRow(title="读取词典列表失败", subtitle=str(exc))
+            self.dict_list_group.add(err_row)
+            self._dict_rows.append(err_row)
+            return
+
+        if not dicts:
+            empty = Adw.ActionRow(
+                title="尚未添加词典",
+                subtitle="点击上方「导入 .zip」或「添加 .mdx」挂载 JMdict / 大辞林 / 明镜等词典",
+            )
+            self.dict_list_group.add(empty)
+            self._dict_rows.append(empty)
+            return
+
+        for idx, d in enumerate(dicts):
+            is_mdx = getattr(d, "source_type", "yomitan") == "mdx"
+            if is_mdx:
+                mdx_name = Path(d.source_path).name if d.source_path else "MDX"
+                subtitle = f"MDX 直读 · {d.revision} · 词条 {d.term_count:,} · {mdx_name}"
+            else:
+                subtitle = f"Yomitan v{d.format_version} · {d.revision} · 词条 {d.term_count:,} / 元数据 {d.meta_count:,}"
+            row = Adw.ActionRow(title=d.title, subtitle=subtitle)
+
+            switch = Gtk.Switch()
+            switch.set_active(bool(d.enabled))
+            switch.set_valign(Gtk.Align.CENTER)
+            switch.set_tooltip_text("启用 / 停用词典")
+            switch.connect(
+                "state-set",
+                lambda _sw, state, dict_id=d.id: self._toggle_dict(dict_id, state),
+            )
+
+            up_btn = Gtk.Button(icon_name="go-up-symbolic")
+            up_btn.add_css_class("flat")
+            up_btn.set_valign(Gtk.Align.CENTER)
+            up_btn.set_sensitive(idx > 0)
+            up_btn.set_tooltip_text("提高优先级")
+            up_btn.connect(
+                "clicked",
+                lambda *_, pos=idx, all_dicts=dicts: self._move_dict(all_dicts, pos, -1),
+            )
+
+            down_btn = Gtk.Button(icon_name="go-down-symbolic")
+            down_btn.add_css_class("flat")
+            down_btn.set_valign(Gtk.Align.CENTER)
+            down_btn.set_sensitive(idx < len(dicts) - 1)
+            down_btn.set_tooltip_text("降低优先级")
+            down_btn.connect(
+                "clicked",
+                lambda *_, pos=idx, all_dicts=dicts: self._move_dict(all_dicts, pos, 1),
+            )
+
+            del_btn = Gtk.Button(icon_name="user-trash-symbolic")
+            del_btn.add_css_class("flat")
+            del_btn.set_valign(Gtk.Align.CENTER)
+            del_btn.set_tooltip_text("删除此词典")
+            del_btn.connect(
+                "clicked",
+                lambda *_, dict_id=d.id, title=d.title: self._delete_dict(dict_id, title),
+            )
+
+            row.add_suffix(switch)
+            row.add_suffix(up_btn)
+            row.add_suffix(down_btn)
+            row.add_suffix(del_btn)
+            self.dict_list_group.add(row)
+            self._dict_rows.append(row)
+
+    def _toggle_dict(self, dict_id: int, enabled: bool) -> bool:
+        if self.services.db is not None:
+            self.services.db.set_enabled(dict_id, enabled)
+        return False
+
+    def _move_dict(self, dicts: list[DictionaryInfo], idx: int, delta: int) -> None:
+        db = self.services.db
+        if db is None:
+            return
+        target = idx + delta
+        if target < 0 or target >= len(dicts):
+            return
+        reordered = list(dicts)
+        reordered[idx], reordered[target] = reordered[target], reordered[idx]
+        for new_prio, item in enumerate(reordered):
+            db.set_priority(item.id, new_prio)
+        self.refresh_dictionaries()
+
+    def _delete_dict(self, dict_id: int, title: str) -> None:
+        db = self.services.db
+        if db is None:
+            return
+        db.delete_dictionary(dict_id)
+        self.refresh_dictionaries()
+        self.add_toast(Adw.Toast.new(f"已删除词典: {title}"))
+
+    def _choose_dictionary_zip(self) -> None:
+        if self.services.db is None:
+            self.add_toast(Adw.Toast.new("词典数据库未就绪"))
+            return
+
+        dialog = Gtk.FileDialog(title="选择 Yomitan ZIP 词典")
+        zip_filter = Gtk.FileFilter()
+        zip_filter.set_name("Yomitan ZIP 词典 (*.zip)")
+        zip_filter.add_pattern("*.zip")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(zip_filter)
+        dialog.set_filters(filters)
+
+        def _on_open_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gfile = dlg.open_finish(res)
+            except GLib.Error:
+                return
+            if gfile is None:
+                return
+            path = gfile.get_path()
+            if path:
+                self.import_dictionary_async(Path(path))
+
+        dialog.open(self, None, _on_open_done)
+
+    def import_dictionary_async(self, zip_path: Path) -> None:
+        db = self.services.db
+        if db is None:
+            return
+
+        self.import_dict_btn.set_sensitive(False)
+        self.import_progress_row.set_visible(True)
+        self.import_progress_box.set_visible(True)
+        self.import_progress_bar.set_fraction(0.05)
+        self.import_progress_label.set_text(f"正在导入 {zip_path.name}...")
+
+        def _progress(fraction: float, msg: str) -> None:
+            GLib.idle_add(
+                lambda f=fraction, m=msg: (
+                    self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(f)))),
+                    self.import_progress_label.set_text(m),
+                    False,
+                )[2]
+            )
+
+        def _work() -> DictionaryInfo:
+            return db.import_zip(zip_path, progress_cb=_progress)
+
+        def _ok(info: DictionaryInfo) -> None:
+            self.import_dict_btn.set_sensitive(True)
+            self.import_progress_row.set_visible(False)
+            self.refresh_dictionaries()
+            self.add_toast(
+                Adw.Toast.new(f"✓ 已导入「{info.title}」({info.term_count:,} 词条)")
+            )
+
+        def _err(exc: Exception) -> None:
+            self.import_dict_btn.set_sensitive(True)
+            self.import_progress_row.set_visible(False)
+            self.add_toast(Adw.Toast.new(f"导入失败: {exc}"))
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _choose_dictionary_mdx(self) -> None:
+        if self.services.db is None or not hasattr(self.services.db, "add_mdx"):
+            self.add_toast(Adw.Toast.new("词典数据库未就绪"))
+            return
+
+        dialog = Gtk.FileDialog(title="选择 MDict (.mdx) 词典文件")
+        mdx_filter = Gtk.FileFilter()
+        mdx_filter.set_name("MDict 词典 (*.mdx)")
+        mdx_filter.add_pattern("*.mdx")
+        mdx_filter.add_pattern("*.MDX")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(mdx_filter)
+        dialog.set_filters(filters)
+
+        def _on_open_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gfile = dlg.open_finish(res)
+            except GLib.Error:
+                return
+            if gfile is None:
+                return
+            path = gfile.get_path()
+            if path:
+                self.add_mdx_async(Path(path))
+
+        dialog.open(self, None, _on_open_done)
+
+    def add_mdx_async(self, mdx_path: Path) -> None:
+        db = self.services.db
+        if db is None or not hasattr(db, "add_mdx"):
+            return
+
+        self.add_mdx_btn.set_sensitive(False)
+        self.import_progress_row.set_visible(True)
+        self.import_progress_box.set_visible(True)
+        self.import_progress_bar.set_fraction(0.1)
+        self.import_progress_label.set_text(f"正在索引 MDX: {mdx_path.name}...")
+
+        def _progress(fraction: float, msg: str) -> None:
+            GLib.idle_add(
+                lambda f=fraction, m=msg: (
+                    self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(f)))),
+                    self.import_progress_label.set_text(m),
+                    False,
+                )[2]
+            )
+
+        def _work() -> DictionaryInfo:
+            return db.add_mdx(mdx_path, progress_cb=_progress)
+
+        def _ok(info: DictionaryInfo) -> None:
+            self.add_mdx_btn.set_sensitive(True)
+            self.import_progress_row.set_visible(False)
+            self.refresh_dictionaries()
+            self.add_toast(
+                Adw.Toast.new(f"✓ 已挂载 MDX「{info.title}」({info.term_count:,} 词条)")
+            )
+
+        def _err(exc: Exception) -> None:
+            self.add_mdx_btn.set_sensitive(True)
+            self.import_progress_row.set_visible(False)
+            self.add_toast(Adw.Toast.new(f"挂载 MDX 失败: {exc}"))
+
+        self.services.run_async(_work, _ok, _err)
+
+    # ------------------------------------------------------------------
+    # Tab 4: OCR, Audio & Browser Extension Bridge
+    # ------------------------------------------------------------------
+
+    def _build_ocr_audio_page(self) -> None:
+        page = Adw.PreferencesPage(
+            title="OCR 与扩展",
+            icon_name="camera-photo-symbolic",
+        )
+
+        # OCR Group
+        self.ocr_group = Adw.PreferencesGroup(
+            title="截图 OCR 设置",
+            description="识别屏幕或剪贴板中的日语横排/竖排文字",
+        )
+
+        self.ocr_backend_row = Adw.ComboRow(title="OCR 识别引擎")
+        self.ocr_backend_row.set_model(Gtk.StringList.new([lbl for _, lbl in OCR_BACKENDS]))
+        _configure_full_text_combo_row(self.ocr_backend_row)
+        ocr_ids = [bid for bid, _ in OCR_BACKENDS]
+        self.ocr_backend_row.set_selected(
+            ocr_ids.index(self.config.ocr_backend) if self.config.ocr_backend in ocr_ids else 0
+        )
+        self.ocr_group.add(self.ocr_backend_row)
+
+        self.tesseract_lang_row = Adw.EntryRow(title="Tesseract 语言包")
+        self.tesseract_lang_row.set_text(self.config.ocr_tesseract_lang)
+        self.ocr_group.add(self.tesseract_lang_row)
+
+        self.ocr_attach_row = Adw.SwitchRow(
+            title="默认附带截图到 Picture 字段",
+            subtitle="OCR 截图后自动勾选图片附件",
+        )
+        self.ocr_attach_row.set_active(bool(self.config.ocr_attach_screenshot))
+        self.ocr_group.add(self.ocr_attach_row)
+
+        self._populate_ocr_backend_statuses()
+        page.add(self.ocr_group)
+
+        # Audio Group
+        audio_group = Adw.PreferencesGroup(
+            title="日语发音音频",
+            description="支持真人词典音频、本地 VOICEVOX 及 TTS 回退",
+        )
+
+        self.audio_source_row = Adw.ComboRow(title="音频来源")
+        self.audio_source_row.set_model(Gtk.StringList.new([lbl for _, lbl, _ in AUDIO_SOURCES]))
+        _configure_full_text_combo_row(
+            self.audio_source_row,
+            descriptions=[desc for _, _, desc in AUDIO_SOURCES],
+        )
+        src_ids = [sid for sid, _, _ in AUDIO_SOURCES]
+        sel_idx = src_ids.index(self.config.audio_source) if self.config.audio_source in src_ids else 0
+        self.audio_source_row.set_selected(sel_idx)
+        self.audio_source_row.set_subtitle(AUDIO_SOURCES[sel_idx][2])
+
+        def _on_audio_source_changed(row: Adw.ComboRow, _pspec: Any) -> None:
+            i = row.get_selected()
+            if 0 <= i < len(AUDIO_SOURCES):
+                row.set_subtitle(AUDIO_SOURCES[i][2])
+
+        self.audio_source_row.connect("notify::selected", _on_audio_source_changed)
+        audio_group.add(self.audio_source_row)
+
+        self.voicevox_url_row = Adw.EntryRow(title="VOICEVOX URL")
+        self.voicevox_url_row.set_text(self.config.voicevox_url)
+        audio_group.add(self.voicevox_url_row)
+
+        self.voicevox_speaker_row = Adw.SpinRow.new_with_range(0, 200, 1)
+        self.voicevox_speaker_row.set_title("VOICEVOX 说话人 ID")
+        self.voicevox_speaker_row.set_value(int(self.config.voicevox_speaker))
+        audio_group.add(self.voicevox_speaker_row)
+
+        page.add(audio_group)
+
+        # Browser Extension Bridge Group
+        bridge_group = Adw.PreferencesGroup(
+            title="浏览器扩展桥接服务",
+            description="供 Chrome / Edge / Firefox 悬停与划词扩展连接",
+        )
+
+        self.bridge_enable_row = Adw.SwitchRow(
+            title="启用本地 HTTP 桥接服务",
+            subtitle="监听 127.0.0.1，接收扩展取词与查词请求",
+        )
+        self.bridge_enable_row.set_active(bool(self.config.bridge_enabled))
+        bridge_group.add(self.bridge_enable_row)
+
+        self.bridge_port_row = Adw.SpinRow.new_with_range(1024, 65535, 1)
+        self.bridge_port_row.set_title("监听端口")
+        self.bridge_port_row.set_value(int(self.config.bridge_port))
+        bridge_group.add(self.bridge_port_row)
+
+        is_running = bool(
+            self.services.bridge is not None and getattr(self.services.bridge, "is_running", False)
+        )
+        status_title = "运行中" if is_running else "未启动"
+        status_sub = f"http://{self.config.bridge_host}:{self.config.bridge_port}/api/health"
+        self.bridge_status_row = Adw.ActionRow(
+            title=f"服务状态：{status_title}",
+            subtitle=status_sub,
+        )
+        dot = Gtk.Box()
+        dot.set_valign(Gtk.Align.CENTER)
+        dot.add_css_class("status-dot")
+        dot.add_css_class("status-dot-ok" if is_running else "status-dot-err")
+        self.bridge_status_row.add_prefix(dot)
+        bridge_group.add(self.bridge_status_row)
+
+        page.add(bridge_group)
+
+        # Background Resident & System Tray Group
+        tray_group = Adw.PreferencesGroup(
+            title="后台常驻与系统托盘",
+            description="在 GNOME 右上角显示托盘图标，关闭窗口时保持后台监听",
+        )
+
+        self.enable_tray_row = Adw.SwitchRow(
+            title="启用右上角系统托盘图标",
+            subtitle="通过 StatusNotifierItem 显示托盘图标与快捷菜单",
+        )
+        self.enable_tray_row.set_active(bool(self.config.enable_tray))
+        tray_group.add(self.enable_tray_row)
+
+        self.minimize_to_tray_row = Adw.SwitchRow(
+            title="关闭窗口时最小化到托盘常驻",
+            subtitle="后台保持浏览器插件与快捷键随时可用，可从托盘菜单退出",
+        )
+        self.minimize_to_tray_row.set_active(bool(self.config.minimize_to_tray))
+        tray_group.add(self.minimize_to_tray_row)
+
+        page.add(tray_group)
+        self.add(page)
+
+    def _populate_ocr_backend_statuses(self) -> None:
+        for row in self._ocr_status_rows:
+            self.ocr_group.remove(row)
+        self._ocr_status_rows.clear()
+
+        backends = self.services.ocr_detect_fn(self.config)
+        for info in backends:
+            avail = bool(info.get("available"))
+            row = Adw.ActionRow(
+                title=str(info.get("name") or info.get("id", "OCR")),
+                subtitle=str(info.get("detail") or ("可用" if avail else "不可用")),
+            )
+            dot = Gtk.Box()
+            dot.set_valign(Gtk.Align.CENTER)
+            dot.add_css_class("status-dot")
+            dot.add_css_class("status-dot-ok" if avail else "status-dot-err")
+            row.add_prefix(dot)
+            self.ocr_group.add(row)
+            self._ocr_status_rows.append(row)
+
+    # ------------------------------------------------------------------
+    # Connection Tests
+    # ------------------------------------------------------------------
+
+    def _test_anki_connection(self) -> None:
+        url = self.anki_url_row.get_text().strip() or "http://127.0.0.1:8765"
+        api_key = self.anki_key_row.get_text().strip()
+        self.anki_test_btn.set_sensitive(False)
+        self.anki_test_row.set_subtitle("正在连接...")
+
+        def _work() -> tuple[int, list[str]]:
+            if self.services.anki is not None and url == self.config.ankiconnect_url:
+                client = self.services.anki
+            else:
+                from hiroba.anki import AnkiConnectClient
+
+                client = AnkiConnectClient(url=url, api_key=api_key)
+            return client.version(), client.deck_names()
+
+        def _ok(res: tuple[int, list[str]]) -> None:
+            ver, decks = res
+            self.anki_test_btn.set_sensitive(True)
+            self.anki_test_row.set_subtitle(f"✓ 连接成功 · AnkiConnect v{ver} · {len(decks)} 个牌组")
+
+        def _err(exc: Exception) -> None:
+            self.anki_test_btn.set_sensitive(True)
+            self.anki_test_row.set_subtitle(f"✗ 连接失败: {exc}")
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _test_llm_connection(self) -> None:
+        temp_cfg = deepcopy(self.config)
+        temp_cfg.llm_base_url = self.llm_base_url_row.get_text().strip()
+        temp_cfg.llm_api_key = self.llm_api_key_row.get_text().strip()
+        temp_cfg.llm_model = self.llm_model_row.get_text().strip()
+        temp_cfg.llm_vision_model = self.llm_vision_model_row.get_text().strip()
+
+        self.llm_test_btn.set_sensitive(False)
+        self.llm_test_row.set_subtitle("正在测试 LLM 接口...")
+
+        def _work() -> tuple[bool, str]:
+            if self.services.llm is not None and (
+                temp_cfg.llm_base_url == self.config.llm_base_url
+                and temp_cfg.llm_api_key == self.config.llm_api_key
+                and temp_cfg.llm_model == self.config.llm_model
+            ):
+                return self.services.llm.test_connection()
+            from hiroba.llm import LLMClient
+
+            return LLMClient(temp_cfg).test_connection()
+
+        def _ok(res: tuple[bool, str]) -> None:
+            ok, msg = res
+            self.llm_test_btn.set_sensitive(True)
+            prefix = "✓" if ok else "✗"
+            self.llm_test_row.set_subtitle(f"{prefix} {msg}")
+
+        def _err(exc: Exception) -> None:
+            self.llm_test_btn.set_sensitive(True)
+            self.llm_test_row.set_subtitle(f"✗ 测试异常: {exc}")
+
+        self.services.run_async(_work, _ok, _err)
+
+    # ------------------------------------------------------------------
+    # Save / Persistence
+    # ------------------------------------------------------------------
+
+    def apply_to_config(self) -> AppConfig:
+        """Read all form values back into self.config."""
+        self.config.ankiconnect_url = self.anki_url_row.get_text().strip() or "http://127.0.0.1:8765"
+        self.config.ankiconnect_api_key = self.anki_key_row.get_text().strip()
+        self.config.default_deck = self.default_deck_row.get_text().strip() or "japanese"
+        self.config.default_model = self.default_model_row.get_text().strip() or "Lapis"
+
+        ct_idx = self.default_card_type_row.get_selected()
+        if 0 <= ct_idx < len(CARD_TYPE_ITEMS):
+            self.config.default_card_type = CARD_TYPE_ITEMS[ct_idx][0].value
+        else:
+            self.config.default_card_type = CardType.VOCAB.value
+
+        tags = [t for t in self.default_tags_row.get_text().split() if t]
+        self.config.default_tags = tags
+
+        # LLM
+        self.config.llm_base_url = (
+            self.llm_base_url_row.get_text().strip() or "https://api.openai.com/v1"
+        )
+        self.config.llm_api_key = self.llm_api_key_row.get_text().strip()
+        self.config.llm_model = self.llm_model_row.get_text().strip() or "gpt-4o-mini"
+        self.config.llm_vision_model = self.llm_vision_model_row.get_text().strip()
+        lang_idx = self.llm_lang_row.get_selected()
+        if 0 <= lang_idx < len(self._target_langs):
+            self.config.llm_target_lang = self._target_langs[lang_idx]
+
+        # OCR
+        ocr_idx = self.ocr_backend_row.get_selected()
+        if 0 <= ocr_idx < len(OCR_BACKENDS):
+            self.config.ocr_backend = OCR_BACKENDS[ocr_idx][0]
+        self.config.ocr_tesseract_lang = (
+            self.tesseract_lang_row.get_text().strip() or "jpn+jpn_vert+eng"
+        )
+        self.config.ocr_attach_screenshot = bool(self.ocr_attach_row.get_active())
+
+        # Audio
+        audio_idx = self.audio_source_row.get_selected()
+        if 0 <= audio_idx < len(AUDIO_SOURCES):
+            self.config.audio_source = AUDIO_SOURCES[audio_idx][0]
+        self.config.voicevox_url = (
+            self.voicevox_url_row.get_text().strip() or "http://127.0.0.1:50021"
+        )
+        self.config.voicevox_speaker = int(self.voicevox_speaker_row.get_value())
+
+        # Bridge
+        self.config.bridge_enabled = bool(self.bridge_enable_row.get_active())
+        self.config.bridge_port = int(self.bridge_port_row.get_value())
+
+        # Tray & Background Resident
+        self.config.enable_tray = bool(self.enable_tray_row.get_active())
+        self.config.minimize_to_tray = bool(self.minimize_to_tray_row.get_active())
+
+        return self.config
+
+    def save_settings(self, path: Path | None = None) -> AppConfig:
+        self.apply_to_config()
+        self.config.save(path)
+        if self._on_saved is not None:
+            self._on_saved(self.config)
+        return self.config
+
+    def _on_close_request(self, *_args: Any) -> bool:
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        return False
+
+
+SettingsDialog = SettingsWindow

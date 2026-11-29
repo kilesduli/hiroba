@@ -1,0 +1,240 @@
+"""AnkiConnect HTTP client with Lapis note model helpers."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from hiroba.models import LapisNoteDraft
+
+
+class AnkiConnectError(Exception):
+    """Raised when an AnkiConnect API request fails or returns an error."""
+
+
+def _escape_anki_query(value: str) -> str:
+    """Escape backslashes and double quotes for Anki search queries."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _sanitize_extension(path: Path) -> str:
+    """Return a safe lowercase file extension including leading dot, or '.bin'."""
+    suffix = path.suffix.lower()
+    if suffix and re.fullmatch(r"\.[a-z0-9]{1,8}", suffix):
+        return suffix
+    return ".bin"
+
+
+def _sanitize_filename(filename: str) -> str:
+    """Sanitize a media filename so Anki media storage accepts it cleanly."""
+    name = Path(filename).name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return cleaned or "hiroba_media.bin"
+
+
+class AnkiConnectClient:
+    """Client for the local AnkiConnect v6 HTTP API."""
+
+    API_VERSION = 6
+
+    def __init__(
+        self,
+        url: str = "http://127.0.0.1:8765",
+        api_key: str = "",
+        timeout: float = 10.0,
+    ) -> None:
+        self.url = url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+        self._field_cache: dict[str, list[str]] = {}
+
+    def invoke(self, action: str, **params: Any) -> Any:
+        """Invoke an AnkiConnect action and return its ``result`` field."""
+        payload: dict[str, Any] = {
+            "action": action,
+            "version": self.API_VERSION,
+        }
+        if params:
+            payload["params"] = params
+        if self.api_key:
+            payload["key"] = self.api_key
+
+        try:
+            response = requests.post(
+                self.url,
+                json=payload,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise AnkiConnectError(
+                f"Failed to connect to AnkiConnect at {self.url}: {exc}"
+            ) from exc
+
+        if response.status_code != 200:
+            raise AnkiConnectError(
+                f"AnkiConnect HTTP {response.status_code}: {response.text[:200]}"
+            )
+
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise AnkiConnectError(
+                f"Invalid JSON response from AnkiConnect: {exc}"
+            ) from exc
+
+        if not isinstance(body, dict) or "error" not in body or "result" not in body:
+            raise AnkiConnectError(
+                f"Malformed AnkiConnect response for action '{action}': {body!r}"
+            )
+
+        if body["error"] is not None:
+            raise AnkiConnectError(str(body["error"]))
+
+        return body["result"]
+
+    def version(self) -> int:
+        """Return the AnkiConnect API version number."""
+        result = self.invoke("version")
+        return int(result)
+
+    def is_connected(self) -> bool:
+        """Return True if AnkiConnect responds cleanly to a version check."""
+        try:
+            return self.version() >= 6
+        except AnkiConnectError:
+            return False
+
+    def deck_names(self) -> list[str]:
+        """Return all deck names available in Anki."""
+        result = self.invoke("deckNames")
+        return [str(name) for name in (result or [])]
+
+    def model_names(self) -> list[str]:
+        """Return all note model (note type) names available in Anki."""
+        result = self.invoke("modelNames")
+        return [str(name) for name in (result or [])]
+
+    def model_field_names(self, model_name: str, *, use_cache: bool = True) -> list[str]:
+        """Return the ordered field names for ``model_name`` (cached)."""
+        if use_cache and model_name in self._field_cache:
+            return list(self._field_cache[model_name])
+        result = self.invoke("modelFieldNames", modelName=model_name)
+        fields = [str(f) for f in (result or [])]
+        self._field_cache[model_name] = fields
+        return list(fields)
+
+    def clear_field_cache(self) -> None:
+        """Clear cached model field name lists."""
+        self._field_cache.clear()
+
+    def store_media_file(self, filename: str, data: bytes) -> str:
+        """Upload raw bytes to Anki's media collection via ``storeMediaFile``."""
+        safe_name = _sanitize_filename(filename)
+        encoded = base64.b64encode(data).decode("ascii")
+        stored = self.invoke("storeMediaFile", filename=safe_name, data=encoded)
+        return str(stored) if stored else safe_name
+
+    def store_media_file_from_path(
+        self,
+        path: Path | str,
+        filename: str | None = None,
+    ) -> str:
+        """Read a local file and upload it to Anki's media collection.
+
+        When ``filename`` is omitted, a deterministic safe filename of the form
+        ``hiroba_<sha256[:16]>.<ext>`` is generated from the file contents.
+        """
+        file_path = Path(path)
+        if not file_path.is_file():
+            raise AnkiConnectError(f"Media file not found: {file_path}")
+
+        try:
+            data = file_path.read_bytes()
+        except OSError as exc:
+            raise AnkiConnectError(f"Unable to read media file {file_path}: {exc}") from exc
+
+        if filename is None:
+            digest = hashlib.sha256(data).hexdigest()[:16]
+            ext = _sanitize_extension(file_path)
+            target_name = f"hiroba_{digest}{ext}"
+        else:
+            target_name = _sanitize_filename(filename)
+
+        return self.store_media_file(target_name, data)
+
+    def find_duplicates(
+        self,
+        expression: str,
+        deck_name: str | None = None,
+        model_name: str = "Lapis",
+    ) -> list[int]:
+        """Find existing note IDs matching ``expression`` in the target deck/model."""
+        expr = expression.strip()
+        if not expr:
+            return []
+
+        parts = [f'Expression:"{_escape_anki_query(expr)}"']
+        if deck_name:
+            parts.append(f'deck:"{_escape_anki_query(deck_name)}"')
+        if model_name:
+            parts.append(f'note:"{_escape_anki_query(model_name)}"')
+
+        query = " ".join(parts)
+        result = self.invoke("findNotes", query=query)
+        return [int(nid) for nid in (result or [])]
+
+    def add_lapis_note(
+        self,
+        draft: LapisNoteDraft,
+        allow_duplicate: bool = False,
+    ) -> int:
+        """Upload attached media and add a Lapis note to Anki.
+
+        Fields are filtered against ``model_field_names(draft.model_name)`` so both
+        standard 22-field Lapis and customized Lapis variants are supported cleanly.
+        """
+        fields = draft.to_anki_fields()
+
+        # Upload attached media files and populate Lapis media fields if not already set.
+        if draft.expression_audio_path and not fields["ExpressionAudio"].strip():
+            stored = self.store_media_file_from_path(draft.expression_audio_path)
+            fields["ExpressionAudio"] = f"[sound:{stored}]"
+
+        if draft.sentence_audio_path and not fields["SentenceAudio"].strip():
+            stored = self.store_media_file_from_path(draft.sentence_audio_path)
+            fields["SentenceAudio"] = f"[sound:{stored}]"
+
+        if draft.picture_path and not fields["Picture"].strip():
+            stored = self.store_media_file_from_path(draft.picture_path)
+            fields["Picture"] = f'<img src="{stored}">'
+
+        # Filter outgoing fields to match the target model's actual field list.
+        try:
+            valid_fields = self.model_field_names(draft.model_name)
+        except AnkiConnectError:
+            valid_fields = []
+
+        if valid_fields:
+            valid_set = set(valid_fields)
+            fields = {k: v for k, v in fields.items() if k in valid_set}
+
+        note_payload: dict[str, Any] = {
+            "deckName": draft.deck_name,
+            "modelName": draft.model_name,
+            "fields": fields,
+            "options": {
+                "allowDuplicate": bool(allow_duplicate),
+                "duplicateScope": "deck",
+            },
+            "tags": [str(t) for t in draft.tags if str(t).strip()],
+        }
+
+        note_id = self.invoke("addNote", note=note_payload)
+        if note_id is None:
+            raise AnkiConnectError("AnkiConnect returned null note ID from addNote.")
+        return int(note_id)

@@ -1,4 +1,4 @@
-/* Lapis Miner Companion — Toolbar Popup Script */
+/* Hiroba Companion — Toolbar Popup Script */
 (function () {
   "use strict";
 
@@ -203,7 +203,7 @@
     }
     const res = await sendBg({ type: "LAPIS_CAPTURE", payload });
     if (res.ok) {
-      showFeedback(`✓ 已发送到 Lapis Miner: ${payload.expression.slice(0, 20)}`, true);
+      showFeedback(`✓ 已发送到 Hiroba: ${payload.expression.slice(0, 20)}`, true);
     } else {
       showFeedback(res.error || "发送失败，请确认桌面端已启动。", false);
     }

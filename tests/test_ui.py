@@ -1,4 +1,4 @@
-"""Unit tests for Lapis Miner GTK4 + Libadwaita UI."""
+"""Unit tests for Hiroba GTK4 + Libadwaita UI."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
-from lapis_miner.app import LapisMinerApplication
-from lapis_miner.config import AppConfig
-from lapis_miner.models import (
+from hiroba.app import HirobaApplication
+from hiroba.config import AppConfig
+from hiroba.models import (
     CapturePayload,
     CardType,
     CompoundComponent,
@@ -28,9 +28,9 @@ from lapis_miner.models import (
     PitchAccentEntry,
     TermEntry,
 )
-from lapis_miner.ui.main_window import MainWindow, _get_text, _set_text
-from lapis_miner.ui.services import UIServices
-from lapis_miner.ui.settings_window import SettingsWindow
+from hiroba.ui.main_window import MainWindow, _get_text, _set_text
+from hiroba.ui.services import UIServices
+from hiroba.ui.settings_window import SettingsWindow
 
 
 def _sync_run_async(fn, on_success=None, on_error=None):
@@ -233,7 +233,7 @@ def _make_compound_lookup_result() -> LookupResult:
     )
 
 
-class TestLapisMinerUI(unittest.TestCase):
+class TestHirobaUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         Adw.init()
@@ -264,7 +264,7 @@ class TestLapisMinerUI(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_window_creation_and_compact_dimensions(self) -> None:
-        self.assertEqual(self.window.get_title(), "Lapis Miner")
+        self.assertEqual(self.window.get_title(), "Hiroba")
         w, h = self.window.get_default_size()
         self.assertEqual((w, h), (460, 640))
         req_w, req_h = self.window.get_size_request()
@@ -306,7 +306,7 @@ class TestLapisMinerUI(unittest.TestCase):
         self.window.sentence_furigana_entry.set_text("私[わたし]は中国人[ちゅうごくじん]です。")
         self.window.hint_entry.set_text("国籍表达")
         self.window.misc_info_entry.set_text("NHK News")
-        self.window.tags_entry.set_text("lapis-miner jlpt-n5")
+        self.window.tags_entry.set_text("hiroba jlpt-n5")
 
         img_file = self.tmp_path / "shot.png"
         img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -331,7 +331,7 @@ class TestLapisMinerUI(unittest.TestCase):
         self.assertEqual(fields["IsSentenceCard"], "")
         self.assertEqual(fields["IsClickCard"], "")
         self.assertEqual(fields["IsAudioCard"], "")
-        self.assertEqual(draft.tags, ["lapis-miner", "jlpt-n5"])
+        self.assertEqual(draft.tags, ["hiroba", "jlpt-n5"])
         self.assertEqual(draft.picture_path, str(img_file))
 
         # Unchecking picture attachment omits picture_path from draft
@@ -445,7 +445,7 @@ class TestLapisMinerUI(unittest.TestCase):
         self.assertTrue(self.window.picture_revealer.get_reveal_child())
 
     def test_app_bridge_quick_add(self) -> None:
-        app = LapisMinerApplication(config=self.config, services=self.services)
+        app = HirobaApplication(config=self.config, services=self.services)
         res = app._bridge_on_quick_add(
             CapturePayload(
                 expression="中国人",
@@ -475,7 +475,7 @@ class TestLapisMinerUI(unittest.TestCase):
             # Edit Anki & Bridge settings
             settings.default_deck_row.set_text("japanese::immersive")
             settings.default_card_type_row.set_selected(1)  # word_and_sentence
-            settings.default_tags_row.set_text("lapis-miner anime")
+            settings.default_tags_row.set_text("hiroba anime")
             settings.bridge_port_row.set_value(19876)
 
             # Dictionary reorder & disable & delete
@@ -492,7 +492,7 @@ class TestLapisMinerUI(unittest.TestCase):
             reloaded = AppConfig.load(cfg_file)
             self.assertEqual(reloaded.default_deck, "japanese::immersive")
             self.assertEqual(reloaded.default_card_type, "word_and_sentence")
-            self.assertEqual(reloaded.default_tags, ["lapis-miner", "anime"])
+            self.assertEqual(reloaded.default_tags, ["hiroba", "anime"])
             self.assertEqual(reloaded.llm_base_url, "https://api.deepseek.com/v1")
             self.assertEqual(reloaded.llm_model, "deepseek-chat")
             self.assertEqual(reloaded.bridge_port, 19876)

@@ -1,0 +1,679 @@
+"""Pure-Python direct reader for MDict (.mdx) v1.2 / v2.0 dictionaries."""
+
+from __future__ import annotations
+
+import bisect
+import ctypes
+import html
+import re
+import struct
+import threading
+import zlib
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from hiroba.yomitan.furigana import is_kana, katakana_to_hiragana
+
+
+class MDXError(Exception):
+    """Raised when an .mdx file cannot be parsed or read."""
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python RIPEMD-128 (needed for MDict v2.0 encrypted key-block info)
+# ---------------------------------------------------------------------------
+
+_R1 = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
+    3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
+    1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
+)
+_R2 = (
+    5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
+    6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
+    15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
+    8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
+)
+_S1 = (
+    11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
+    7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
+    11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
+    11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
+)
+_S2 = (
+    8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
+    9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
+    9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
+    15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
+)
+
+
+def _rol32(x: int, n: int) -> int:
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+
+def _ripemd128(data: bytes) -> bytes:
+    """Compute 16-byte RIPEMD-128 digest (pure Python, standard spec)."""
+    ml = len(data) * 8
+    padded = bytearray(data)
+    padded.append(0x80)
+    while (len(padded) % 64) != 56:
+        padded.append(0)
+    padded.extend(struct.pack("<Q", ml))
+
+    h0 = 0x67452301
+    h1 = 0xEFCDAB89
+    h2 = 0x98BADCFE
+    h3 = 0x10325476
+
+    for off in range(0, len(padded), 64):
+        x = struct.unpack_from("<16I", padded, off)
+        a1, b1, c1, d1 = h0, h1, h2, h3
+        a2, b2, c2, d2 = h0, h1, h2, h3
+
+        for j in range(64):
+            if j < 16:
+                f1 = b1 ^ c1 ^ d1
+                k1 = 0x00000000
+                f2 = (b2 & d2) | (c2 & (~d2 & 0xFFFFFFFF))
+                k2 = 0x50A28BE6
+            elif j < 32:
+                f1 = (b1 & c1) | ((~b1 & 0xFFFFFFFF) & d1)
+                k1 = 0x5A827999
+                f2 = (b2 | (~c2 & 0xFFFFFFFF)) ^ d2
+                k2 = 0x5C4DD124
+            elif j < 48:
+                f1 = (b1 | (~c1 & 0xFFFFFFFF)) ^ d1
+                k1 = 0x6ED9EBA1
+                f2 = (b2 & c2) | ((~b2 & 0xFFFFFFFF) & d2)
+                k2 = 0x6D703EF3
+            else:
+                f1 = (b1 & d1) | (c1 & (~d1 & 0xFFFFFFFF))
+                k1 = 0x8F1BBCDC
+                f2 = b2 ^ c2 ^ d2
+                k2 = 0x00000000
+
+            t1 = _rol32((a1 + f1 + x[_R1[j]] + k1) & 0xFFFFFFFF, _S1[j])
+            a1, d1, c1, b1 = d1, c1, b1, t1
+
+            t2 = _rol32((a2 + f2 + x[_R2[j]] + k2) & 0xFFFFFFFF, _S2[j])
+            a2, d2, c2, b2 = d2, c2, b2, t2
+
+        t = (h1 + c1 + d2) & 0xFFFFFFFF
+        h1 = (h2 + d1 + a2) & 0xFFFFFFFF
+        h2 = (h3 + a1 + b2) & 0xFFFFFFFF
+        h3 = (h0 + b1 + c2) & 0xFFFFFFFF
+        h0 = t
+
+    return struct.pack("<4I", h0, h1, h2, h3)
+
+
+def _fast_decrypt(data: bytes, key: bytes) -> bytes:
+    """MDict v2.0 fast XOR/nibble decryption for encrypted key-block info."""
+    b = bytearray(data)
+    prev = 0x36
+    klen = len(key)
+    for i in range(len(b)):
+        t = (b[i] >> 4 | b[i] << 4) & 0xFF
+        t = t ^ prev ^ (i & 0xFF) ^ key[i % klen]
+        prev = b[i]
+        b[i] = t
+    return bytes(b)
+
+
+# ---------------------------------------------------------------------------
+# LZO decompression via system liblzo2.so.2 (ctypes) or python-lzo fallback
+# ---------------------------------------------------------------------------
+
+_LIBLZO2: Any = None
+_LIBLZO2_CHECKED = False
+
+
+def _decompress_lzo(comp_data: bytes, decomp_size: int) -> bytes:
+    """Decompress MDict LZO1X block using python-lzo or system liblzo2.so.2."""
+    global _LIBLZO2, _LIBLZO2_CHECKED
+
+    try:
+        import lzo  # type: ignore[import-not-found]
+
+        return lzo.decompress(b"\xf0" + struct.pack(">I", decomp_size) + comp_data)
+    except ImportError:
+        pass
+
+    if not _LIBLZO2_CHECKED:
+        _LIBLZO2_CHECKED = True
+        for name in ("liblzo2.so.2", "liblzo2.so", "libminilzo.so.0"):
+            try:
+                lib = ctypes.CDLL(name)
+                lib.lzo1x_decompress_safe.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.c_void_p,
+                ]
+                lib.lzo1x_decompress_safe.restype = ctypes.c_int
+                _LIBLZO2 = lib
+                break
+            except OSError:
+                continue
+
+    if _LIBLZO2 is None:
+        raise MDXError("此 MDX 词典使用 LZO 压缩，但未找到 liblzo2 或 python-lzo 库。")
+
+    out_buf = ctypes.create_string_buffer(max(decomp_size + 64, 256))
+    out_len = ctypes.c_size_t(len(out_buf))
+    rc = _LIBLZO2.lzo1x_decompress_safe(
+        comp_data,
+        len(comp_data),
+        out_buf,
+        ctypes.byref(out_len),
+        None,
+    )
+    if rc != 0:
+        raise MDXError(f"LZO 解压失败 (error code {rc})")
+    return out_buf.raw[: out_len.value]
+
+
+def _decompress_block(block: bytes, decomp_size: int) -> bytes:
+    """Decompress a single MDict key/record block (raw / LZO / zlib)."""
+    if len(block) < 8:
+        raise MDXError("MDX 数据块长度不足。")
+    comp_type = block[:4]
+    # bytes 4..8 are big-endian Adler32 checksum of uncompressed data
+    payload = block[8:]
+
+    if comp_type == b"\x00\x00\x00\x00":
+        return payload
+    if comp_type == b"\x01\x00\x00\x00":
+        return _decompress_lzo(payload, decomp_size)
+    if comp_type == b"\x02\x00\x00\x00":
+        try:
+            return zlib.decompress(payload)
+        except zlib.error as exc:
+            raise MDXError(f"Zlib 解压失败: {exc}") from exc
+    raise MDXError(f"不支持的 MDX 压缩格式: {comp_type.hex()}")
+
+
+# ---------------------------------------------------------------------------
+# HTML cleanup & Japanese reading extraction from MDX definitions
+# ---------------------------------------------------------------------------
+
+_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+_STYLE_SCRIPT_RE = re.compile(r"<(script|style|iframe|object|embed)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_ON_EVENT_RE = re.compile(r'\s+on[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
+_LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
+_BLOCK_BREAK_RE = re.compile(r"</?(?:br|p|div|li|tr|h[1-6]|dt|dd)\b[^>]*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_RT_TAG_RE = re.compile(r"<rt\b[^>]*>.*?</rt>", re.IGNORECASE | re.DOTALL)
+_LINK_REDIRECT_RE = re.compile(r"^@@@LINK=(.+)$", re.IGNORECASE)
+
+# Common Japanese dictionary reading patterns in MDX HTML/text
+_READING_HEAD_RE = re.compile(r"^([\u3040-\u309f\u30a0-\u30ffー・‐\-\s]{1,30})\s*[【〔《（「]")
+_READING_BRACKET_RE = re.compile(r"[【〔《（(]\s*([\u3040-\u309f\u30a0-\u30ffー]{1,24})\s*[】〕》）)]")
+_READING_CLASS_RE = re.compile(
+    r'<[^>]+class=["\'][^"\']*(?:reading|kana|yomi|pron|hiragana)[^"\']*["\'][^>]*>\s*([\u3040-\u309f\u30a0-\u30ffー]{1,24})\s*</',
+    re.IGNORECASE,
+)
+
+
+def extract_mdx_reading(headword: str, raw_html: str, plain_text: str) -> str:
+    """Heuristically extract Japanese kana reading from an MDX definition."""
+    if is_kana(headword):
+        return katakana_to_hiragana(headword)
+
+    m = _READING_CLASS_RE.search(raw_html)
+    if m:
+        cand = re.sub(r"[・‐\-\s]", "", m.group(1))
+        if cand and is_kana(cand):
+            return katakana_to_hiragana(cand)
+
+    first_line = plain_text.splitlines()[0].strip() if plain_text else ""
+    m = _READING_HEAD_RE.match(first_line)
+    if m:
+        cand = re.sub(r"[・‐\-\s]", "", m.group(1))
+        if cand and is_kana(cand):
+            return katakana_to_hiragana(cand)
+
+    m = _READING_BRACKET_RE.search(first_line[:60])
+    if m:
+        cand = m.group(1).strip()
+        if cand and is_kana(cand):
+            return katakana_to_hiragana(cand)
+
+    return ""
+
+
+def sanitize_mdx_html(raw_html: str) -> tuple[list[str], str]:
+    """Convert raw MDX entry HTML into (plain_lines, safe_html) for Lapis Glossary."""
+    cleaned = _STYLE_SCRIPT_RE.sub("", raw_html)
+    cleaned = _LINK_TAG_RE.sub("", cleaned)
+    cleaned = _ON_EVENT_RE.sub("", cleaned)
+    cleaned = re.sub(r'(?i)(href|src)\s*=\s*["\']\s*javascript:[^"\']*["\']', "", cleaned)
+
+    # Plain-text lines (drop <rt> furigana annotations so summaries stay readable)
+    plain_src = _RT_TAG_RE.sub("", cleaned)
+    plain_src = _BLOCK_BREAK_RE.sub("\n", plain_src)
+    plain_src = _HTML_TAG_RE.sub("", plain_src)
+    plain_src = html.unescape(plain_src)
+
+    lines: list[str] = []
+    for raw_line in plain_src.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if line:
+            lines.append(line)
+
+    safe_html = f'<div class="mdx-entry">{cleaned.strip()}</div>' if cleaned.strip() else ""
+    return lines, safe_html
+
+
+@dataclass
+class MDXMetadata:
+    """Header metadata parsed from an .mdx dictionary file."""
+
+    title: str
+    description: str
+    version: float
+    encoding: str
+    entry_count: int
+    key_case_sensitive: bool = False
+
+
+class MDXReader:
+    """Direct on-demand reader for MDict (.mdx) v1.2 and v2.0 dictionary files.
+
+    Builds a compact keyword offset table in memory without copying record data
+    into SQLite, and reads/decompresses only the needed record block on lookup.
+    """
+
+    def __init__(self, path: Path | str, block_cache_size: int = 32) -> None:
+        self.path = Path(path).resolve()
+        if not self.path.is_file():
+            raise MDXError(f"找不到 MDX 文件: {self.path}")
+
+        self._lock = threading.RLock()
+        self._block_cache_size = max(4, block_cache_size)
+        self._block_cache: OrderedDict[int, bytes] = OrderedDict()
+
+        # Header & section layout
+        self._version: float = 2.0
+        self._encoding: str = "utf-8"
+        self._number_format: str = ">Q"
+        self._number_width: int = 8
+        self._encrypted: int = 0
+        self._key_case_sensitive: bool = False
+
+        # Keyword index: exact keyword -> list[(record_start, record_end)]
+        self._key_index: dict[str, list[tuple[int, int]]] = {}
+        # Normalized hiragana / lowercase index -> list[original_keyword]
+        self._norm_index: dict[str, list[str]] = {}
+
+        # Record block table: parallel arrays for fast bisect
+        # Each block covers decompressed bytes [decomp_start, decomp_start + decomp_size)
+        self._rec_decomp_starts: list[int] = []
+        self._rec_blocks: list[tuple[int, int, int]] = []  # (file_offset, comp_size, decomp_size)
+
+        self.metadata = self._parse_structure()
+
+    @property
+    def entry_count(self) -> int:
+        return self.metadata.entry_count
+
+    def close(self) -> None:
+        with self._lock:
+            self._block_cache.clear()
+
+    # ------------------------------------------------------------------
+    # Structure & Index Parsing
+    # ------------------------------------------------------------------
+
+    def _parse_structure(self) -> MDXMetadata:
+        with self.path.open("rb") as f:
+            # 1) Header XML (UTF-16LE)
+            header_len_bytes = f.read(4)
+            if len(header_len_bytes) < 4:
+                raise MDXError("无效的 MDX 文件头。")
+            header_len = struct.unpack(">I", header_len_bytes)[0]
+            header_bytes = f.read(header_len)
+            if len(header_bytes) < header_len:
+                raise MDXError("MDX 文件头截断。")
+            _adler32 = f.read(4)
+
+            header_text = header_bytes.decode("utf-16-le", errors="replace").rstrip("\x00")
+            attrs = self._parse_header_attrs(header_text)
+
+            version_str = attrs.get("GeneratedByEngineVersion", "2.0")
+            try:
+                self._version = float(version_str)
+            except ValueError:
+                self._version = 2.0
+
+            if self._version < 2.0:
+                self._number_format = ">I"
+                self._number_width = 4
+            else:
+                self._number_format = ">Q"
+                self._number_width = 8
+
+            enc_raw = attrs.get("Encoding", "UTF-8").strip().upper()
+            if enc_raw in ("GBK", "GB2312", "GB18030"):
+                self._encoding = "gb18030"
+            elif enc_raw in ("BIG5", "BIG-5"):
+                self._encoding = "big5"
+            elif enc_raw in ("UTF-16", "UTF16", "UTF-16LE"):
+                self._encoding = "utf-16-le"
+            else:
+                self._encoding = "utf-8"
+
+            enc_flag_raw = attrs.get("Encrypted", "0").strip().lower()
+            if enc_flag_raw in ("yes", "true"):
+                self._encrypted = 1
+            elif enc_flag_raw in ("no", "false", ""):
+                self._encrypted = 0
+            else:
+                try:
+                    self._encrypted = int(enc_flag_raw)
+                except ValueError:
+                    self._encrypted = 0
+
+            self._key_case_sensitive = attrs.get("KeyCaseSensitive", "No").strip().lower() == "yes"
+
+            title = html.unescape(attrs.get("Title", "")).strip() or self.path.stem
+            description = html.unescape(attrs.get("Description", "")).strip()
+            description = _HTML_TAG_RE.sub("", description).strip()[:300]
+
+            # 2) Key Section
+            key_offset = f.tell()
+            num_entries, record_section_offset = self._read_key_section(f, key_offset)
+
+            # 3) Record Section Header (metadata only; record blocks read on demand!)
+            f.seek(record_section_offset)
+            self._read_record_header(f)
+
+            return MDXMetadata(
+                title=title,
+                description=description,
+                version=self._version,
+                encoding=self._encoding,
+                entry_count=num_entries,
+                key_case_sensitive=self._key_case_sensitive,
+            )
+
+    @staticmethod
+    def _parse_header_attrs(header_xml: str) -> dict[str, str]:
+        return {k: v for k, v in _ATTR_RE.findall(header_xml)}
+
+    def _read_number(self, data: bytes, pos: int) -> tuple[int, int]:
+        val = struct.unpack_from(self._number_format, data, pos)[0]
+        return int(val), pos + self._number_width
+
+    def _read_key_section(self, f: Any, key_offset: int) -> tuple[int, int]:
+        f.seek(key_offset)
+        num_fields = 5 if self._version >= 2.0 else 4
+        hdr_bytes = f.read(num_fields * self._number_width)
+        if len(hdr_bytes) < num_fields * self._number_width:
+            raise MDXError("MDX 关键词区头信息不完整。")
+
+        if self._encrypted & 1:
+            raise MDXError("此 MDX 词典使用了需要注册密钥的加密方式 (Encrypted=1)，暂不支持。")
+
+        pos = 0
+        num_blocks, pos = self._read_number(hdr_bytes, pos)
+        num_entries, pos = self._read_number(hdr_bytes, pos)
+        if self._version >= 2.0:
+            key_block_info_decomp_size, pos = self._read_number(hdr_bytes, pos)
+        else:
+            key_block_info_decomp_size = 0
+        key_block_info_size, pos = self._read_number(hdr_bytes, pos)
+        key_block_size, pos = self._read_number(hdr_bytes, pos)
+
+        if self._version >= 2.0:
+            _checksum = f.read(4)
+
+        key_block_info_raw = f.read(key_block_info_size)
+        if len(key_block_info_raw) < key_block_info_size:
+            raise MDXError("MDX 关键词块索引信息不完整。")
+
+        key_block_info = self._decode_key_block_info(
+            key_block_info_raw,
+            key_block_info_decomp_size,
+            num_blocks,
+        )
+
+        # Read & decode all key blocks to build keyword -> (record_offset, record_end)
+        key_blocks_raw = f.read(key_block_size)
+        if len(key_blocks_raw) < key_block_size:
+            raise MDXError("MDX 关键词数据块不完整。")
+
+        record_section_offset = f.tell()
+
+        flat_keys: list[tuple[int, str]] = []
+        cursor = 0
+        for comp_size, decomp_size in key_block_info:
+            block_raw = key_blocks_raw[cursor : cursor + comp_size]
+            cursor += comp_size
+            block = _decompress_block(block_raw, decomp_size)
+            flat_keys.extend(self._split_key_block(block))
+
+        # Convert sequential record offsets into (start, end) ranges (-1 means until end of block)
+        total = len(flat_keys)
+        for idx, (rec_start, kw) in enumerate(flat_keys):
+            rec_end = flat_keys[idx + 1][0] if idx + 1 < total else -1
+            if not kw:
+                continue
+            self._key_index.setdefault(kw, []).append((rec_start, rec_end))
+            # Secondary normalized index (hiragana / lowercase) for kana & case-insensitive lookup
+            norm = katakana_to_hiragana(kw, keep_prolonged=False).lower()
+            if norm:
+                bucket = self._norm_index.setdefault(norm, [])
+                if kw not in bucket:
+                    bucket.append(kw)
+
+        return num_entries, record_section_offset
+
+    def _decode_key_block_info(
+        self,
+        raw: bytes,
+        decomp_size: int,
+        num_blocks: int,
+    ) -> list[tuple[int, int]]:
+        if self._version >= 2.0:
+            if len(raw) < 8:
+                raise MDXError("MDX v2 关键词索引块格式错误。")
+            header = raw[:8]
+            payload = raw[8:]
+            if self._encrypted & 2:
+                key = _ripemd128(raw[4:8] + b"\x95\x36\x00\x00")
+                payload = _fast_decrypt(payload, key)
+            data = _decompress_block(header + payload, decomp_size)
+        else:
+            data = raw
+
+        info: list[tuple[int, int]] = []
+        pos = 0
+        text_term = 1 if self._version >= 2.0 else 0
+        is_utf16 = self._encoding == "utf-16-le"
+        char_width = 2 if is_utf16 else 1
+        size_fmt = ">H" if self._version >= 2.0 else ">B"
+        size_len = 2 if self._version >= 2.0 else 1
+
+        for _ in range(num_blocks):
+            if pos >= len(data):
+                break
+            # number of entries in this key block
+            _entries_in_block, pos = self._read_number(data, pos)
+            # first keyword
+            first_len = struct.unpack_from(size_fmt, data, pos)[0]
+            pos += size_len + (first_len + text_term) * char_width
+            # last keyword
+            last_len = struct.unpack_from(size_fmt, data, pos)[0]
+            pos += size_len + (last_len + text_term) * char_width
+            # compressed & decompressed block sizes
+            comp_size, pos = self._read_number(data, pos)
+            block_decomp_size, pos = self._read_number(data, pos)
+            info.append((comp_size, block_decomp_size))
+        return info
+
+    def _split_key_block(self, block: bytes) -> list[tuple[int, str]]:
+        is_utf16 = self._encoding == "utf-16-le"
+        delimiter = b"\x00\x00" if is_utf16 else b"\x00"
+        delim_width = 2 if is_utf16 else 1
+
+        items: list[tuple[int, str]] = []
+        pos = 0
+        blen = len(block)
+        while pos + self._number_width < blen:
+            rec_id, pos = self._read_number(block, pos)
+            if is_utf16:
+                end = pos
+                while end + 1 < blen and not (block[end] == 0 and block[end + 1] == 0):
+                    end += 2
+            else:
+                end = block.find(delimiter, pos)
+                if end == -1:
+                    end = blen
+            raw_kw = block[pos:end]
+            pos = end + delim_width
+            kw = raw_kw.decode(self._encoding, errors="replace").strip()
+            items.append((rec_id, kw))
+        return items
+
+    def _read_record_header(self, f: Any) -> None:
+        hdr = f.read(4 * self._number_width)
+        if len(hdr) < 4 * self._number_width:
+            raise MDXError("MDX 词条记录区头信息不完整。")
+
+        pos = 0
+        num_record_blocks, pos = self._read_number(hdr, pos)
+        _num_entries, pos = self._read_number(hdr, pos)
+        rec_block_info_size, pos = self._read_number(hdr, pos)
+        _rec_block_total_size, pos = self._read_number(hdr, pos)
+
+        info_bytes = f.read(rec_block_info_size)
+        if len(info_bytes) < rec_block_info_size:
+            raise MDXError("MDX 词条记录块索引不完整。")
+
+        data_start = f.tell()
+        file_offset = data_start
+        decomp_offset = 0
+        ipos = 0
+        for _ in range(num_record_blocks):
+            comp_size, ipos = self._read_number(info_bytes, ipos)
+            decomp_size, ipos = self._read_number(info_bytes, ipos)
+            self._rec_decomp_starts.append(decomp_offset)
+            self._rec_blocks.append((file_offset, comp_size, decomp_size))
+            file_offset += comp_size
+            decomp_offset += decomp_size
+
+    # ------------------------------------------------------------------
+    # On-demand Record Reading
+    # ------------------------------------------------------------------
+
+    def _read_record_block(self, block_idx: int) -> bytes:
+        with self._lock:
+            cached = self._block_cache.get(block_idx)
+            if cached is not None:
+                self._block_cache.move_to_end(block_idx)
+                return cached
+
+            file_offset, comp_size, decomp_size = self._rec_blocks[block_idx]
+            with self.path.open("rb") as f:
+                f.seek(file_offset)
+                raw_block = f.read(comp_size)
+            data = _decompress_block(raw_block, decomp_size)
+
+            self._block_cache[block_idx] = data
+            if len(self._block_cache) > self._block_cache_size:
+                self._block_cache.popitem(last=False)
+            return data
+
+    def _read_record_text(self, rec_start: int, rec_end: int) -> str:
+        if not self._rec_decomp_starts:
+            return ""
+        block_idx = bisect.bisect_right(self._rec_decomp_starts, rec_start) - 1
+        if block_idx < 0 or block_idx >= len(self._rec_blocks):
+            return ""
+
+        block_start = self._rec_decomp_starts[block_idx]
+        block_data = self._read_record_block(block_idx)
+        rel_start = rec_start - block_start
+        if rec_end == -1:
+            rel_end = len(block_data)
+        else:
+            rel_end = min(len(block_data), rec_end - block_start)
+
+        if rel_start < 0 or rel_start >= len(block_data):
+            return ""
+
+        raw = block_data[rel_start:rel_end]
+        # Strip trailing NUL terminator(s)
+        if self._encoding == "utf-16-le":
+            while len(raw) >= 2 and raw[-2:] == b"\x00\x00":
+                raw = raw[:-2]
+        else:
+            raw = raw.rstrip(b"\x00")
+        return raw.decode(self._encoding, errors="replace").strip()
+
+    def lookup_exact(self, word: str, _depth: int = 0) -> list[dict[str, Any]]:
+        """Look up exact headword directly from the .mdx file (follows @@@LINK)."""
+        if not word or _depth > 4:
+            return []
+
+        ranges = self._key_index.get(word)
+        if not ranges and not self._key_case_sensitive:
+            # Try lowercase match for Latin words
+            for cand_kw in self._norm_index.get(word.lower(), ()):
+                if cand_kw.lower() == word.lower():
+                    ranges = self._key_index.get(cand_kw)
+                    if ranges:
+                        word = cand_kw
+                        break
+        if not ranges:
+            return []
+
+        results: list[dict[str, Any]] = []
+        seen_html: set[str] = set()
+        for rec_start, rec_end in ranges:
+            raw_html = self._read_record_text(rec_start, rec_end)
+            if not raw_html:
+                continue
+            redirect = _LINK_REDIRECT_RE.match(raw_html.strip())
+            if redirect:
+                target = redirect.group(1).strip()
+                if target and target != word:
+                    for linked in self.lookup_exact(target, _depth=_depth + 1):
+                        if linked["html"] not in seen_html:
+                            seen_html.add(linked["html"])
+                            results.append(linked)
+                continue
+
+            plain_lines, safe_html = sanitize_mdx_html(raw_html)
+            if safe_html in seen_html:
+                continue
+            seen_html.add(safe_html)
+            plain_joined = "\n".join(plain_lines)
+            reading = extract_mdx_reading(word, raw_html, plain_joined)
+            results.append(
+                {
+                    "expression": word,
+                    "reading": reading,
+                    "glossary_text": plain_lines[:12],
+                    "glossary_html": safe_html,
+                    "html": safe_html,
+                }
+            )
+        return results
+
+    def lookup_by_kana(self, kana_hira: str) -> list[dict[str, Any]]:
+        """Look up entries whose headword matches normalized hiragana."""
+        norm = katakana_to_hiragana(kana_hira, keep_prolonged=False).lower()
+        if not norm:
+            return []
+        keywords = self._norm_index.get(norm, ())
+        results: list[dict[str, Any]] = []
+        for kw in keywords[:8]:
+            results.extend(self.lookup_exact(kw))
+        return results

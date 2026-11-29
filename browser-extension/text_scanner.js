@@ -1,4 +1,4 @@
-/* Lapis Miner Companion — Pure text scanning, sentence extraction & API helpers.
+/* Hiroba Companion — Pure text scanning, sentence extraction & API helpers.
  * Zero-build-step UMD module: works directly in browser content/popup/options scripts
  * AND can be require()'d in Node.js for unit testing.
  */

@@ -1,0 +1,247 @@
+"""Shared data models and API contracts for Hiroba."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+
+class CardType(str, Enum):
+    """Lapis note type card variants."""
+
+    VOCAB = "vocab"
+    WORD_AND_SENTENCE = "word_and_sentence"
+    SENTENCE = "sentence"
+    CLICK = "click"
+    AUDIO = "audio"
+
+
+@dataclass
+class LapisNoteDraft:
+    """Draft note matching the exact Lapis Anki note model fields."""
+
+    deck_name: str = "japanese"
+    model_name: str = "Lapis"
+    expression: str = ""
+    expression_furigana: str = ""
+    expression_reading: str = ""
+    expression_audio: str = ""
+    selection_text: str = ""
+    main_definition: str = ""
+    definition_picture: str = ""
+    sentence: str = ""
+    sentence_furigana: str = ""
+    sentence_audio: str = ""
+    picture: str = ""
+    glossary: str = ""
+    hint: str = ""
+    card_type: CardType = CardType.VOCAB
+    pitch_position: str = ""
+    pitch_categories: str = ""
+    frequency: str = ""
+    freq_sort: str = ""
+    misc_info: str = ""
+    tags: list[str] = field(default_factory=lambda: ["hiroba"])
+
+    # Optional local media attachments to upload via AnkiConnect storeMediaFile
+    expression_audio_path: str | None = None
+    sentence_audio_path: str | None = None
+    picture_path: str | None = None
+
+    def to_anki_fields(self) -> dict[str, str]:
+        """Convert draft into Lapis field dictionary (all 22 standard Lapis fields)."""
+        return {
+            "Expression": self.expression,
+            "ExpressionFurigana": self.expression_furigana,
+            "ExpressionReading": self.expression_reading,
+            "ExpressionAudio": self.expression_audio,
+            "SelectionText": self.selection_text,
+            "MainDefinition": self.main_definition,
+            "DefinitionPicture": self.definition_picture,
+            "Sentence": self.sentence,
+            "SentenceFurigana": self.sentence_furigana,
+            "SentenceAudio": self.sentence_audio,
+            "Picture": self.picture,
+            "Glossary": self.glossary,
+            "Hint": self.hint,
+            "IsWordAndSentenceCard": "x" if self.card_type == CardType.WORD_AND_SENTENCE else "",
+            "IsClickCard": "x" if self.card_type == CardType.CLICK else "",
+            "IsSentenceCard": "x" if self.card_type == CardType.SENTENCE else "",
+            "IsAudioCard": "x" if self.card_type == CardType.AUDIO else "",
+            "PitchPosition": self.pitch_position,
+            "PitchCategories": self.pitch_categories,
+            "Frequency": self.frequency,
+            "FreqSort": self.freq_sort,
+            "MiscInfo": self.misc_info,
+        }
+
+
+@dataclass
+class DictionaryInfo:
+    """Metadata for an imported Yomitan or direct-read MDX dictionary."""
+
+    id: int
+    title: str
+    revision: str
+    format_version: int
+    author: str = ""
+    description: str = ""
+    enabled: bool = True
+    priority: int = 0
+    term_count: int = 0
+    meta_count: int = 0
+    source_type: str = "yomitan"  # "yomitan" | "mdx"
+    source_path: str = ""
+
+
+@dataclass
+class PitchAccentEntry:
+    """Pitch accent info from a Yomitan term_meta_bank."""
+
+    dictionary: str
+    reading: str
+    position: int
+    nasal: list[int] = field(default_factory=list)
+    devoice: list[int] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FrequencyEntry:
+    """Frequency info from a Yomitan term_meta_bank."""
+
+    dictionary: str
+    display_value: str
+    value: int | None = None
+    reading: str = ""
+
+
+@dataclass
+class TermEntry:
+    """A single Yomitan term definition entry."""
+
+    expression: str
+    reading: str
+    dictionary: str
+    glossary_text: list[str] = field(default_factory=list)
+    glossary_html: str = ""
+    definition_tags: list[str] = field(default_factory=list)
+    term_tags: list[str] = field(default_factory=list)
+    rules: list[str] = field(default_factory=list)
+    score: int = 0
+    sequence: int = 0
+    matched_text: str = ""
+    deinflection_reasons: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CompoundComponent:
+    """One segment of a decomposed compound word (e.g., 中国 + 人)."""
+
+    text: str
+    reading: str
+    furigana: str
+    summary: str = ""
+    entries: list[TermEntry] = field(default_factory=list)
+
+
+@dataclass
+class LookupResult:
+    """Combined lookup result for a word, compound word, or sentence."""
+
+    query: str
+    exact_entries: list[TermEntry] = field(default_factory=list)
+    components: list[CompoundComponent] = field(default_factory=list)
+    suggested_reading: str = ""
+    suggested_furigana: str = ""
+    pitches: list[PitchAccentEntry] = field(default_factory=list)
+    frequencies: list[FrequencyEntry] = field(default_factory=list)
+    is_compound_fallback: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize for the local HTTP bridge / browser extension."""
+        return {
+            "query": self.query,
+            "suggested_reading": self.suggested_reading,
+            "suggested_furigana": self.suggested_furigana,
+            "is_compound_fallback": self.is_compound_fallback,
+            "exact_entries": [
+                {
+                    "expression": e.expression,
+                    "reading": e.reading,
+                    "dictionary": e.dictionary,
+                    "glossary_text": e.glossary_text,
+                    "glossary_html": e.glossary_html,
+                    "definition_tags": e.definition_tags,
+                    "term_tags": e.term_tags,
+                    "deinflection_reasons": e.deinflection_reasons,
+                }
+                for e in self.exact_entries[:15]
+            ],
+            "components": [
+                {
+                    "text": c.text,
+                    "reading": c.reading,
+                    "furigana": c.furigana,
+                    "summary": c.summary,
+                }
+                for c in self.components
+            ],
+            "pitches": [
+                {
+                    "dictionary": p.dictionary,
+                    "reading": p.reading,
+                    "position": p.position,
+                }
+                for p in self.pitches[:10]
+            ],
+            "frequencies": [
+                {
+                    "dictionary": f.dictionary,
+                    "display_value": f.display_value,
+                    "value": f.value,
+                }
+                for f in self.frequencies[:10]
+            ],
+        }
+
+
+@dataclass
+class LLMAnalysisResult:
+    """Structured output returned by LLM translation / dictionary assistant."""
+
+    expression: str
+    reading: str = ""
+    furigana: str = ""
+    main_definition: str = ""
+    glossary_html: str = ""
+    sentence_translation: str = ""
+    sentence_furigana: str = ""
+    pitch_hint: str = ""
+    notes: str = ""
+    raw_response: str = ""
+
+
+@dataclass
+class OCRResult:
+    """Result from screenshot OCR."""
+
+    text: str
+    image_path: str
+    backend: str
+    confidence: float | None = None
+    error: str | None = None
+
+
+@dataclass
+class CapturePayload:
+    """Payload received from browser extension via local HTTP bridge."""
+
+    expression: str
+    sentence: str = ""
+    reading: str = ""
+    definition: str = ""
+    url: str = ""
+    title: str = ""
+    is_sentence: bool = False

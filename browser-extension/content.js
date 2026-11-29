@@ -1,6 +1,6 @@
-/* Lapis Miner Companion — Content Script (Shadow DOM UI)
+/* Hiroba Companion — Content Script (Shadow DOM UI)
  * Mode 1: Hover Scan (hold Shift/Alt/Ctrl + hover Japanese text -> Yomitan lookup popup -> 1-click Lapis capture)
- * Mode 2: Text Selection Floating Pill (+ Lapis 制卡 / 查词)
+ * Mode 2: Text Selection Floating Pill (+ Hiroba 制卡 / 查词)
  * Shortcut: Alt+L to immediately send selected text + surrounding sentence
  */
 (function () {
@@ -528,7 +528,7 @@
       return;
     }
     hostEl = document.createElement("div");
-    hostEl.id = "lapis-miner-root";
+    hostEl.id = "hiroba-root";
     shadowRoot = hostEl.attachShadow({ mode: "open" });
 
     const style = document.createElement("style");
@@ -830,7 +830,7 @@
     const res = await sendBgMessage({ type: "LAPIS_CAPTURE", payload });
     if (res && res.ok) {
       const preview = payload.expression.length > 20 ? `${payload.expression.slice(0, 20)}…` : payload.expression;
-      showToast(`✓ 已发送到 Lapis Miner: ${preview}`, true);
+      showToast(`✓ 已发送到 Hiroba: ${preview}`, true);
       if (triggerBtn) {
         triggerBtn.classList.add("lm-btn-success");
         triggerBtn.textContent = "✓ 已发送";
@@ -842,7 +842,7 @@
         }, 420);
       }
     } else {
-      showToast((res && res.error) || "发送到 Lapis Miner 失败", false);
+      showToast((res && res.error) || "发送到 Hiroba 失败", false);
       if (triggerBtn) {
         triggerBtn.disabled = false;
         triggerBtn.textContent = "重试发送";
@@ -947,7 +947,7 @@
     if (!isOk) {
       const errBox = document.createElement("div");
       errBox.className = "lm-status-msg lm-status-error";
-      errBox.textContent = (lookupResponse && lookupResponse.error) || "无法连接到 Lapis Miner 桌面端。";
+      errBox.textContent = (lookupResponse && lookupResponse.error) || "无法连接到 Hiroba 桌面端。";
       body.appendChild(errBox);
     } else {
       // Compound breakdown banner (e.g. 中国 + 人)
@@ -1101,7 +1101,7 @@
 
     const sendWordBtn = document.createElement("button");
     sendWordBtn.className = "lm-btn lm-btn-primary";
-    sendWordBtn.textContent = "发送到 Lapis 制卡";
+    sendWordBtn.textContent = "发送到 Hiroba 制卡";
     sendWordBtn.addEventListener("click", () => {
       const payload = Scanner.buildCapturePayload({
         expression: summary.expression || queryText,
@@ -1234,8 +1234,8 @@
 
     const captureBtn = document.createElement("button");
     captureBtn.className = "lm-pill-btn lm-pill-btn-primary";
-    captureBtn.textContent = "+ Lapis 制卡";
-    captureBtn.title = "直接发送到 Lapis Miner (Alt+L)";
+    captureBtn.textContent = "+ Hiroba 制卡";
+    captureBtn.title = "直接发送到 Hiroba (Alt+L)";
     captureBtn.addEventListener("mousedown", (e) => e.preventDefault());
     captureBtn.addEventListener("click", (e) => {
       e.stopPropagation();

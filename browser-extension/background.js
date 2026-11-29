@@ -1,5 +1,5 @@
-/* Lapis Miner Companion — Background Service Worker
- * - Registers right-click context menus ("发送到 Lapis Miner 制卡")
+/* Hiroba Companion — Background Service Worker
+ * - Registers right-click context menus ("发送到 Hiroba 制卡")
  * - Proxies localhost HTTP bridge calls (/api/health, /api/lookup, /api/capture, /api/quick-add)
  *   so HTTPS pages never hit mixed-content errors.
  */
@@ -131,8 +131,8 @@ async function fetchWithTimeout(url, options, timeoutMs) {
       status: 0,
       offline: true,
       error: isAbort
-        ? "连接 Lapis Miner 超时，请确认桌面应用已启动。"
-        : "无法连接到 Lapis Miner 桌面端，请确认桌面应用已启动且监听端口正确。",
+        ? "连接 Hiroba 超时，请确认桌面应用已启动。"
+        : "无法连接到 Hiroba 桌面端，请确认桌面应用已启动且监听端口正确。",
     };
   } finally {
     clearTimeout(timer);
@@ -208,12 +208,12 @@ function registerContextMenus() {
       void (EXT.runtime && EXT.runtime.lastError);
       EXT.contextMenus.create({
         id: MENU_CAPTURE_SELECTION,
-        title: "发送到 Lapis Miner 制卡",
+        title: "发送到 Hiroba 制卡",
         contexts: ["selection"],
       });
       EXT.contextMenus.create({
         id: MENU_CAPTURE_SENTENCE,
-        title: "整句发送到 Lapis Miner 制卡",
+        title: "整句发送到 Hiroba 制卡",
         contexts: ["selection"],
       });
     });
@@ -301,7 +301,7 @@ if (EXT && EXT.contextMenus && EXT.contextMenus.onClicked) {
           type: "LAPIS_SHOW_TOAST",
           ok: result.ok,
           message: result.ok
-            ? `已发送到 Lapis Miner: ${preview}`
+            ? `已发送到 Hiroba: ${preview}`
             : (result.error || "发送失败"),
         },
         info.frameId

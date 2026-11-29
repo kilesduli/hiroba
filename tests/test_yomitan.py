@@ -1,4 +1,4 @@
-"""Unit tests for lapis_miner.yomitan package."""
+"""Unit tests for hiroba.yomitan package."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from lapis_miner.models import FrequencyEntry, PitchAccentEntry, TermEntry
-from lapis_miner.yomitan import (
+from hiroba.models import FrequencyEntry, PitchAccentEntry, TermEntry
+from hiroba.yomitan import (
     DictionaryDatabase,
     YomitanLookupEngine,
     build_furigana,
@@ -26,7 +26,7 @@ from lapis_miner.yomitan import (
     render_structured_content_html,
     render_structured_content_text,
 )
-from lapis_miner.yomitan.furigana import (
+from hiroba.yomitan.furigana import (
     distribute_furigana,
     get_downstep_position,
     get_kana_mora_count,

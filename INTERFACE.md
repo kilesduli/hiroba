@@ -1,10 +1,10 @@
-# Lapis Miner Module Interfaces & Contracts
+# Hiroba Module Interfaces & Contracts
 
-All modules import shared dataclasses from `lapis_miner.models` and `AppConfig` from `lapis_miner.config`.
+All modules import shared dataclasses from `hiroba.models` and `AppConfig` from `hiroba.config`.
 
-## 1. `lapis_miner.yomitan` (Owner: `yomitan-core`)
+## 1. `hiroba.yomitan` (Owner: `yomitan-core`)
 
-Public exports in `lapis_miner.yomitan`:
+Public exports in `hiroba.yomitan`:
 - `DictionaryDatabase(db_path: Path)`
   - `import_zip(zip_path: Path | str, progress_cb: Callable[[float, str], None] | None = None) -> DictionaryInfo`
   - `list_dictionaries() -> list[DictionaryInfo]`
@@ -18,7 +18,7 @@ Public exports in `lapis_miner.yomitan`:
     - Attaches pitch accents (`PitchAccentEntry`) and frequencies (`FrequencyEntry`) from `term_meta_bank`.
   - `lookup_sentence_prefix(sentence: str, offset: int = 0) -> LookupResult`
     - Useful for browser hover-scan at a character offset in a sentence!
-- Furigana & Kana helpers (`lapis_miner.yomitan.furigana`):
+- Furigana & Kana helpers (`hiroba.yomitan.furigana`):
   - `build_furigana(expression: str, reading: str) -> str`
     - Aligns kanji/kana into Anki Lapis bracket format, e.g.:
       - `build_furigana("中国人", "ちゅうごくじん")` -> `"中国人[ちゅうごくじん]"`
@@ -34,9 +34,9 @@ Public exports in `lapis_miner.yomitan`:
   - `format_frequency_fields(freqs: list[FrequencyEntry]) -> tuple[str, str]`
     - Returns `(frequency_html, freq_sort_str)` for Lapis (`Frequency` & `FreqSort`).
 
-## 2. `lapis_miner.anki` (Owner: `services-core`)
+## 2. `hiroba.anki` (Owner: `services-core`)
 
-Public exports in `lapis_miner.anki`:
+Public exports in `hiroba.anki`:
 - `AnkiConnectError(Exception)`
 - `AnkiConnectClient(url: str = "http://127.0.0.1:8765", api_key: str = "", timeout: float = 10.0)`
   - `version() -> int`
@@ -51,9 +51,9 @@ Public exports in `lapis_miner.anki`:
     - Automatically uploads `expression_audio_path`, `sentence_audio_path`, `picture_path` via `storeMediaFile` and sets `[sound:...]` / `<img src="...">` in the fields if not already set.
     - Filters fields against `model_field_names` if available so custom/older Lapis variants never error.
 
-## 3. `lapis_miner.llm` (Owner: `services-core`)
+## 3. `hiroba.llm` (Owner: `services-core`)
 
-Public exports in `lapis_miner.llm`:
+Public exports in `hiroba.llm`:
 - `LLMError(Exception)`
 - `LLMClient(config: AppConfig)`
   - `analyze_expression(expression: str, sentence: str = "", reading_hint: str = "", is_sentence: bool = False) -> LLMAnalysisResult`
@@ -63,9 +63,9 @@ Public exports in `lapis_miner.llm`:
     - Uses OpenAI-compatible Vision API (`image_url` data URI) to extract Japanese text cleanly (both horizontal & vertical).
   - `test_connection() -> tuple[bool, str]`
 
-## 4. `lapis_miner.ocr` (Owner: `services-core`)
+## 4. `hiroba.ocr` (Owner: `services-core`)
 
-Public exports in `lapis_miner.ocr`:
+Public exports in `hiroba.ocr`:
 - `ScreenshotError(Exception)`
 - `capture_area_screenshot(output_path: Path | None = None) -> Path`
   - Supports GNOME/KDE Wayland via `xdg-desktop-portal` (`org.freedesktop.portal.Screenshot` D-Bus), with fallbacks to `grim`+`slurp`, `spectacle`, `gnome-screenshot`.
@@ -75,9 +75,9 @@ Public exports in `lapis_miner.ocr`:
   - Returns list of `{id, name, available, detail}` for `vision_llm`, `manga_ocr`, `rapidocr`, `tesseract`.
 - `run_ocr(image_path: Path | str, config: AppConfig, backend: str | None = None) -> OCRResult`
 
-## 5. `lapis_miner.audio` (Owner: `services-core`)
+## 5. `hiroba.audio` (Owner: `services-core`)
 
-Public exports in `lapis_miner.audio`:
+Public exports in `hiroba.audio`:
 - `AudioError(Exception)`
 - `AudioService(config: AppConfig)`
   - `fetch_audio(expression: str, reading: str = "", output_dir: Path | None = None) -> Path`
@@ -87,13 +87,13 @@ Public exports in `lapis_miner.audio`:
   - `start_recording(output_path: Path | None = None) -> RecordingSession`
     - Optional microphone recording via `pw-record` or `ffmpeg` (for custom pronunciation recording!).
 
-## 6. `lapis_miner.bridge` (Owner: `services-core`)
+## 6. `hiroba.bridge` (Owner: `services-core`)
 
-Public exports in `lapis_miner.bridge`:
+Public exports in `hiroba.bridge`:
 - `BridgeServer(host: str, port: int, lookup_fn: Callable[[str], LookupResult], on_capture: Callable[[CapturePayload], None], on_quick_add: Callable[[CapturePayload], dict[str, Any]] | None = None)`
   - Background threaded `http.server.ThreadingHTTPServer` with CORS headers (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight support).
   - Endpoints:
-    - `GET /api/health` -> `{"ok": true, "app": "lapis-miner", "version": "0.1.0"}`
+    - `GET /api/health` -> `{"ok": true, "app": "hiroba", "version": "0.1.0"}`
     - `GET /api/lookup?text=...` (and `POST /api/lookup` with `{"text": "...", "offset": 0}`) -> `LookupResult.to_dict()`
     - `POST /api/capture` with `{"expression": "...", "sentence": "...", "reading": "...", "definition": "...", "url": "...", "title": "...", "is_sentence": false}` -> invokes `on_capture(CapturePayload)` and returns `{"ok": true}`
     - `POST /api/quick-add` (optional quick add from extension) -> invokes `on_quick_add` if provided.

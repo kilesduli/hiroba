@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lapis-miner"
+name = "hiroba"
 version = "0.1.0"
 description = "Compact Python GTK4/Adwaita Anki Lapis card maker with Yomitan dictionaries, LLM translation, screenshot OCR, and browser extension."
 readme = "README.md"
@@ -24,7 +24,7 @@ dev = [
 ]
 
 [project.scripts]
-lapis-miner = "lapis_miner.__main__:main"
+hiroba = "hiroba.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

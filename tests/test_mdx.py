@@ -1,0 +1,229 @@
+"""Unit tests for direct MDict (.mdx) reading and unified Hiroba dictionary lookup."""
+
+from __future__ import annotations
+
+import struct
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+from hiroba.mdx.reader import MDXError, MDXReader, _fast_decrypt, _ripemd128
+from hiroba.yomitan import DictionaryDatabase, YomitanLookupEngine
+
+
+def _fast_encrypt(data: bytes, key: bytes) -> bytes:
+    """Inverse of MDict v2.0 _fast_decrypt (for generating realistic encrypted .mdx test fixtures)."""
+    b = bytearray(data)
+    prev = 0x36
+    klen = len(key)
+    for i in range(len(b)):
+        t = b[i] ^ prev ^ (i & 0xFF) ^ key[i % klen]
+        enc = ((t << 4) | (t >> 4)) & 0xFF
+        prev = enc
+        b[i] = enc
+    return bytes(b)
+
+
+def _pack_mdx_block(data: bytes, comp_type: int = 2) -> bytes:
+    checksum = struct.pack(">I", zlib.adler32(data) & 0xFFFFFFFF)
+    if comp_type == 0:
+        return b"\x00\x00\x00\x00" + checksum + data
+    if comp_type == 2:
+        return b"\x02\x00\x00\x00" + checksum + zlib.compress(data)
+    raise ValueError(f"Unsupported comp_type {comp_type}")
+
+
+def build_mdx_v2(
+    path: Path,
+    entries: list[tuple[str, str]],
+    *,
+    title: str = "大辞林 第四版 (MDX)",
+    description: str = "Test Japanese MDX dictionary",
+    encrypted_key_info: bool = False,
+    comp_type: int = 2,
+) -> Path:
+    """Write a spec-compliant MDict v2.0 .mdx binary file."""
+    enc_flag = "2" if encrypted_key_info else "0"
+    header_xml = (
+        f'<Dictionary GeneratedByEngineVersion="2.0" RequiredEngineVersion="2.0" '
+        f'Encrypted="{enc_flag}" Encoding="UTF-8" Format="Html" '
+        f'KeyCaseSensitive="No" Title="{title}" Description="{description}"/>\x00'
+    )
+    header_bytes = header_xml.encode("utf-16-le")
+    header_adler = struct.pack("<I", zlib.adler32(header_bytes) & 0xFFFFFFFF)
+
+    # Build record data and track offsets
+    rec_raw = bytearray()
+    key_entries: list[tuple[int, str]] = []
+    for kw, definition in entries:
+        key_entries.append((len(rec_raw), kw))
+        rec_raw.extend(definition.encode("utf-8") + b"\x00")
+
+    rec_raw_bytes = bytes(rec_raw)
+    rec_block = _pack_mdx_block(rec_raw_bytes, comp_type=comp_type)
+    rec_block_info = struct.pack(">QQ", len(rec_block), len(rec_raw_bytes))
+
+    # Build single key block
+    kb_raw = bytearray()
+    for rec_off, kw in key_entries:
+        kb_raw.extend(struct.pack(">Q", rec_off))
+        kb_raw.extend(kw.encode("utf-8") + b"\x00")
+    kb_raw_bytes = bytes(kb_raw)
+    kb_packed = _pack_mdx_block(kb_raw_bytes, comp_type=comp_type)
+
+    # Build key block info
+    first_kw = key_entries[0][1].encode("utf-8")
+    last_kw = key_entries[-1][1].encode("utf-8")
+    kbi_raw = (
+        struct.pack(">Q", len(key_entries))
+        + struct.pack(">H", len(first_kw))
+        + first_kw
+        + b"\x00"
+        + struct.pack(">H", len(last_kw))
+        + last_kw
+        + b"\x00"
+        + struct.pack(">QQ", len(kb_packed), len(kb_raw_bytes))
+    )
+    kbi_packed = _pack_mdx_block(kbi_raw, comp_type=2)
+    if encrypted_key_info:
+        key = _ripemd128(kbi_packed[4:8] + b"\x95\x36\x00\x00")
+        kbi_packed = kbi_packed[:8] + _fast_encrypt(kbi_packed[8:], key)
+
+    # Key section header (5 x uint64 + adler32)
+    key_hdr = struct.pack(
+        ">QQQQQ",
+        1,  # num_blocks
+        len(key_entries),  # num_entries
+        len(kbi_raw),  # key_block_info_decomp_size
+        len(kbi_packed),  # key_block_info_size
+        len(kb_packed),  # key_block_size
+    )
+    key_hdr_adler = struct.pack(">I", zlib.adler32(key_hdr) & 0xFFFFFFFF)
+
+    # Record section header (4 x uint64)
+    rec_hdr = struct.pack(
+        ">QQQQ",
+        1,  # num_record_blocks
+        len(key_entries),
+        len(rec_block_info),
+        len(rec_block),
+    )
+
+    with path.open("wb") as f:
+        f.write(struct.pack(">I", len(header_bytes)))
+        f.write(header_bytes)
+        f.write(header_adler)
+        f.write(key_hdr)
+        f.write(key_hdr_adler)
+        f.write(kbi_packed)
+        f.write(kb_packed)
+        f.write(rec_hdr)
+        f.write(rec_block_info)
+        f.write(rec_block)
+
+    return path
+
+
+class TestMDXDirectReader(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_ripemd128_and_fast_decrypt_roundtrip(self) -> None:
+        # Standard RIPEMD-128 test vector for empty string
+        self.assertEqual(_ripemd128(b"").hex(), "cdf26213a150dc3ecb610f18f6b38b46")
+        key = _ripemd128(b"testkey")
+        sample = b"hello mdx v2 encrypted index payload 12345"
+        self.assertEqual(_fast_decrypt(_fast_encrypt(sample, key), key), sample)
+
+    def test_mdx_v2_encrypted_redirect_and_reading_extraction(self) -> None:
+        mdx_path = build_mdx_v2(
+            self.tmp / "daijirin.mdx",
+            [
+                ("中国", '<div><span class="reading">ちゅうごく</span> 【中国】 中華人民共和国。</div>'),
+                ("人", "<div>じん【人】 接尾語。国籍・出身を表す。</div>"),
+                ("食べる", "<div>たべる【食べる】 食物をかんで飲み込む。<script>alert(1)</script></div>"),
+                ("食う", "@@@LINK=食べる"),
+            ],
+            encrypted_key_info=True,
+        )
+
+        reader = MDXReader(mdx_path)
+        try:
+            self.assertEqual(reader.metadata.title, "大辞林 第四版 (MDX)")
+            self.assertEqual(reader.entry_count, 4)
+
+            hits = reader.lookup_exact("中国")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["reading"], "ちゅうごく")
+            self.assertIn("中華人民共和国", " ".join(hits[0]["glossary_text"]))
+
+            # @@@LINK redirect + XSS script stripping
+            linked = reader.lookup_exact("食う")
+            self.assertEqual(len(linked), 1)
+            self.assertEqual(linked[0]["expression"], "食べる")
+            self.assertEqual(linked[0]["reading"], "たべる")
+            self.assertNotIn("<script>", linked[0]["glossary_html"])
+        finally:
+            reader.close()
+
+    def test_direct_mdx_in_database_and_compound_decomposition(self) -> None:
+        mdx_path = build_mdx_v2(
+            self.tmp / "jp_dict.mdx",
+            [
+                ("中国", "<div>ちゅうごく【中国】 China; 中国</div>"),
+                ("人", "<div>じん【人】 suffix; 国籍后缀 (-ian)</div>"),
+                ("食べる", "<div>たべる【食べる】 to eat</div>"),
+            ],
+            title="明鏡国語辞典",
+        )
+
+        db = DictionaryDatabase(self.tmp / "dicts.db")
+        try:
+            info = db.add_mdx(mdx_path)
+            self.assertEqual(info.source_type, "mdx")
+            self.assertEqual(info.source_path, str(mdx_path.resolve()))
+            self.assertEqual(info.title, "明鏡国語辞典")
+            self.assertEqual(info.term_count, 3)
+
+            # Confirm definitions were NOT copied into SQLite terms table
+            with db._lock:
+                term_rows = db._conn.execute("SELECT COUNT(*) FROM terms").fetchone()[0]
+            self.assertEqual(term_rows, 0)
+
+            engine = YomitanLookupEngine(db)
+
+            # Exact lookup directly from .mdx
+            res_exact = engine.lookup("中国")
+            self.assertEqual(len(res_exact.exact_entries), 1)
+            self.assertEqual(res_exact.exact_entries[0].dictionary, "明鏡国語辞典")
+            self.assertEqual(res_exact.suggested_reading, "ちゅうごく")
+
+            # Compound decomposition directly from .mdx!
+            res_comp = engine.lookup("中国人")
+            self.assertTrue(res_comp.is_compound_fallback)
+            self.assertEqual([c.text for c in res_comp.components], ["中国", "人"])
+            self.assertEqual(res_comp.suggested_reading, "ちゅうごくじん")
+
+            # Hover prefix scan directly from .mdx!
+            res_hover = engine.lookup_sentence_prefix("中国人です。", 0)
+            self.assertEqual(res_hover.query, "中国人")
+            self.assertEqual(res_hover.suggested_reading, "ちゅうごくじん")
+
+            # Disabling MDX dictionary stops returning hits
+            db.set_enabled(info.id, False)
+            self.assertEqual(engine.lookup("中国").exact_entries, [])
+        finally:
+            db.close()
+
+    def test_missing_mdx_raises(self) -> None:
+        with self.assertRaises(MDXError):
+            MDXReader(self.tmp / "nonexistent.mdx")
+
+
+if __name__ == "__main__":
+    unittest.main()

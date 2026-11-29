@@ -1,4 +1,4 @@
-"""Unit & contract tests for the Lapis Miner Companion browser extension."""
+"""Unit & contract tests for the Hiroba Companion browser extension."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from lapis_miner.models import (  # noqa: E402
+from hiroba.models import (  # noqa: E402
     CapturePayload,
     CompoundComponent,
     FrequencyEntry,
@@ -369,7 +369,7 @@ class TestBridgeHTTPContract(unittest.TestCase):
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/api/health":
-                    self._send_json(200, {"ok": True, "app": "lapis-miner", "version": "0.1.0"})
+                    self._send_json(200, {"ok": True, "app": "hiroba", "version": "0.1.0"})
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})
 
@@ -452,7 +452,7 @@ class TestBridgeHTTPContract(unittest.TestCase):
                 """
             )
             self.assertTrue(res["health"]["ok"])
-            self.assertEqual(res["health"]["app"], "lapis-miner")
+            self.assertEqual(res["health"]["app"], "hiroba")
             self.assertEqual(res["summary"]["expression"], "中国人")
             self.assertEqual(res["summary"]["reading"], "ちゅうごくじん")
             self.assertTrue(res["cap1"]["ok"])
@@ -469,8 +469,8 @@ class TestBridgeHTTPContract(unittest.TestCase):
             server.server_close()
 
     def test_live_real_bridge_server_compatibility(self) -> None:
-        """Verify end-to-end compatibility directly against lapis_miner.bridge.BridgeServer."""
-        from lapis_miner.bridge import BridgeServer
+        """Verify end-to-end compatibility directly against hiroba.bridge.BridgeServer."""
+        from hiroba.bridge import BridgeServer
 
         captured: list[CapturePayload] = []
 

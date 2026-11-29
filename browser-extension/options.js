@@ -1,4 +1,4 @@
-/* Lapis Miner Companion — Options Page Script */
+/* Hiroba Companion — Options Page Script */
 (function () {
   "use strict";
 
@@ -61,7 +61,7 @@
     const res = await sendBg({ type: "LAPIS_HEALTH", bridgeUrl: url });
     testBtn.disabled = false;
     if (res && res.ok) {
-      const app = (res.data && res.data.app) || "lapis-miner";
+      const app = (res.data && res.data.app) || "hiroba";
       const ver = (res.data && res.data.version) || "";
       showBanner(testStatus, `✓ 连接成功！已连接到 ${app} ${ver} (${url})`, true);
     } else {

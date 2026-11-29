@@ -1,0 +1,184 @@
+/* Hiroba — Compact Libadwaita / GTK4 Theme */
+
+window.lapis-main-window {
+  font-size: 13px;
+}
+
+/* Header status pill */
+.anki-status-btn {
+  padding: 2px 8px;
+  min-height: 24px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.status-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 999px;
+}
+
+.status-dot-ok {
+  background-color: var(--success-bg-color, #2ec27e);
+}
+
+.status-dot-err {
+  background-color: var(--error-bg-color, #e01b24);
+}
+
+.status-dot-warn {
+  background-color: var(--warning-bg-color, #e5a50a);
+}
+
+/* Compact section cards */
+.lapis-card {
+  background-color: var(--card-bg-color);
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  padding: 8px 10px;
+}
+
+.section-label {
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.72;
+  letter-spacing: 0.3px;
+}
+
+.compact-entry {
+  min-height: 30px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.expression-entry {
+  font-size: 15px;
+  font-weight: 600;
+  min-height: 34px;
+}
+
+.compact-btn {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.tiny-btn {
+  min-height: 22px;
+  min-width: 22px;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+
+/* Segmented card type strip */
+.card-type-group {
+  font-size: 11px;
+}
+
+/* Pill badges */
+.lapis-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pill-pitch {
+  background-color: color-mix(in srgb, var(--accent-bg-color, #3584e4) 18%, transparent);
+  color: var(--accent-color, #1c71d8);
+}
+
+.pill-freq {
+  background-color: color-mix(in srgb, var(--success-bg-color, #2ec27e) 18%, transparent);
+  color: var(--success-color, #26a269);
+}
+
+.pill-dup {
+  background-color: color-mix(in srgb, var(--warning-bg-color, #e5a50a) 22%, transparent);
+  color: var(--warning-color, #ae7b03);
+}
+
+.pill-audio {
+  background-color: color-mix(in srgb, var(--accent-bg-color, #3584e4) 15%, transparent);
+  color: var(--accent-color, #1c71d8);
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pill-compound {
+  background-color: color-mix(in srgb, var(--accent-bg-color, #3584e4) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-bg-color, #3584e4) 28%, transparent);
+  border-radius: 8px;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+
+.recording-active {
+  background-color: var(--error-bg-color, #e01b24);
+  color: var(--error-fg-color, #ffffff);
+}
+
+/* Yomitan lookup drawer */
+.lookup-drawer {
+  background-color: color-mix(in srgb, var(--accent-bg-color, #3584e4) 5%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--accent-bg-color, #3584e4) 24%, transparent);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.lookup-entry-row {
+  background-color: var(--view-bg-color);
+  border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+
+.dict-tag {
+  background-color: color-mix(in srgb, currentColor 9%, transparent);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+/* Compact TextView frames */
+.compact-text-frame {
+  background-color: var(--view-bg-color);
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 8px;
+}
+
+.compact-text-frame textview {
+  background-color: transparent;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+
+/* Screenshot thumbnail preview strip */
+.picture-strip {
+  background-color: var(--card-bg-color);
+  border: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+
+.picture-thumb {
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+}
+
+/* Sticky bottom action bar */
+.bottom-action-bar {
+  background-color: var(--headerbar-bg-color);
+  border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  padding: 7px 10px;
+}
+
+.status-caption {
+  font-size: 11px;
+  opacity: 0.72;
+}
