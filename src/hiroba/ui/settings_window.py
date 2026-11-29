@@ -1386,6 +1386,8 @@ class SettingsWindow(Adw.PreferencesWindow):
                 dot.add_css_class("status-dot-ok")
             elif avail is False:
                 dot.add_css_class("status-dot-err")
+            else:
+                dot.add_css_class("status-dot-pending")
             prefix_box.append(handle)
             prefix_box.append(dot)
             row.add_prefix(prefix_box)

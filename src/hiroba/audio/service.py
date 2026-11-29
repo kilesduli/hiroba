@@ -110,87 +110,93 @@ def _is_jpod101_placeholder(data: bytes) -> bool:
 
 def detect_available_audio_sources(
     config: AppConfig,
-    timeout: float = 2.0,
+    timeout: float = 1.8,
 ) -> dict[str, dict[str, object]]:
-    """Probe reachability of JPod101, local VOICEVOX, and Google TTS."""
-    results: dict[str, dict[str, object]] = {}
+    """Probe reachability of JPod101, local VOICEVOX, and Google TTS in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
 
-    # 1. JapanesePod101
-    try:
-        resp = requests.head(
-            "https://assets.languagepod101.com/dictionary/japanese/audiomp3.php",
-            headers={"User-Agent": _USER_AGENT},
-            timeout=timeout,
-            allow_redirects=True,
-        )
-        ok = resp.status_code < 500
-        results["jpod101"] = {
-            "id": "jpod101",
-            "available": ok,
-            "detail": (
-                "接口可用 · JapanesePod101 真人日语发音"
-                if ok
-                else f"接口异常 (HTTP {resp.status_code})"
-            ),
-        }
-    except requests.RequestException as exc:
-        results["jpod101"] = {
-            "id": "jpod101",
-            "available": False,
-            "detail": f"无法连接 JapanesePod101: {exc.__class__.__name__}",
-        }
-
-    # 2. Local VOICEVOX engine
     vvx_url = (config.voicevox_url or "http://127.0.0.1:50021").strip().rstrip("/")
     speaker = int(config.voicevox_speaker)
-    try:
-        resp = requests.get(f"{vvx_url}/version", timeout=min(timeout, 1.5))
-        if resp.status_code == 200:
-            ver = resp.text.strip().strip('"')
-            results["voicevox"] = {
-                "id": "voicevox",
-                "available": True,
-                "detail": f"已连接 (v{ver}) · {vvx_url} (说话人 #{speaker})",
+
+    def _check_jpod() -> tuple[str, dict[str, object]]:
+        try:
+            resp = requests.head(
+                "https://assets.languagepod101.com/dictionary/japanese/audiomp3.php",
+                headers={"User-Agent": _USER_AGENT},
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            ok = resp.status_code < 500
+            return "jpod101", {
+                "id": "jpod101",
+                "available": ok,
+                "detail": (
+                    "接口可用 · JapanesePod101 真人日语发音"
+                    if ok
+                    else f"接口异常 (HTTP {resp.status_code})"
+                ),
             }
-        else:
-            results["voicevox"] = {
+        except requests.RequestException as exc:
+            return "jpod101", {
+                "id": "jpod101",
+                "available": False,
+                "detail": f"无法连接 JapanesePod101: {exc.__class__.__name__}",
+            }
+
+    def _check_voicevox() -> tuple[str, dict[str, object]]:
+        try:
+            resp = requests.get(f"{vvx_url}/version", timeout=min(timeout, 1.2))
+            if resp.status_code == 200:
+                ver = resp.text.strip().strip('"')
+                return "voicevox", {
+                    "id": "voicevox",
+                    "available": True,
+                    "detail": f"已连接 (v{ver}) · {vvx_url} (说话人 #{speaker})",
+                }
+            return "voicevox", {
                 "id": "voicevox",
                 "available": False,
                 "detail": f"VOICEVOX 响应异常 (HTTP {resp.status_code}) · {vvx_url}",
             }
-    except requests.RequestException:
-        results["voicevox"] = {
-            "id": "voicevox",
-            "available": False,
-            "detail": f"未检测到运行中的 VOICEVOX · {vvx_url} (说话人 #{speaker})",
-        }
+        except requests.RequestException:
+            return "voicevox", {
+                "id": "voicevox",
+                "available": False,
+                "detail": f"未检测到运行中的 VOICEVOX · {vvx_url} (说话人 #{speaker})",
+            }
 
-    # 3. Google Translate TTS
-    try:
-        resp = requests.head(
-            "https://translate.google.com/translate_tts",
-            params={"ie": "UTF-8", "q": "あ", "tl": "ja", "client": "tw-ob"},
-            headers={"User-Agent": _USER_AGENT},
-            timeout=timeout,
-            allow_redirects=True,
-        )
-        ok = resp.status_code < 500
-        results["google_tts"] = {
-            "id": "google_tts",
-            "available": ok,
-            "detail": (
-                "接口可用 · Google Translate 日语 TTS"
-                if ok
-                else f"接口异常 (HTTP {resp.status_code})"
-            ),
-        }
-    except requests.RequestException as exc:
-        results["google_tts"] = {
-            "id": "google_tts",
-            "available": False,
-            "detail": f"无法连接 Google TTS: {exc.__class__.__name__}",
-        }
+    def _check_google_tts() -> tuple[str, dict[str, object]]:
+        try:
+            resp = requests.head(
+                "https://translate.google.com/translate_tts",
+                params={"ie": "UTF-8", "q": "あ", "tl": "ja", "client": "tw-ob"},
+                headers={"User-Agent": _USER_AGENT},
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            ok = resp.status_code < 500
+            return "google_tts", {
+                "id": "google_tts",
+                "available": ok,
+                "detail": (
+                    "接口可用 · Google Translate 日语 TTS"
+                    if ok
+                    else f"接口异常 (HTTP {resp.status_code})"
+                ),
+            }
+        except requests.RequestException as exc:
+            return "google_tts", {
+                "id": "google_tts",
+                "available": False,
+                "detail": f"无法连接 Google TTS: {exc.__class__.__name__}",
+            }
 
+    results: dict[str, dict[str, object]] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(fn) for fn in (_check_jpod, _check_voicevox, _check_google_tts)]
+        for fut in futs:
+            key, info = fut.result()
+            results[key] = info
     return results
 
 
