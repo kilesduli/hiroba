@@ -883,16 +883,73 @@ class MainWindow(Adw.ApplicationWindow):
         self.audio_badge_box.set_tooltip_text(p.name)
         self.audio_badge_box.set_visible(True)
 
-    def _build_audio_source_popover(self) -> None:
-        popover = Gtk.Popover()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        box.set_margin_top(4)
-        box.set_margin_bottom(4)
-        box.set_margin_start(4)
-        box.set_margin_end(4)
+    def _get_enabled_audio_sources(self) -> list[tuple[str, str, str]]:
+        """Return enabled concrete audio sources in the user's configured priority order."""
+        meta = {sid: (sid, short, desc) for sid, short, desc in QUICK_AUDIO_SOURCES}
+        if (self.config.audio_source or "auto").strip().lower() == "none":
+            return []
+        enabled_raw = getattr(self.config, "audio_enabled_sources", None)
+        enabled = set(meta.keys()) if enabled_raw is None else {str(x) for x in enabled_raw}
+        order_raw = getattr(self.config, "audio_source_order", None) or [s[0] for s in QUICK_AUDIO_SOURCES]
+        ordered: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        for sid in order_raw:
+            if sid in meta and sid in enabled and sid not in seen:
+                ordered.append(meta[sid])
+                seen.add(sid)
+        for sid, short, desc in QUICK_AUDIO_SOURCES:
+            if sid in enabled and sid not in seen:
+                ordered.append((sid, short, desc))
+                seen.add(sid)
+        return ordered
 
+    def _build_audio_source_popover(self) -> None:
+        self._audio_source_popover = Gtk.Popover()
+        self._audio_source_popover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self._audio_source_popover_box.set_margin_top(4)
+        self._audio_source_popover_box.set_margin_bottom(4)
+        self._audio_source_popover_box.set_margin_start(4)
+        self._audio_source_popover_box.set_margin_end(4)
+        self._audio_source_popover.set_child(self._audio_source_popover_box)
+        self.audio_source_btn.set_popover(self._audio_source_popover)
         self._audio_source_checks: dict[str, Gtk.Image] = {}
-        for src_id, short_lbl, full_desc in QUICK_AUDIO_SOURCES:
+        self._sync_audio_source_button()
+
+    def _default_concrete_audio_source(self) -> str:
+        cfg_src = (self.config.audio_source or "auto").strip().lower()
+        if cfg_src in _CONCRETE_AUDIO_SOURCE_IDS:
+            return cfg_src
+        enabled_list = self._get_enabled_audio_sources()
+        if enabled_list:
+            return enabled_list[0][0]
+        return "none"
+
+    def _sync_audio_source_button(self) -> None:
+        enabled_list = self._get_enabled_audio_sources()
+        enabled_ids = {s[0] for s in enabled_list}
+        has_local = bool(self._recorded_audio_path) or self._current_audio_source == "local"
+
+        # If current online source was disabled in Settings, fall back cleanly to first enabled source
+        cur = self._current_audio_source
+        if cur == "local":
+            pass
+        elif cur not in enabled_ids:
+            if enabled_list:
+                cur = enabled_list[0][0]
+                self._current_audio_source = cur
+                self._audio_source_overridden = False
+            elif has_local:
+                cur = "local"
+                self._current_audio_source = "local"
+            else:
+                cur = "none"
+                self._current_audio_source = "none"
+
+        # Rebuild popover strictly with enabled online sources (+ local recording if present)
+        self._clear_box(self._audio_source_popover_box)
+        self._audio_source_checks.clear()
+
+        for src_id, _short, full_desc in enabled_list:
             btn = Gtk.Button()
             btn.add_css_class("flat")
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -900,64 +957,51 @@ class MainWindow(Adw.ApplicationWindow):
             lbl.set_xalign(0.0)
             lbl.set_hexpand(True)
             check = Gtk.Image.new_from_icon_name("object-select-symbolic")
-            check.set_visible(src_id == self._current_audio_source)
+            check.set_visible(src_id == cur)
             self._audio_source_checks[src_id] = check
             row.append(lbl)
             row.append(check)
             btn.set_child(row)
             btn.connect(
                 "clicked",
-                lambda *_, sid=src_id, pop=popover: (pop.popdown(), self.set_audio_source(sid)),
+                lambda *_, sid=src_id: (self._audio_source_popover.popdown(), self.set_audio_source(sid)),
             )
-            box.append(btn)
+            self._audio_source_popover_box.append(btn)
 
-        # Local recording item (shown when a local recording exists or is active)
-        self._local_audio_menu_btn = Gtk.Button()
-        self._local_audio_menu_btn.add_css_class("flat")
-        local_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        local_lbl = Gtk.Label(label="本地录音（麦克风录制）")
-        local_lbl.set_xalign(0.0)
-        local_lbl.set_hexpand(True)
-        local_check = Gtk.Image.new_from_icon_name("object-select-symbolic")
-        local_check.set_visible(False)
-        self._audio_source_checks["local"] = local_check
-        local_row.append(local_lbl)
-        local_row.append(local_check)
-        self._local_audio_menu_btn.set_child(local_row)
-        self._local_audio_menu_btn.set_visible(False)
-        self._local_audio_menu_btn.connect(
-            "clicked",
-            lambda *_, pop=popover: (pop.popdown(), self.set_audio_source("local")),
-        )
-        box.append(self._local_audio_menu_btn)
+        if has_local:
+            local_btn = Gtk.Button()
+            local_btn.add_css_class("flat")
+            local_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            local_lbl = Gtk.Label(label="本地录音（麦克风录制）")
+            local_lbl.set_xalign(0.0)
+            local_lbl.set_hexpand(True)
+            local_check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+            local_check.set_visible(cur == "local")
+            self._audio_source_checks["local"] = local_check
+            local_row.append(local_lbl)
+            local_row.append(local_check)
+            local_btn.set_child(local_row)
+            local_btn.connect(
+                "clicked",
+                lambda *_: (self._audio_source_popover.popdown(), self.set_audio_source("local")),
+            )
+            self._audio_source_popover_box.append(local_btn)
 
-        popover.set_child(box)
-        self.audio_source_btn.set_popover(popover)
-        self._sync_audio_source_button()
-
-    def _default_concrete_audio_source(self) -> str:
-        cfg_src = (self.config.audio_source or "auto").strip().lower()
-        if cfg_src in _CONCRETE_AUDIO_SOURCE_IDS:
-            return cfg_src
-        enabled = set(getattr(self.config, "audio_enabled_sources", None) or _CONCRETE_AUDIO_SOURCE_IDS)
-        order = getattr(self.config, "audio_source_order", None) or ["jpod101", "voicevox", "google_tts"]
-        for s in order:
-            if s in _CONCRETE_AUDIO_SOURCE_IDS and s in enabled:
-                return s
-        return "jpod101"
-
-    def _sync_audio_source_button(self) -> None:
-        cur = self._current_audio_source
-        if cur != "local" and cur not in _CONCRETE_AUDIO_SOURCE_IDS:
-            cur = self._default_concrete_audio_source()
-
-        has_local = bool(self._recorded_audio_path) or cur == "local"
-        if hasattr(self, "_local_audio_menu_btn"):
-            self._local_audio_menu_btn.set_visible(has_local)
+        if not enabled_list and not has_local:
+            empty_lbl = Gtk.Label(label="所有在线音源已在设置中关闭")
+            empty_lbl.add_css_class("dim-label")
+            empty_lbl.set_margin_top(4)
+            empty_lbl.set_margin_bottom(4)
+            empty_lbl.set_margin_start(6)
+            empty_lbl.set_margin_end(6)
+            self._audio_source_popover_box.append(empty_lbl)
 
         if cur == "local":
             short_lbl = "本地"
             full_desc = "本地录音（麦克风录制）"
+        elif cur == "none":
+            short_lbl = "已关"
+            full_desc = "所有在线音源已关闭（可在设置中开启或使用麦克风录音）"
         else:
             short_lbl = "JPod"
             full_desc = "选择音频来源"
@@ -966,9 +1010,6 @@ class MainWindow(Adw.ApplicationWindow):
                     short_lbl = short
                     full_desc = desc
                     break
-
-        for sid, chk in self._audio_source_checks.items():
-            chk.set_visible(sid == cur)
 
         self.audio_source_btn.set_label(short_lbl)
         self.audio_source_btn.set_tooltip_text(f"当前音频来源：{full_desc}（点击切换其他音源）")

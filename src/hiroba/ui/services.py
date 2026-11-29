@@ -241,6 +241,15 @@ def default_run_ocr(image_path: Path | str, config: AppConfig, backend: str | No
     return run_ocr(image_path, config, backend=backend)
 
 
+def default_detect_audio_sources(config: AppConfig) -> dict[str, dict[str, Any]]:
+    try:
+        from hiroba.audio import detect_available_audio_sources
+
+        return detect_available_audio_sources(config)
+    except Exception:
+        return {}
+
+
 @dataclass
 class UIServices:
     """Dependency-injection bundle connecting MainWindow / SettingsDialog to backends."""
@@ -257,6 +266,7 @@ class UIServices:
     clipboard_text_fn: Callable[[], str | None] = default_clipboard_text
     ocr_run_fn: Callable[[Path | str, AppConfig, str | None], Any] = default_run_ocr
     ocr_detect_fn: Callable[[AppConfig], list[dict[str, Any]]] = default_detect_ocr_backends
+    audio_detect_fn: Callable[[AppConfig], dict[str, dict[str, Any]]] = default_detect_audio_sources
     on_config_changed: Callable[[AppConfig], None] | None = None
     run_async: Callable[
         [Callable[[], Any], Callable[[Any], None] | None, Callable[[Exception], None] | None],

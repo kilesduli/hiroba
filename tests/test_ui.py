@@ -275,6 +275,11 @@ class TestHirobaUI(unittest.TestCase):
             anki=self.anki,
             llm=self.llm,
             audio=self.audio,
+            audio_detect_fn=lambda _cfg: {
+                "jpod101": {"id": "jpod101", "available": True, "detail": "接口可用"},
+                "voicevox": {"id": "voicevox", "available": False, "detail": "未运行"},
+                "google_tts": {"id": "google_tts", "available": True, "detail": "接口可用"},
+            },
             run_async=_sync_run_async,
         )
         self.window = MainWindow(services=self.services, auto_refresh_anki=True)
@@ -449,6 +454,17 @@ class TestHirobaUI(unittest.TestCase):
         draft, allow_dup = self.anki.added_notes[0]
         self.assertEqual(draft.expression, "中国人")
         self.assertTrue(allow_dup)
+        # Settings audio source switches immediately sync to MainWindow dropdown & label!
+        sw = self.window.open_settings()
+        try:
+            sw._toggle_audio_source("jpod101", False)
+            sw._toggle_audio_source("voicevox", False)
+            self.assertEqual(self.config.audio_enabled_sources, ["google_tts"])
+            self.assertEqual(list(self.window._audio_source_checks.keys()), ["google_tts"])
+            self.assertEqual(self.window.audio_source_btn.get_label(), "TTS")
+        finally:
+            sw.destroy()
+
         # Form cleared after successful add
         self.assertEqual(self.window.expression_entry.get_text(), "")
 

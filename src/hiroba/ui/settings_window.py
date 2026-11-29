@@ -831,10 +831,12 @@ class SettingsWindow(Adw.PreferencesWindow):
             if self.config.audio_enabled_sources is not None
             else DEFAULT_AUDIO_SOURCE_ORDER
         )
+        self._audio_status_map: dict[str, dict[str, Any]] = {}
         self._voicevox_url_value: str = self.config.voicevox_url or "http://127.0.0.1:50021"
         self._voicevox_speaker_value: int = int(self.config.voicevox_speaker)
 
         self._populate_audio_source_rows()
+        self._probe_audio_sources_async()
         page.add(self.audio_group)
 
         # Browser Extension Bridge Group
@@ -1252,6 +1254,10 @@ class SettingsWindow(Adw.PreferencesWindow):
         url_entry.connect("changed", _sync_vvx)
         spk_spin.connect("value-changed", _sync_vvx)
 
+        recheck_btn = Gtk.Button(label="检测 VOICEVOX 状态")
+        recheck_btn.connect("clicked", lambda *_: self._probe_audio_sources_async())
+        box.append(recheck_btn)
+
         pop.set_child(box)
         btn.set_popover(pop)
         return btn
@@ -1327,28 +1333,62 @@ class SettingsWindow(Adw.PreferencesWindow):
         self._ocr_order = self._reorder_id_list(self._ocr_order, src_id, dst_id)
         self._populate_ocr_backend_statuses()
 
+    def _probe_audio_sources_async(self) -> None:
+        """Probe audio source reachability in background and refresh red/green status dots."""
+        probe_cfg = deepcopy(self.config)
+        probe_cfg.voicevox_url = self._voicevox_url_value
+        probe_cfg.voicevox_speaker = self._voicevox_speaker_value
+
+        def _work() -> dict[str, dict[str, Any]]:
+            return self.services.audio_detect_fn(probe_cfg)
+
+        def _ok(status_map: dict[str, dict[str, Any]]) -> None:
+            self._audio_status_map = status_map or {}
+            self._populate_audio_source_rows()
+
+        self.services.run_async(_work, _ok, lambda _e: None)
+
     def _populate_audio_source_rows(self) -> None:
         for row in self._audio_source_rows:
             self.audio_group.remove(row)
         self._audio_source_rows.clear()
 
-        meta_map: dict[str, tuple[str, str]] = {
-            "jpod101": ("JapanesePod101", "JapanesePod101 真人日语词典发音"),
+        default_meta: dict[str, tuple[str, str]] = {
+            "jpod101": ("JapanesePod101", "正在检测接口 · JapanesePod101 真人日语词典发音"),
             "voicevox": (
                 "VOICEVOX 本地",
-                f"本地语音合成 · {self._voicevox_url_value} (说话人 #{self._voicevox_speaker_value})",
+                f"正在检测接口 · {self._voicevox_url_value} (说话人 #{self._voicevox_speaker_value})",
             ),
-            "google_tts": ("Google Translate TTS", "Google Translate 日语在线 TTS 发音"),
+            "google_tts": ("Google Translate TTS", "正在检测接口 · Google Translate 日语在线 TTS"),
         }
 
         for sid in self._audio_order:
-            if sid not in meta_map:
+            if sid not in default_meta:
                 continue
-            title, subtitle = meta_map[sid]
+            title, default_sub = default_meta[sid]
+            status_info = self._audio_status_map.get(sid)
+            if status_info is not None:
+                avail = bool(status_info.get("available"))
+                subtitle = str(status_info.get("detail") or default_sub)
+            else:
+                avail = None
+                subtitle = default_sub
+
             row = Adw.ActionRow(title=title, subtitle=subtitle)
 
+            prefix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            prefix_box.set_valign(Gtk.Align.CENTER)
             handle = self._attach_drag_reorder(row, sid, "audio", self._reorder_audio_source)
-            row.add_prefix(handle)
+            dot = Gtk.Box()
+            dot.set_valign(Gtk.Align.CENTER)
+            dot.add_css_class("status-dot")
+            if avail is True:
+                dot.add_css_class("status-dot-ok")
+            elif avail is False:
+                dot.add_css_class("status-dot-err")
+            prefix_box.append(handle)
+            prefix_box.append(dot)
+            row.add_prefix(prefix_box)
 
             suffix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             suffix_box.set_valign(Gtk.Align.CENTER)
@@ -1374,11 +1414,18 @@ class SettingsWindow(Adw.PreferencesWindow):
             self._audio_enabled.add(source_id)
         else:
             self._audio_enabled.discard(source_id)
+        # Immediately propagate audio source switch changes to config / MainWindow
+        self.apply_to_config()
+        if self._on_saved is not None:
+            self._on_saved(self.config)
         return False
 
     def _reorder_audio_source(self, src_id: str, dst_id: str) -> None:
         self._audio_order = self._reorder_id_list(self._audio_order, src_id, dst_id)
         self._populate_audio_source_rows()
+        self.apply_to_config()
+        if self._on_saved is not None:
+            self._on_saved(self.config)
 
     # ------------------------------------------------------------------
     # Connection Tests

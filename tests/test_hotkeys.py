@@ -116,6 +116,7 @@ class TestHotkeysAndShortcuts(unittest.TestCase):
         services = UIServices(
             config=cfg,
             clipboard_text_fn=lambda: "私は中国人です。",
+            audio_detect_fn=lambda _cfg: {},
             run_async=sync_run,
         )
         win = MainWindow(services=services, auto_refresh_anki=False)
