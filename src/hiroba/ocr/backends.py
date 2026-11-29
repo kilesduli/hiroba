@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import re
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ from PIL import Image, ImageOps
 from hiroba.config import AppConfig
 from hiroba.llm import LLMClient
 from hiroba.models import OCRResult
+
+logger = logging.getLogger(__name__)
 
 _MANGA_OCR_INSTANCE: Any = None
 _RAPID_OCR_INSTANCE: Any = None
@@ -345,6 +348,13 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
 
     psm = "5" if is_vertical else "6"
     cmd = [tesseract, str(eff_img), "stdout", "-l", effective_lang, "--psm", psm]
+    logger.info(
+        "[OCR:tesseract] 执行命令: lang=%s, psm=%s, vertical=%s, upscaled=%s",
+        effective_lang,
+        psm,
+        is_vertical,
+        tmp_path is not None,
+    )
     try:
         try:
             res = subprocess.run(
@@ -377,7 +387,9 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
                 error=err_msg,
             )
 
-        text = _clean_japanese_ocr_text(res.stdout or "")
+        raw_text = (res.stdout or "").strip()
+        text = _clean_japanese_ocr_text(raw_text)
+        logger.info("[OCR:tesseract] 原始=%r -> 清理后=%r", raw_text[:120], text[:120])
         return OCRResult(text=text, image_path=str(image_path), backend="tesseract")
     finally:
         if tmp_path is not None:

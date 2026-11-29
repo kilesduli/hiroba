@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import html
+import logging
 import re
 import struct
 import threading
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from hiroba.yomitan.furigana import is_kana, katakana_to_hiragana
+
+logger = logging.getLogger(__name__)
 
 
 class MDXError(Exception):
@@ -644,10 +647,21 @@ class MDXReader:
             if redirect:
                 target = redirect.group(1).strip()
                 if target and target != word:
+                    logger.info(
+                        "[MDX:%s] @@@LINK 跳转: %r -> %r",
+                        self.metadata.title,
+                        word,
+                        target,
+                    )
                     for linked in self.lookup_exact(target, _depth=_depth + 1):
-                        if linked["html"] not in seen_html:
-                            seen_html.add(linked["html"])
-                            results.append(linked)
+                        # If target is formatted like "ちゅうごく【中国】" wrapping the queried
+                        # headword, expose the clean headword "中国" so lookup matching succeeds.
+                        linked_copy = dict(linked)
+                        if f"【{word}】" in linked_copy["expression"] or f"〔{word}〕" in linked_copy["expression"]:
+                            linked_copy["expression"] = word
+                        if linked_copy["html"] not in seen_html:
+                            seen_html.add(linked_copy["html"])
+                            results.append(linked_copy)
                 continue
 
             plain_lines, safe_html = sanitize_mdx_html(raw_html)

@@ -100,10 +100,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.trigger == "quit":
             return 0
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    from hiroba.logging_utils import setup_logging
+
+    setup_logging(logging.INFO)
     from hiroba.app import HirobaApplication
 
     app = HirobaApplication(

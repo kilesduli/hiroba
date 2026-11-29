@@ -256,6 +256,42 @@ class TestMDXDirectReader(unittest.TestCase):
         finally:
             db.close()
 
+    def test_mdx_bracketed_link_and_productive_suffix_beats_kunibito(self) -> None:
+        """Regression: 小学館日中辞典 style '中国' -> '@@@LINK=ちゅうごく【中国】' + '国人' -> 'くにびと'."""
+        mdx_path = build_mdx_v2(
+            self.tmp / "shogakukan.mdx",
+            [
+                ("中国", "@@@LINK=ちゅうごく【中国】"),
+                ("ちゅうごく【中国】", "<div>ちゅうごく【中国】 〈地名〉中国</div>"),
+                ("国人", "@@@LINK=くにびと【国人】"),
+                ("くにびと【国人】", "<div>くにびと【国人】 本国人</div>"),
+                ("中", "<div>☞ -じゅう【中】</div>"),
+                ("人", "<div>☞ -にん【人】</div>"),
+            ],
+            title="小学館日中辞典",
+        )
+        # Second dictionary (lower priority) supplies real kana reading for 人
+        mdx_2 = build_mdx_v2(
+            self.tmp / "meikyou.mdx",
+            [
+                ("人", "<div>じん【人】 suffix; 国籍后缀 (-ian)</div>"),
+            ],
+            title="明鏡辞典",
+        )
+
+        db = DictionaryDatabase(self.tmp / "reg.db")
+        try:
+            db.add_mdx(mdx_path)
+            db.add_mdx(mdx_2)
+            engine = YomitanLookupEngine(db)
+            res = engine.lookup("中国人")
+            self.assertTrue(res.is_compound_fallback)
+            self.assertEqual([c.text for c in res.components], ["中国", "人"])
+            self.assertEqual(res.suggested_reading, "ちゅうごくじん")
+            self.assertEqual(res.suggested_furigana, "中国[ちゅうごく] 人[じん]")
+        finally:
+            db.close()
+
     def test_missing_mdx_raises(self) -> None:
         with self.assertRaises(MDXError):
             MDXReader(self.tmp / "nonexistent.mdx")

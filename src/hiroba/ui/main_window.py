@@ -184,6 +184,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.settings_btn.connect("clicked", lambda *_: self.open_settings())
         self.header_bar.pack_end(self.settings_btn)
 
+        self.log_btn = Gtk.Button(icon_name="utilities-terminal-symbolic")
+        self.log_btn.set_tooltip_text("查看实时处理日志 (Ctrl+Shift+L)")
+        self.log_btn.connect("clicked", lambda *_: self.open_logs())
+        self.header_bar.pack_end(self.log_btn)
+
         self.clipboard_ocr_btn = Gtk.Button(icon_name="edit-paste-symbolic")
         self.clipboard_ocr_btn.set_tooltip_text("剪贴板图片 OCR (Ctrl+Shift+V)")
         self.clipboard_ocr_btn.connect("clicked", lambda *_: self.trigger_clipboard_ocr())
@@ -624,6 +629,7 @@ class MainWindow(Adw.ApplicationWindow):
             (self.config.shortcut_ocr_screenshot, self.trigger_screenshot_ocr),
             (self.config.shortcut_ocr_clipboard, self.trigger_clipboard_ocr),
             (self.config.shortcut_clipboard_text, self.trigger_clipboard_text_capture),
+            ("<Control><Shift>l", self.open_logs),
             ("<Control>q", self._trigger_quit),
         ]
         for accel, callback in bindings:
@@ -1694,6 +1700,18 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_toast(f"添加失败: {exc}", timeout=5)
 
         self.services.run_async(_work, _ok, _err)
+
+    def open_logs(self) -> Any:
+        from hiroba.ui.log_window import LogWindow
+
+        existing = getattr(self, "_log_window", None)
+        if existing is not None and existing.get_visible():
+            existing.present()
+            return existing
+        win = LogWindow(transient_for=self)
+        self._log_window = win
+        win.present()
+        return win
 
     def open_settings(self) -> Any:
         from hiroba.ui.settings_window import SettingsWindow

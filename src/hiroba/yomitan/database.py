@@ -419,6 +419,7 @@ class DictionaryDatabase:
         dict_priority: int,
         seq: int,
         hit: dict[str, Any],
+        matched_query: str = "",
     ) -> dict[str, Any]:
         payload = [
             {
@@ -433,6 +434,7 @@ class DictionaryDatabase:
             "dict_title": dict_title,
             "dict_priority": dict_priority,
             "expression": str(hit.get("expression", "")),
+            "matched_query": matched_query,
             "reading": str(hit.get("reading", "")),
             "definition_tags": "MDX",
             "rules": "",
@@ -746,7 +748,9 @@ class DictionaryDatabase:
                 seq = 0
                 for expr in unique:
                     for hit in reader.lookup_exact(expr):
-                        results.append(self._mdx_hit_to_row(dict_id, title, priority, seq, hit))
+                        results.append(
+                            self._mdx_hit_to_row(dict_id, title, priority, seq, hit, matched_query=expr)
+                        )
                         seq += 1
             results.sort(
                 key=lambda r: (

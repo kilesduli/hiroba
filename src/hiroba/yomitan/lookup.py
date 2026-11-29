@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from hiroba.models import CompoundComponent, LookupResult, TermEntry
+
+logger = logging.getLogger(__name__)
 from hiroba.yomitan.database import DictionaryDatabase
 from hiroba.yomitan.deinflector import DeinflectionCandidate, deinflect, rules_match
 from hiroba.yomitan.furigana import (
@@ -183,11 +186,22 @@ class YomitanLookupEngine:
         if not query:
             return LookupResult(query=text)
 
+        logger.info("[查词] 开始查询: %r", query)
         exact_entries = self._lookup_single(query, max_results=max_results)
         if exact_entries:
-            return self._build_exact_result(query, exact_entries)
+            res = self._build_exact_result(query, exact_entries)
+            logger.info(
+                "[查词] 精确命中 %r: %d 条 (首选: %s [%s] @ %s)",
+                query,
+                len(exact_entries),
+                exact_entries[0].expression,
+                res.suggested_reading,
+                exact_entries[0].dictionary,
+            )
+            return res
 
         # Fallback: compound word / multi-word decomposition
+        logger.info("[查词] %r 无精确命中，进入复合词/句段 DP 切分", query)
         return self._decompose_compound(query)
 
     def lookup_sentence_prefix(self, sentence: str, offset: int = 0) -> LookupResult:
@@ -270,7 +284,11 @@ class YomitanLookupEngine:
     ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
         expr_index: dict[str, list[dict[str, Any]]] = {}
         for r in expr_rows:
-            expr_index.setdefault(str(r["expression"]), []).append(r)
+            expr_key = str(r["expression"])
+            expr_index.setdefault(expr_key, []).append(r)
+            mq = str(r.get("matched_query") or "")
+            if mq and mq != expr_key:
+                expr_index.setdefault(mq, []).append(r)
 
         kana_index: dict[str, list[dict[str, Any]]] = {}
         for r in kana_rows:
@@ -434,6 +452,15 @@ class YomitanLookupEngine:
             if matched:
                 span_entries[span] = matched
 
+        if span_entries:
+            summary_hits = ", ".join(
+                f"{text[s:e]}({len(v)}条:{v[0].reading or '无读音'}@{v[0].dictionary})"
+                for (s, e), v in sorted(span_entries.items(), key=lambda kv: (kv[0][0], -(kv[0][1] - kv[0][0])))
+            )
+            logger.info("[分词] %r 子串命中: %s", text, summary_hits)
+        else:
+            logger.info("[分词] %r 没有任何子串在已启用词典中命中", text)
+
         # Dynamic programming for optimal segmentation
         neg_inf = float("-inf")
         dp: list[float] = [neg_inf] * (n + 1)
@@ -457,6 +484,21 @@ class YomitanLookupEngine:
                         seg_score += 6.0
                     if has_kanji(sub):
                         seg_score += 5.0
+                    # Prefer segments that have at least one entry with a valid kana reading
+                    if any(e.reading and not has_kanji(e.reading) for e in entries):
+                        seg_score += 8.0
+                    # Japanese compound preference: [multi-kanji stem] + [productive 1-kanji suffix]
+                    # e.g., 中国 + 人 beats 中 + 国人
+                    if (
+                        length == 1
+                        and i >= 2
+                        and sub in _PRODUCTIVE_SUFFIX_READINGS
+                        and has_kanji(text[i - 1])
+                    ):
+                        seg_score += 18.0
+                    # Gentle left-longest tie-breaker so multi-char prefixes win ties
+                    if length >= 2:
+                        seg_score += (n - i) * 0.15
                     seg_score += max(-10.0, min(50.0, float(top.score))) * 0.01
 
                     cand_score = dp[i] + seg_score
@@ -546,6 +588,15 @@ class YomitanLookupEngine:
         suggested_reading = "".join(c.reading for c in components)
         suggested_furigana = _join_furigana_parts([c.furigana for c in components])
 
+        logger.info(
+            "[分词] %r 最终切分 (score=%.1f): %s -> 读音=%r, 振假名=%r",
+            text,
+            dp[n],
+            " + ".join(f"{c.text}[{c.reading}]" for c in components),
+            suggested_reading,
+            suggested_furigana,
+        )
+
         return LookupResult(
             query=text,
             exact_entries=[],
@@ -585,6 +636,14 @@ class YomitanLookupEngine:
             score = -float(idx)
             if entry.expression == seg_text:
                 score += 50.0
+
+            # Strongly prefer entries that actually supply a kana reading for kanji segments
+            # (avoids picking MDX cross-reference stub entries like "☞ -にん【人】" with empty reading)
+            if has_kanji(seg_text):
+                if entry.reading and not has_kanji(entry.reading):
+                    score += 120.0
+                else:
+                    score -= 150.0
 
             tags_lower = {
                 t.lower() for t in (entry.definition_tags + entry.term_tags + entry.rules)

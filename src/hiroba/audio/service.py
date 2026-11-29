@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import shutil
 import signal
 import subprocess
@@ -14,6 +15,8 @@ from typing import Callable
 import requests
 
 from hiroba.config import AppConfig, get_cache_dir
+
+logger = logging.getLogger(__name__)
 
 
 class AudioError(Exception):
@@ -246,12 +249,15 @@ class AudioService:
             raise AudioError(f"Unknown audio source: {chosen!r}")
 
         errors: list[str] = []
+        logger.info("[音频] 请求发音: expr=%r, reading=%r, 顺序=%s", expr, read, order)
         for name in order:
             try:
                 path = fetchers[name](expr, read, target_dir)
                 self.last_fetched_source = name
+                logger.info("[音频] 命中音源 %s -> %s", name, path.name)
                 return path, name
             except AudioError as exc:
+                logger.info("[音频] 音源 %s 跳过: %s", name, exc)
                 errors.append(f"{name}: {exc}")
 
         raise AudioError("All audio sources failed: " + "; ".join(errors))
