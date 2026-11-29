@@ -197,7 +197,7 @@ class YomitanLookupEngine:
             self._tokenizer_checked = True
             self._tokenizer = MorphTokenizer()
             if self._tokenizer.is_available:
-                logger.info("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
+                logger.debug("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
         return self._tokenizer
 
     def lookup(self, text: str, max_results: int = 20) -> LookupResult:
@@ -206,11 +206,11 @@ class YomitanLookupEngine:
         if not query:
             return LookupResult(query=text)
 
-        logger.info("[查词] 开始查询: %r", query)
+        logger.debug("[查词] 开始查询: %r", query)
         exact_entries = self._lookup_single(query, max_results=max_results)
         if exact_entries:
             res = self._build_exact_result(query, exact_entries)
-            logger.info(
+            logger.debug(
                 "[查词] 精确命中 %r: %d 条 (首选: %s [%s] @ %s)",
                 query,
                 len(exact_entries),
@@ -223,13 +223,13 @@ class YomitanLookupEngine:
         # Stage 2: Hybrid morphological tokenizer (MeCab/Sudachi) + imported dictionaries
         tok = self.tokenizer
         if tok is not None and tok.is_available:
-            logger.info("[查词] %r 无精确命中，进入「%s + 词典」联合分词", query, tok.backend_name)
+            logger.debug("[查词] %r 无精确命中，进入「%s + 词典」联合分词", query, tok.backend_name)
             hybrid_res = self._decompose_with_tokenizer(query, tok)
             if hybrid_res is not None:
                 return hybrid_res
 
         # Stage 3: Built-in dictionary DP fallback
-        logger.info("[查词] %r 无精确命中，进入词典 DP 切分", query)
+        logger.debug("[查词] %r 无精确命中，进入词典 DP 切分", query)
         return self._decompose_compound(query)
 
     def annotate_sentence_furigana(self, sentence: str) -> str:
@@ -466,7 +466,7 @@ class YomitanLookupEngine:
         if not raw_tokens:
             return None
 
-        logger.info(
+        logger.debug(
             "[形态素:%s] %r -> %s",
             tok.backend_name,
             text,
@@ -533,7 +533,7 @@ class YomitanLookupEngine:
                 if entries:
                     morph_read = "".join(t.reading or t.surface for t in slice_toks)
                     merged_segments.append((joined, joined, morph_read, entries))
-                    logger.info(
+                    logger.debug(
                         "[词典合并] %s -> 合并为词典词条 %r (%d 条 @ %s)",
                         " + ".join(t.surface for t in slice_toks),
                         joined,
@@ -604,7 +604,7 @@ class YomitanLookupEngine:
                     and not has_kanji(sub_dp.suggested_reading)
                 ):
                     components.extend(sub_dp.components)
-                    logger.info(
+                    logger.debug(
                         "[词典子拆分] %r (形态素整词无词典释义) -> %s",
                         seg_text,
                         " + ".join(f"{c.text}[{c.reading}]" for c in sub_dp.components),
@@ -631,8 +631,8 @@ class YomitanLookupEngine:
         suggested_furigana = _join_furigana_parts([c.furigana for c in components])
 
         if dict_hit_notes:
-            logger.info("[词典关联] %s", ", ".join(dict_hit_notes))
-        logger.info(
+            logger.debug("[词典关联] %s", ", ".join(dict_hit_notes))
+        logger.debug(
             "[分词:%s+词典] %r -> %s | 读音=%r, 振假名=%r",
             tok.backend_name,
             text,
@@ -697,9 +697,9 @@ class YomitanLookupEngine:
                 f"{text[s:e]}({len(v)}条:{v[0].reading or '无读音'}@{v[0].dictionary})"
                 for (s, e), v in sorted(span_entries.items(), key=lambda kv: (kv[0][0], -(kv[0][1] - kv[0][0])))
             )
-            logger.info("[分词] %r 子串命中: %s", text, summary_hits)
+            logger.debug("[分词] %r 子串命中: %s", text, summary_hits)
         else:
-            logger.info("[分词] %r 没有任何子串在已启用词典中命中", text)
+            logger.debug("[分词] %r 没有任何子串在已启用词典中命中", text)
 
         # Dynamic programming for optimal segmentation
         neg_inf = float("-inf")
@@ -828,7 +828,7 @@ class YomitanLookupEngine:
         suggested_reading = "".join(c.reading for c in components)
         suggested_furigana = _join_furigana_parts([c.furigana for c in components])
 
-        logger.info(
+        logger.debug(
             "[分词] %r 最终切分 (score=%.1f): %s -> 读音=%r, 振假名=%r",
             text,
             dp[n],

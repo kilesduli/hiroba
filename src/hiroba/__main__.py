@@ -92,6 +92,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Trigger an action on the running Hiroba instance (used by global shortcuts).",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Enable DEBUG logging (equivalent to HIROBA_DEBUG=1).",
+    )
     args, remaining = parser.parse_known_args(raw_argv)
 
     if args.trigger:
@@ -102,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from hiroba.logging_utils import setup_logging
 
-    setup_logging(logging.INFO)
+    setup_logging(logging.DEBUG if args.debug else None)
     from hiroba.app import HirobaApplication
 
     app = HirobaApplication(

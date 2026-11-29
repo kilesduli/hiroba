@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -15,6 +17,22 @@ from PIL import Image
 
 from hiroba.config import AppConfig
 from hiroba.models import LLMAnalysisResult
+
+logger = logging.getLogger(__name__)
+
+
+def _sanitize_for_log(obj: Any) -> Any:
+    """Replace huge base64 data URIs with compact placeholders for readable INFO logs."""
+    if isinstance(obj, str):
+        if obj.startswith("data:image/") and ";base64," in obj:
+            prefix, b64 = obj.split(";base64,", 1)
+            return f"{prefix};base64,<{len(b64)} chars omitted>"
+        return obj
+    if isinstance(obj, list):
+        return [_sanitize_for_log(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_log(v) for k, v in obj.items()}
+    return obj
 
 
 class LLMError(Exception):
@@ -156,16 +174,24 @@ class LLMClient:
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
+        url = self.chat_completions_url
+        log_payload = json.dumps(_sanitize_for_log(payload), ensure_ascii=False)
+        logger.info("[LLM请求] POST %s | payload=%s", url, log_payload)
+
+        t0 = time.monotonic()
         try:
             response = requests.post(
-                self.chat_completions_url,
+                url,
                 headers=self._build_headers(),
                 json=payload,
                 timeout=self.config.llm_timeout,
             )
         except requests.RequestException as exc:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            logger.warning("[LLM返回] 请求失败 (%dms): %s", elapsed_ms, exc)
             raise LLMError(f"LLM request failed: {exc}") from exc
 
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
         if response.status_code >= 400:
             detail = response.text.strip()[:300]
             try:
@@ -179,15 +205,28 @@ class LLMClient:
                     )
             except ValueError:
                 pass
+            logger.warning(
+                "[LLM返回] HTTP %d (%dms) | error=%s",
+                response.status_code,
+                elapsed_ms,
+                detail,
+            )
             raise LLMError(f"LLM API error (HTTP {response.status_code}): {detail}")
 
         try:
             body = response.json()
         except ValueError as exc:
+            logger.warning(
+                "[LLM返回] HTTP %d (%dms) | 非法 JSON: %s",
+                response.status_code,
+                elapsed_ms,
+                response.text[:300],
+            )
             raise LLMError(f"LLM API returned invalid JSON: {exc}") from exc
 
         choices = body.get("choices") if isinstance(body, dict) else None
         if not choices or not isinstance(choices, list):
+            logger.warning("[LLM返回] HTTP %d (%dms) | 异常响应=%r", response.status_code, elapsed_ms, body)
             raise LLMError(f"Unexpected LLM API response structure: {body!r}")
 
         message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
@@ -202,6 +241,17 @@ class LLMClient:
             content = "\n".join(parts)
 
         text = str(content or "").strip()
+        usage = body.get("usage") if isinstance(body, dict) else None
+        usage_str = ""
+        if isinstance(usage, dict) and usage.get("total_tokens") is not None:
+            usage_str = f", tokens={usage['total_tokens']}"
+        logger.info(
+            "[LLM返回] HTTP %d (%dms%s) | content=%s",
+            response.status_code,
+            elapsed_ms,
+            usage_str,
+            text,
+        )
         if not text:
             raise LLMError("LLM API returned an empty response.")
         return text

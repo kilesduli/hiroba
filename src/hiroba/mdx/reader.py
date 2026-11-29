@@ -647,7 +647,7 @@ class MDXReader:
             if redirect:
                 target = redirect.group(1).strip()
                 if target and target != word:
-                    logger.info(
+                    logger.debug(
                         "[MDX:%s] @@@LINK 跳转: %r -> %r",
                         self.metadata.title,
                         word,

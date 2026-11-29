@@ -1435,9 +1435,17 @@ class MainWindow(Adw.ApplicationWindow):
 
         if auto_fill_if_empty and not _get_text(self.main_def_view).strip():
             if has_exact:
-                self._apply_entry_fill(result.exact_entries[0], include_reading=False)
+                self._apply_entry_fill(
+                    result.exact_entries[0],
+                    include_reading=False,
+                    auto_fetch_audio=False,
+                )
             elif has_compounds:
-                self._apply_compound_fill(result, include_reading=False)
+                self._apply_compound_fill(
+                    result,
+                    include_reading=False,
+                    auto_fetch_audio=False,
+                )
         elif not _get_text(self.glossary_view).strip():
             if has_exact:
                 g_html = safe_format_glossary_html(result.exact_entries)
@@ -1499,7 +1507,13 @@ class MainWindow(Adw.ApplicationWindow):
         row.append(actions)
         return row
 
-    def _apply_entry_fill(self, entry: TermEntry, include_reading: bool = True) -> None:
+    def _apply_entry_fill(
+        self,
+        entry: TermEntry,
+        include_reading: bool = True,
+        *,
+        auto_fetch_audio: bool = True,
+    ) -> None:
         if include_reading:
             reading = entry.reading or entry.expression
             self.reading_entry.set_text(reading)
@@ -1518,9 +1532,16 @@ class MainWindow(Adw.ApplicationWindow):
             _set_text(self.glossary_view, glossary_html)
 
         self.status_label.set_text(f"已填入: {entry.expression}")
-        self._maybe_auto_fetch_audio()
+        if auto_fetch_audio:
+            self._maybe_auto_fetch_audio()
 
-    def _apply_compound_fill(self, result: LookupResult, include_reading: bool = True) -> None:
+    def _apply_compound_fill(
+        self,
+        result: LookupResult,
+        include_reading: bool = True,
+        *,
+        auto_fetch_audio: bool = True,
+    ) -> None:
         if include_reading:
             if result.suggested_reading:
                 self.reading_entry.set_text(result.suggested_reading)
@@ -1550,7 +1571,8 @@ class MainWindow(Adw.ApplicationWindow):
             _set_text(self.glossary_view, safe_format_glossary_html(comp_entries))
 
         self.status_label.set_text("已填入复合词拆解结果")
-        self._maybe_auto_fetch_audio()
+        if auto_fetch_audio:
+            self._maybe_auto_fetch_audio()
 
     def apply_llm_result(self, result: LLMAnalysisResult) -> None:
         """Apply structured output from LLMClient.analyze_expression."""
@@ -1802,7 +1824,7 @@ class MainWindow(Adw.ApplicationWindow):
         )
         if self._attached_audio_matches(expr, reading, effective_target):
             if not auto_triggered:
-                logger.info(
+                logger.debug(
                     "[音频] 复用已拉取音频 (%s): %s -> 直接播放",
                     self._audio_attached_source,
                     Path(self._audio_path).name if self._audio_path else "",
@@ -1821,7 +1843,7 @@ class MainWindow(Adw.ApplicationWindow):
                     lres = self.services.lookup_engine.lookup(expr)
                     if lres.suggested_reading:
                         eff_reading = lres.suggested_reading.strip()
-                        logger.info("[音频] 自动补全读音用于拉取音频: %r -> %r", expr, eff_reading)
+                        logger.debug("[音频] 自动补全读音用于拉取音频: %r -> %r", expr, eff_reading)
                 except Exception:
                     pass
 

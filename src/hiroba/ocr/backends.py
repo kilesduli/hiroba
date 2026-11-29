@@ -382,7 +382,7 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
 
     psm = "5" if is_vertical else "6"
     cmd = [tesseract, str(eff_img), "stdout", "-l", effective_lang, "--psm", psm]
-    logger.info(
+    logger.debug(
         "[OCR:tesseract] 执行命令: lang=%s, psm=%s, vertical=%s, upscaled=%s",
         effective_lang,
         psm,
@@ -423,7 +423,7 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
 
         raw_text = (res.stdout or "").strip()
         text = _clean_japanese_ocr_text(raw_text)
-        logger.info("[OCR:tesseract] 原始=%r -> 清理后=%r", raw_text[:120], text[:120])
+        logger.debug("[OCR:tesseract] 原始=%r -> 清理后=%r", raw_text[:120], text[:120])
         return OCRResult(text=text, image_path=str(image_path), backend="tesseract")
     finally:
         if tmp_path is not None:
@@ -476,7 +476,7 @@ def run_ocr(
         )
 
     if chosen != "auto":
-        logger.info("[OCR] 使用指定引擎: %s", chosen)
+        logger.debug("[OCR] 使用指定引擎: %s", chosen)
         return _execute_single_backend(chosen, path, config)
 
     candidates = _resolve_ordered_candidates(config)
@@ -489,14 +489,14 @@ def run_ocr(
             error="没有已启用且可用的 OCR 引擎，请在「设置 → OCR 与扩展」中启用至少一个可用引擎。",
         )
 
-    logger.info("[OCR] 按优先级尝试引擎: %s", candidates)
+    logger.debug("[OCR] 按优先级尝试引擎: %s", candidates)
     last_result: OCRResult | None = None
     for cand in candidates:
         res = _execute_single_backend(cand, path, config)
         if not res.error and res.text.strip():
-            logger.info("[OCR] 引擎 %s 识别成功 (%d 字符)", cand, len(res.text.strip()))
+            logger.debug("[OCR] 引擎 %s 识别成功 (%d 字符)", cand, len(res.text.strip()))
             return res
-        logger.info(
+        logger.debug(
             "[OCR] 引擎 %s 未返回有效文本 (error=%r)，尝试下一个引擎",
             cand,
             res.error,

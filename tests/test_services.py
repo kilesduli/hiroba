@@ -366,6 +366,35 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(call_args.kwargs["headers"]["Authorization"], "Bearer sk-test-123")
 
     @mock.patch("hiroba.llm.client.requests.post")
+    def test_llm_logs_request_and_response_at_info_and_debug_env(self, mock_post: mock.Mock) -> None:
+        import logging
+        import os
+
+        from hiroba.logging_utils import resolve_log_level
+
+        mock_post.return_value = _mock_response(
+            json_data={
+                "choices": [{"message": {"content": '{"reading":"がくせい","main_definition":"学生"}'}}],
+                "usage": {"total_tokens": 42},
+            }
+        )
+        with self.assertLogs("hiroba.llm.client", level="INFO") as cm:
+            self.client.analyze_expression("学生")
+        joined = "\n".join(cm.output)
+        self.assertIn("[LLM请求]", joined)
+        self.assertIn("Expression: 学生", joined)
+        self.assertIn("[LLM返回]", joined)
+        self.assertIn("tokens=42", joined)
+        self.assertIn("がくせい", joined)
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(resolve_log_level(), logging.INFO)
+        with mock.patch.dict(os.environ, {"HIROBA_DEBUG": "1"}, clear=True):
+            self.assertEqual(resolve_log_level(), logging.DEBUG)
+        with mock.patch.dict(os.environ, {"HIROBA_LOG_LEVEL": "WARNING"}, clear=True):
+            self.assertEqual(resolve_log_level(), logging.WARNING)
+
+    @mock.patch("hiroba.llm.client.requests.post")
     def test_analyze_expression_graceful_fallback_on_non_json(self, mock_post: mock.Mock) -> None:
         mock_post.return_value = _mock_response(
             json_data={"choices": [{"message": {"content": "意思是：吃（动词）"}}]}
