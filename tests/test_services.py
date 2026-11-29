@@ -427,6 +427,51 @@ class TestOCRAndScreenshot(unittest.TestCase):
         self.assertEqual(res.text, "東京")
         self.assertIsNone(res.error)
 
+    def test_run_ocr_respects_custom_order_disable_and_fallback(self) -> None:
+        from hiroba.models import OCRResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "shot.png"
+            img_path.write_bytes(_make_png_bytes())
+
+            # 1) User disables vision_llm -> tesseract runs directly
+            cfg_disabled = AppConfig(
+                llm_api_key="sk-abc",
+                ocr_backend_order=["vision_llm", "tesseract", "manga_ocr", "rapidocr"],
+                ocr_enabled_backends=["tesseract"],
+            )
+            with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
+                with mock.patch(
+                    "hiroba.ocr.backends._run_tesseract",
+                    return_value=OCRResult(text="中国人", image_path=str(img_path), backend="tesseract"),
+                ) as mock_tess:
+                    with mock.patch("hiroba.ocr.backends.LLMClient.ocr_image") as mock_llm:
+                        res = run_ocr(img_path, cfg_disabled)
+            self.assertEqual(res.backend, "tesseract")
+            self.assertEqual(res.text, "中国人")
+            mock_tess.assert_called_once()
+            mock_llm.assert_not_called()
+
+            # 2) User puts vision_llm above tesseract; vision_llm fails -> automatically falls back to tesseract
+            cfg_fallback = AppConfig(
+                llm_api_key="sk-abc",
+                ocr_backend_order=["vision_llm", "tesseract", "manga_ocr", "rapidocr"],
+                ocr_enabled_backends=["vision_llm", "tesseract"],
+            )
+            with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
+                with mock.patch(
+                    "hiroba.ocr.backends.LLMClient.ocr_image",
+                    side_effect=RuntimeError("model does not support vision"),
+                ):
+                    with mock.patch(
+                        "hiroba.ocr.backends._run_tesseract",
+                        return_value=OCRResult(text="中国人", image_path=str(img_path), backend="tesseract"),
+                    ):
+                        res2 = run_ocr(img_path, cfg_fallback)
+            self.assertEqual(res2.backend, "tesseract")
+            self.assertEqual(res2.text, "中国人")
+            self.assertIsNone(res2.error)
+
     def test_run_ocr_missing_file_returns_error(self) -> None:
         res = run_ocr("/nonexistent/path/image.png", AppConfig(), backend="tesseract")
         self.assertEqual(res.text, "")

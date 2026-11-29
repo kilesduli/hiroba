@@ -786,21 +786,8 @@ class SettingsWindow(Adw.PreferencesWindow):
         # OCR Group
         self.ocr_group = Adw.PreferencesGroup(
             title="截图 OCR 设置",
-            description="识别屏幕或剪贴板中的日语横排/竖排文字",
+            description="按下方引擎优先级从上到下依次尝试已启用且可用的引擎，失败自动回退",
         )
-
-        self.ocr_backend_row = Adw.ComboRow(title="OCR 识别引擎")
-        self.ocr_backend_row.set_model(Gtk.StringList.new([lbl for _, lbl in OCR_BACKENDS]))
-        _configure_full_text_combo_row(self.ocr_backend_row)
-        ocr_ids = [bid for bid, _ in OCR_BACKENDS]
-        self.ocr_backend_row.set_selected(
-            ocr_ids.index(self.config.ocr_backend) if self.config.ocr_backend in ocr_ids else 0
-        )
-        self.ocr_group.add(self.ocr_backend_row)
-
-        self.tesseract_lang_row = Adw.EntryRow(title="Tesseract 语言包")
-        self.tesseract_lang_row.set_text(self.config.ocr_tesseract_lang)
-        self.ocr_group.add(self.tesseract_lang_row)
 
         self.ocr_attach_row = Adw.SwitchRow(
             title="默认附带截图到 Picture 字段",
@@ -808,6 +795,17 @@ class SettingsWindow(Adw.PreferencesWindow):
         )
         self.ocr_attach_row.set_active(bool(self.config.ocr_attach_screenshot))
         self.ocr_group.add(self.ocr_attach_row)
+
+        from hiroba.ocr.backends import DEFAULT_OCR_BACKEND_ORDER, normalize_ocr_order
+
+        self._ocr_order: list[str] = normalize_ocr_order(self.config.ocr_backend_order)
+        self._ocr_enabled: set[str] = set(
+            self.config.ocr_enabled_backends
+            if self.config.ocr_enabled_backends is not None
+            else DEFAULT_OCR_BACKEND_ORDER
+        )
+        self._tesseract_lang_value: str = self.config.ocr_tesseract_lang
+        self.tesseract_lang_row: Adw.EntryRow | None = None
 
         self._populate_ocr_backend_statuses()
         page.add(self.ocr_group)
@@ -1116,24 +1114,106 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.add_toast(Adw.Toast.new("已恢复默认快捷键"))
 
     def _populate_ocr_backend_statuses(self) -> None:
+        # Preserve any unsaved Tesseract lang edits across reorders
+        if self.tesseract_lang_row is not None:
+            self._tesseract_lang_value = self.tesseract_lang_row.get_text()
+            self.tesseract_lang_row = None
+
         for row in self._ocr_status_rows:
             self.ocr_group.remove(row)
         self._ocr_status_rows.clear()
 
-        backends = self.services.ocr_detect_fn(self.config)
-        for info in backends:
+        detected = {
+            str(info.get("id", "")): info
+            for info in self.services.ocr_detect_fn(self.config)
+            if info.get("id")
+        }
+        # Preserve any extra backends reported by custom detectors
+        ordered_ids = list(self._ocr_order)
+        for bid in detected:
+            if bid not in ordered_ids:
+                ordered_ids.append(bid)
+        self._ocr_order = ordered_ids
+
+        visible_ids = [bid for bid in ordered_ids if bid in detected]
+        for idx, bid in enumerate(visible_ids):
+            info = detected[bid]
             avail = bool(info.get("available"))
-            row = Adw.ActionRow(
-                title=str(info.get("name") or info.get("id", "OCR")),
-                subtitle=str(info.get("detail") or ("可用" if avail else "不可用")),
-            )
+            title = str(info.get("name") or bid)
+            subtitle = str(info.get("detail") or ("可用" if avail else "不可用"))
+
+            if bid == "tesseract":
+                row: Adw.PreferencesRow = Adw.ExpanderRow(title=title, subtitle=subtitle)
+                lang_row = Adw.EntryRow(title="Tesseract 语言包")
+                lang_row.set_text(self._tesseract_lang_value)
+                row.add_row(lang_row)
+                self.tesseract_lang_row = lang_row
+            else:
+                row = Adw.ActionRow(title=title, subtitle=subtitle)
+
             dot = Gtk.Box()
             dot.set_valign(Gtk.Align.CENTER)
             dot.add_css_class("status-dot")
             dot.add_css_class("status-dot-ok" if avail else "status-dot-err")
             row.add_prefix(dot)
+
+            switch = Gtk.Switch()
+            switch.set_active(bid in self._ocr_enabled)
+            switch.set_valign(Gtk.Align.CENTER)
+            switch.set_tooltip_text("启用 / 关闭此 OCR 引擎")
+            switch.connect(
+                "state-set",
+                lambda _sw, state, b=bid: self._toggle_ocr_backend(b, state),
+            )
+
+            up_btn = Gtk.Button(icon_name="go-up-symbolic")
+            up_btn.add_css_class("flat")
+            up_btn.set_valign(Gtk.Align.CENTER)
+            up_btn.set_sensitive(idx > 0)
+            up_btn.set_tooltip_text("提高 OCR 优先级")
+            up_btn.connect(
+                "clicked",
+                lambda *_, b=bid: self._move_ocr_backend(b, -1),
+            )
+
+            down_btn = Gtk.Button(icon_name="go-down-symbolic")
+            down_btn.add_css_class("flat")
+            down_btn.set_valign(Gtk.Align.CENTER)
+            down_btn.set_sensitive(idx < len(visible_ids) - 1)
+            down_btn.set_tooltip_text("降低 OCR 优先级")
+            down_btn.connect(
+                "clicked",
+                lambda *_, b=bid: self._move_ocr_backend(b, 1),
+            )
+
+            controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            controls.set_valign(Gtk.Align.CENTER)
+            controls.append(switch)
+            controls.append(up_btn)
+            controls.append(down_btn)
+            row.add_suffix(controls)
             self.ocr_group.add(row)
             self._ocr_status_rows.append(row)
+
+    def _toggle_ocr_backend(self, backend_id: str, enabled: bool) -> bool:
+        if enabled:
+            self._ocr_enabled.add(backend_id)
+        else:
+            self._ocr_enabled.discard(backend_id)
+        return False
+
+    def _move_ocr_backend(self, backend_id: str, delta: int) -> None:
+        if backend_id not in self._ocr_order:
+            return
+        idx = self._ocr_order.index(backend_id)
+        target = idx + delta
+        if target < 0 or target >= len(self._ocr_order):
+            return
+        self._ocr_order[idx], self._ocr_order[target] = (
+            self._ocr_order[target],
+            self._ocr_order[idx],
+        )
+        self._populate_ocr_backend_statuses()
 
     # ------------------------------------------------------------------
     # Connection Tests
@@ -1229,13 +1309,18 @@ class SettingsWindow(Adw.PreferencesWindow):
         if 0 <= lang_idx < len(self._target_langs):
             self.config.llm_target_lang = self._target_langs[lang_idx]
 
-        # OCR
-        ocr_idx = self.ocr_backend_row.get_selected()
-        if 0 <= ocr_idx < len(OCR_BACKENDS):
-            self.config.ocr_backend = OCR_BACKENDS[ocr_idx][0]
-        self.config.ocr_tesseract_lang = (
-            self.tesseract_lang_row.get_text().strip() or "jpn+jpn_vert+eng"
+        # OCR (order + enable switches supersede legacy single selector)
+        self.config.ocr_backend = "auto"
+        self.config.ocr_backend_order = list(self._ocr_order)
+        self.config.ocr_enabled_backends = [
+            bid for bid in self._ocr_order if bid in self._ocr_enabled
+        ]
+        lang_val = (
+            self.tesseract_lang_row.get_text().strip()
+            if self.tesseract_lang_row is not None
+            else self._tesseract_lang_value.strip()
         )
+        self.config.ocr_tesseract_lang = lang_val or "jpn+jpn_vert+eng"
         self.config.ocr_attach_screenshot = bool(self.ocr_attach_row.get_active())
 
         # Audio

@@ -51,7 +51,13 @@ class AppConfig:
     llm_timeout: int = 45
 
     # OCR
-    ocr_backend: str = "auto"  # auto | vision_llm | manga_ocr | rapidocr | tesseract
+    ocr_backend: str = "auto"  # legacy override; "auto" uses ocr_backend_order + ocr_enabled_backends
+    ocr_backend_order: list[str] = field(
+        default_factory=lambda: ["manga_ocr", "rapidocr", "vision_llm", "tesseract"]
+    )
+    ocr_enabled_backends: list[str] = field(
+        default_factory=lambda: ["manga_ocr", "rapidocr", "vision_llm", "tesseract"]
+    )
     ocr_tesseract_lang: str = "jpn+jpn_vert+eng"
     ocr_attach_screenshot: bool = True
 

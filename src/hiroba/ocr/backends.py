@@ -165,13 +165,47 @@ def detect_available_backends(config: AppConfig) -> list[dict[str, Any]]:
     return results
 
 
+DEFAULT_OCR_BACKEND_ORDER: tuple[str, ...] = (
+    "manga_ocr",
+    "rapidocr",
+    "vision_llm",
+    "tesseract",
+)
+
+
+def normalize_ocr_order(order: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Return a deduplicated list containing all known OCR backends in priority order."""
+    known = set(DEFAULT_OCR_BACKEND_ORDER)
+    out: list[str] = []
+    for item in order or ():
+        key = str(item).strip().lower()
+        if key in known and key not in out:
+            out.append(key)
+    for item in DEFAULT_OCR_BACKEND_ORDER:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _resolve_ordered_candidates(config: AppConfig) -> list[str]:
+    """Return enabled & available OCR backends in user-configured priority order."""
+    detected = {b["id"]: b for b in detect_available_backends(config)}
+    order = normalize_ocr_order(getattr(config, "ocr_backend_order", None))
+    enabled_raw = getattr(config, "ocr_enabled_backends", None)
+    enabled = set(DEFAULT_OCR_BACKEND_ORDER) if enabled_raw is None else {
+        str(x).strip().lower() for x in enabled_raw
+    }
+    return [
+        bid
+        for bid in order
+        if bid in enabled and detected.get(bid, {}).get("available")
+    ]
+
+
 def _resolve_auto_backend(config: AppConfig) -> str:
-    """Pick the best available OCR backend: manga_ocr -> rapidocr -> vision_llm -> tesseract."""
-    backends = {b["id"]: b for b in detect_available_backends(config)}
-    for candidate in ("manga_ocr", "rapidocr", "vision_llm", "tesseract"):
-        if backends.get(candidate, {}).get("available"):
-            return candidate
-    return "tesseract"
+    """Pick the highest-priority enabled & available OCR backend."""
+    candidates = _resolve_ordered_candidates(config)
+    return candidates[0] if candidates else "tesseract"
 
 
 def _run_manga_ocr(image_path: Path) -> OCRResult:
@@ -399,24 +433,7 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
                 pass
 
 
-def run_ocr(
-    image_path: Path | str,
-    config: AppConfig,
-    backend: str | None = None,
-) -> OCRResult:
-    """Run OCR on ``image_path`` using the requested or auto-detected backend."""
-    path = Path(image_path)
-    chosen = (backend or config.ocr_backend or "auto").strip().lower()
-    resolved = _resolve_auto_backend(config) if chosen == "auto" else chosen
-
-    if not path.is_file():
-        return OCRResult(
-            text="",
-            image_path=str(path),
-            backend=resolved,
-            error=f"Image file not found: {path}",
-        )
-
+def _execute_single_backend(resolved: str, path: Path, config: AppConfig) -> OCRResult:
     try:
         if resolved == "manga_ocr":
             return _run_manga_ocr(path)
@@ -439,3 +456,56 @@ def run_ocr(
             backend=resolved,
             error=str(exc),
         )
+
+
+def run_ocr(
+    image_path: Path | str,
+    config: AppConfig,
+    backend: str | None = None,
+) -> OCRResult:
+    """Run OCR on ``image_path`` using an explicit backend or user-ordered priority cascade."""
+    path = Path(image_path)
+    chosen = (backend or config.ocr_backend or "auto").strip().lower()
+
+    if not path.is_file():
+        return OCRResult(
+            text="",
+            image_path=str(path),
+            backend=chosen if chosen != "auto" else _resolve_auto_backend(config),
+            error=f"Image file not found: {path}",
+        )
+
+    if chosen != "auto":
+        logger.info("[OCR] 使用指定引擎: %s", chosen)
+        return _execute_single_backend(chosen, path, config)
+
+    candidates = _resolve_ordered_candidates(config)
+    if not candidates:
+        logger.warning("[OCR] 没有已启用且可用的 OCR 引擎")
+        return OCRResult(
+            text="",
+            image_path=str(path),
+            backend="none",
+            error="没有已启用且可用的 OCR 引擎，请在「设置 → OCR 与扩展」中启用至少一个可用引擎。",
+        )
+
+    logger.info("[OCR] 按优先级尝试引擎: %s", candidates)
+    last_result: OCRResult | None = None
+    for cand in candidates:
+        res = _execute_single_backend(cand, path, config)
+        if not res.error and res.text.strip():
+            logger.info("[OCR] 引擎 %s 识别成功 (%d 字符)", cand, len(res.text.strip()))
+            return res
+        logger.info(
+            "[OCR] 引擎 %s 未返回有效文本 (error=%r)，尝试下一个引擎",
+            cand,
+            res.error,
+        )
+        last_result = res
+
+    return last_result or OCRResult(
+        text="",
+        image_path=str(path),
+        backend=candidates[-1],
+        error="所有已启用的 OCR 引擎均未能识别到文字。",
+    )
