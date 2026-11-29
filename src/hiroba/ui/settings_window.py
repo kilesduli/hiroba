@@ -152,6 +152,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.config = self.services.config
         self._on_saved = on_saved
         self._dict_rows: list[Gtk.Widget] = []
+        self._folder_rows: list[Gtk.Widget] = []
         self._ocr_status_rows: list[Gtk.Widget] = []
         self._applying_preset = False
 
@@ -347,13 +348,23 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         mdx_row = Adw.ActionRow(
             title="直接挂载 MDict 词典 (.mdx)",
-            subtitle="直接从磁盘按需读取 .mdx，无需复制词条内容，支持复合词拆解",
+            subtitle="仅记录文件路径按需直读磁盘，不把词条内容导入数据库",
         )
         self.add_mdx_btn = Gtk.Button(label="添加 .mdx")
         self.add_mdx_btn.set_valign(Gtk.Align.CENTER)
         self.add_mdx_btn.connect("clicked", lambda *_: self._choose_dictionary_mdx())
         mdx_row.add_suffix(self.add_mdx_btn)
         import_group.add(mdx_row)
+
+        scan_row = Adw.ActionRow(
+            title="从文件夹扫描 MDX 词典",
+            subtitle="递归扫描所选目录及子目录中的全部 .mdx 并按路径挂载",
+        )
+        self.scan_mdx_folder_btn = Gtk.Button(label="扫描文件夹")
+        self.scan_mdx_folder_btn.set_valign(Gtk.Align.CENTER)
+        self.scan_mdx_folder_btn.connect("clicked", lambda *_: self._choose_mdx_folder())
+        scan_row.add_suffix(self.scan_mdx_folder_btn)
+        import_group.add(scan_row)
 
         # Import progress indicator row
         self.import_progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -379,14 +390,62 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         page.add(import_group)
 
+        self.mdx_folders_group = Adw.PreferencesGroup(
+            title="MDX 扫描目录",
+            description="已记住的本地词典目录，可随时一键重新扫描新增 .mdx 文件",
+        )
+        page.add(self.mdx_folders_group)
+
         self.dict_list_group = Adw.PreferencesGroup(
-            title="已导入词典",
-            description="按优先级从上到下排序，可启用、调整顺序或删除",
+            title="已加载词典",
+            description="按优先级从上到下排序，支持 Yomitan 与 MDX 直读混排",
         )
         page.add(self.dict_list_group)
         self.add(page)
 
+        self.refresh_mdx_folders()
         self.refresh_dictionaries()
+
+    def refresh_mdx_folders(self) -> None:
+        for row in self._folder_rows:
+            self.mdx_folders_group.remove(row)
+        self._folder_rows.clear()
+
+        folders = [f for f in (self.config.mdx_folders or []) if f]
+        self.mdx_folders_group.set_visible(bool(folders))
+        for folder_str in folders:
+            folder_path = Path(folder_str)
+            exists = folder_path.is_dir()
+            subtitle = folder_str if exists else f"⚠ 目录不存在 · {folder_str}"
+            row = Adw.ActionRow(title=folder_path.name or folder_str, subtitle=subtitle)
+
+            rescan_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+            rescan_btn.add_css_class("flat")
+            rescan_btn.set_valign(Gtk.Align.CENTER)
+            rescan_btn.set_tooltip_text("重新扫描此目录中的 .mdx")
+            rescan_btn.set_sensitive(exists)
+            rescan_btn.connect(
+                "clicked",
+                lambda *_, p=folder_path: self.scan_mdx_folder_async(p),
+            )
+
+            remove_btn = Gtk.Button(icon_name="user-trash-symbolic")
+            remove_btn.add_css_class("flat")
+            remove_btn.set_valign(Gtk.Align.CENTER)
+            remove_btn.set_tooltip_text("从扫描目录列表移除（不影响已加载词典）")
+            remove_btn.connect(
+                "clicked",
+                lambda *_, s=folder_str: self._remove_mdx_folder(s),
+            )
+
+            row.add_suffix(rescan_btn)
+            row.add_suffix(remove_btn)
+            self.mdx_folders_group.add(row)
+            self._folder_rows.append(row)
+
+    def _remove_mdx_folder(self, folder_str: str) -> None:
+        self.config.mdx_folders = [f for f in self.config.mdx_folders if f != folder_str]
+        self.refresh_mdx_folders()
 
     def refresh_dictionaries(self) -> None:
         for row in self._dict_rows:
@@ -423,8 +482,10 @@ class SettingsWindow(Adw.PreferencesWindow):
         for idx, d in enumerate(dicts):
             is_mdx = getattr(d, "source_type", "yomitan") == "mdx"
             if is_mdx:
-                mdx_name = Path(d.source_path).name if d.source_path else "MDX"
-                subtitle = f"MDX 直读 · {d.revision} · 词条 {d.term_count:,} · {mdx_name}"
+                mdx_path = Path(d.source_path) if d.source_path else None
+                mdx_name = mdx_path.name if mdx_path else "MDX"
+                missing_tag = " · ⚠ 文件缺失" if (mdx_path is not None and not mdx_path.is_file()) else ""
+                subtitle = f"MDX 路径直读 · {d.revision} · 词条 {d.term_count:,} · {mdx_name}{missing_tag}"
             else:
                 subtitle = f"Yomitan v{d.format_version} · {d.revision} · 词条 {d.term_count:,} / 元数据 {d.meta_count:,}"
             row = Adw.ActionRow(title=d.title, subtitle=subtitle)
@@ -626,6 +687,80 @@ class SettingsWindow(Adw.PreferencesWindow):
             self.add_mdx_btn.set_sensitive(True)
             self.import_progress_row.set_visible(False)
             self.add_toast(Adw.Toast.new(f"挂载 MDX 失败: {exc}"))
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _choose_mdx_folder(self) -> None:
+        if self.services.db is None or not hasattr(self.services.db, "scan_mdx_directory"):
+            self.add_toast(Adw.Toast.new("词典数据库未就绪"))
+            return
+
+        dialog = Gtk.FileDialog(title="选择包含 MDX 词典的文件夹")
+
+        def _on_folder_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+            try:
+                gfile = dlg.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if gfile is None:
+                return
+            path = gfile.get_path()
+            if path:
+                self.scan_mdx_folder_async(Path(path))
+
+        dialog.select_folder(self, None, _on_folder_done)
+
+    def scan_mdx_folder_async(self, folder_path: Path) -> None:
+        db = self.services.db
+        if db is None or not hasattr(db, "scan_mdx_directory"):
+            return
+
+        resolved_str = str(folder_path.expanduser().resolve())
+        if resolved_str not in self.config.mdx_folders:
+            self.config.mdx_folders.append(resolved_str)
+            self.refresh_mdx_folders()
+
+        self.scan_mdx_folder_btn.set_sensitive(False)
+        self.add_mdx_btn.set_sensitive(False)
+        self.import_progress_row.set_visible(True)
+        self.import_progress_box.set_visible(True)
+        self.import_progress_bar.set_fraction(0.05)
+        self.import_progress_label.set_text(f"正在扫描目录 {folder_path.name}...")
+
+        def _progress(fraction: float, msg: str) -> None:
+            GLib.idle_add(
+                lambda f=fraction, m=msg: (
+                    self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(f)))),
+                    self.import_progress_label.set_text(m),
+                    False,
+                )[2]
+            )
+
+        def _work() -> tuple[list[DictionaryInfo], list[tuple[str, str]]]:
+            return db.scan_mdx_directory(folder_path, recursive=True, progress_cb=_progress)
+
+        def _ok(res: tuple[list[DictionaryInfo], list[tuple[str, str]]]) -> None:
+            mounted, errors = res
+            self.scan_mdx_folder_btn.set_sensitive(True)
+            self.add_mdx_btn.set_sensitive(True)
+            self.import_progress_row.set_visible(False)
+            self.refresh_dictionaries()
+            if mounted and not errors:
+                self.add_toast(Adw.Toast.new(f"✓ 扫描完成：已挂载 {len(mounted)} 本 MDX 词典"))
+            elif mounted and errors:
+                self.add_toast(
+                    Adw.Toast.new(f"已挂载 {len(mounted)} 本 MDX，{len(errors)} 个文件解析失败")
+                )
+            elif errors:
+                self.add_toast(Adw.Toast.new(f"扫描完成，但 {len(errors)} 个 MDX 文件解析失败"))
+            else:
+                self.add_toast(Adw.Toast.new(f"目录 {folder_path.name} 中未找到 .mdx 文件"))
+
+        def _err(exc: Exception) -> None:
+            self.scan_mdx_folder_btn.set_sensitive(True)
+            self.add_mdx_btn.set_sensitive(True)
+            self.import_progress_row.set_visible(False)
+            self.add_toast(Adw.Toast.new(f"扫描失败: {exc}"))
 
         self.services.run_async(_work, _ok, _err)
 

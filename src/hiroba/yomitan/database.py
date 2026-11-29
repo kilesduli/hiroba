@@ -335,6 +335,48 @@ class DictionaryDatabase:
         report(1.0, f"已直接挂载 MDX: {meta.title} ({meta.entry_count:,} 词条)")
         return self._row_to_dict_info(row_out)
 
+    def scan_mdx_directory(
+        self,
+        folder: Path | str,
+        *,
+        recursive: bool = True,
+        progress_cb: Callable[[float, str], None] | None = None,
+    ) -> tuple[list[DictionaryInfo], list[tuple[str, str]]]:
+        """Recursively scan a folder for .mdx files and mount them by path (no data duplication)."""
+        root = Path(folder).expanduser().resolve()
+        if not root.is_dir():
+            raise NotADirectoryError(f"词典目录不存在: {root}")
+
+        def report(pct: float, msg: str) -> None:
+            if progress_cb is not None:
+                progress_cb(max(0.0, min(1.0, pct)), msg)
+
+        report(0.05, f"正在扫描目录: {root.name}...")
+        iterator = root.rglob("*") if recursive else root.iterdir()
+        mdx_files = sorted(
+            p for p in iterator if p.is_file() and p.suffix.lower() == ".mdx"
+        )
+
+        if not mdx_files:
+            report(1.0, f"目录 {root.name} 中未找到 .mdx 文件")
+            return [], []
+
+        mounted: list[DictionaryInfo] = []
+        errors: list[tuple[str, str]] = []
+        total = len(mdx_files)
+
+        for idx, mdx_path in enumerate(mdx_files):
+            base_pct = 0.05 + 0.9 * (idx / total)
+            report(base_pct, f"挂载 ({idx + 1}/{total}): {mdx_path.name}...")
+            try:
+                info = self.add_mdx(mdx_path)
+                mounted.append(info)
+            except Exception as exc:  # noqa: BLE001
+                errors.append((str(mdx_path), str(exc)))
+
+        report(1.0, f"扫描完成：挂载 {len(mounted)} 本 MDX 词典")
+        return mounted, errors
+
     def _get_enabled_mdx_sources(self) -> list[tuple[int, str, int, Any]]:
         """Return (dict_id, title, priority, MDXReader) for all enabled MDX files."""
         from hiroba.mdx.reader import MDXReader

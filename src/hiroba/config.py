@@ -65,6 +65,9 @@ class AppConfig:
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 18765
 
+    # Dictionary scan directories (path-mounted MDX folders)
+    mdx_folders: list[str] = field(default_factory=list)
+
     # UI & Background Resident Tray
     window_width: int = 460
     window_height: int = 640

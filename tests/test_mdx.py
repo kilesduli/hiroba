@@ -220,6 +220,42 @@ class TestMDXDirectReader(unittest.TestCase):
         finally:
             db.close()
 
+    def test_scan_mdx_directory_recursive_and_idempotent(self) -> None:
+        sub1 = self.tmp / "dicts" / "jp_a"
+        sub2 = self.tmp / "dicts" / "jp_b"
+        sub1.mkdir(parents=True)
+        sub2.mkdir(parents=True)
+
+        build_mdx_v2(sub1 / "dict_a.mdx", [("中国", "<div>ちゅうごく【中国】 China</div>")], title="词典A")
+        build_mdx_v2(sub2 / "dict_b.MDX", [("人", "<div>じん【人】 suffix (-ian)</div>")], title="词典B")
+        # Include one corrupt .mdx to ensure scanning continues cleanly
+        (sub2 / "broken.mdx").write_bytes(b"not-a-valid-mdx")
+
+        db = DictionaryDatabase(self.tmp / "scan.db")
+        try:
+            mounted, errors = db.scan_mdx_directory(self.tmp / "dicts", recursive=True)
+            self.assertEqual(len(mounted), 2)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual({d.title for d in mounted}, {"词典A", "词典B"})
+
+            # Re-scanning the same directory does NOT duplicate rows
+            mounted2, errors2 = db.scan_mdx_directory(self.tmp / "dicts", recursive=True)
+            self.assertEqual(len(mounted2), 2)
+            self.assertEqual(len(errors2), 1)
+            self.assertEqual(len(db.list_dictionaries()), 2)
+
+            # Still 0 terms copied into SQLite
+            with db._lock:
+                self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM terms").fetchone()[0], 0)
+
+            # Cross-MDX compound decomposition across both scanned dictionaries!
+            engine = YomitanLookupEngine(db)
+            res = engine.lookup("中国人")
+            self.assertTrue(res.is_compound_fallback)
+            self.assertEqual(res.suggested_reading, "ちゅうごくじん")
+        finally:
+            db.close()
+
     def test_missing_mdx_raises(self) -> None:
         with self.assertRaises(MDXError):
             MDXReader(self.tmp / "nonexistent.mdx")
