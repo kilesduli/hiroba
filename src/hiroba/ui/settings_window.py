@@ -787,7 +787,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         # OCR Group
         self.ocr_group = Adw.PreferencesGroup(
             title="截图 OCR 设置",
-            description="拖动左侧 ⋮⋮ 调整优先级，按从上到下顺序尝试已启用且可用的引擎",
+            description="拖动重新排列顺序，按从上到下依次尝试已启用且可用的引擎",
         )
 
         self.ocr_attach_row = Adw.SwitchRow(
@@ -813,12 +813,12 @@ class SettingsWindow(Adw.PreferencesWindow):
         # Audio Group (same drag-priority + enable/disable logic as OCR)
         self.audio_group = Adw.PreferencesGroup(
             title="日语发音音频",
-            description="拖动左侧 ⋮⋮ 调整获取顺序，按从上到下依次尝试已启用的音源",
+            description="拖动重新排列顺序，按从上到下依次尝试已启用的音源",
         )
 
         self.audio_auto_play_row = Adw.SwitchRow(
-            title="自动请求音频后自动播放",
-            subtitle="仅在填入结果自动获取音频时生效；手动点击播放按钮始终自动播放",
+            title="查词 / AI 后自动请求音频并播放",
+            subtitle="在查词和 AI 查词点击后，自动按顺序请求音源，以命中的填入主界面音频来源并自动播放",
         )
         self.audio_auto_play_row.set_active(bool(self.config.audio_auto_play_on_fetch))
         self.audio_group.add(self.audio_auto_play_row)

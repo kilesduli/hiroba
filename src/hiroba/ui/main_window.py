@@ -1292,6 +1292,12 @@ class MainWindow(Adw.ApplicationWindow):
                 elif has_compounds:
                     self._apply_compound_fill(result, include_reading=False)
 
+        # After clicking 查词, automatically request audio in priority order
+        self._maybe_auto_fetch_audio(
+            reading_override=result.suggested_reading or None,
+            reset_source_order=True,
+        )
+
     def _make_entry_row(self, entry: TermEntry) -> Gtk.Widget:
         row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         row.add_css_class("lookup-entry-row")
@@ -1427,7 +1433,10 @@ class MainWindow(Adw.ApplicationWindow):
             self.hint_entry.set_text(result.notes.strip())
 
         self.show_toast("AI 分析完成")
-        self._maybe_auto_fetch_audio()
+        self._maybe_auto_fetch_audio(
+            reading_override=result.reading.strip() or None,
+            reset_source_order=True,
+        )
 
     def apply_ocr_result(self, result: OCRResult) -> None:
         """Populate expression/sentence and picture preview from an OCRResult."""
@@ -1544,8 +1553,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services.run_async(_work, _ok, _err)
 
-    def _maybe_auto_fetch_audio(self) -> None:
-        """Automatically request audio in background after filling a result."""
+    def _maybe_auto_fetch_audio(
+        self,
+        reading_override: str | None = None,
+        reset_source_order: bool = False,
+    ) -> None:
+        """Automatically request audio in background following configured source order."""
         if (self.config.audio_source or "auto") == "none":
             return
         if (self.config.audio_source or "auto") == "auto" and not getattr(
@@ -1557,26 +1570,32 @@ class MainWindow(Adw.ApplicationWindow):
         if self._current_audio_source == "local" and self._audio_path:
             return
         expr = self.expression_entry.get_text().strip()
-        reading = self.reading_entry.get_text().strip()
+        reading = (reading_override or self.reading_entry.get_text()).strip()
         if not expr and not reading:
             return
+        if reset_source_order:
+            self._audio_source_overridden = False
         req_source = (
             self._current_audio_source
             if self._audio_source_overridden
             else (self.config.audio_source or "auto")
         )
         key = (expr, reading, req_source)
-        if self._audio_path and self._last_audio_key == key:
+        if self._audio_path and self._last_audio_key in {
+            key,
+            (expr, reading, self._current_audio_source),
+        }:
             return
-        self.trigger_fetch_audio(auto_triggered=True)
+        self.trigger_fetch_audio(auto_triggered=True, reading_override=reading)
 
     def trigger_fetch_audio(
         self,
         auto_triggered: bool = False,
         source_override: str | None = None,
+        reading_override: str | None = None,
     ) -> None:
         expr = self.expression_entry.get_text().strip()
-        reading = self.reading_entry.get_text().strip()
+        reading = (reading_override if reading_override is not None else self.reading_entry.get_text()).strip()
         if not expr and not reading:
             if not auto_triggered:
                 self.show_toast("请先输入单词或读音")
