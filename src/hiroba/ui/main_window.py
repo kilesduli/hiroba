@@ -104,6 +104,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Active media & Lapis metadata state
         self._audio_path: str | None = None
+        self._audio_attached_source: str | None = None
+        self._audio_attached_expr: str = ""
+        self._audio_attached_reading: str = ""
         self._recorded_audio_path: str | None = None
         self._last_audio_key: tuple[str, str, str] | None = None
         self._current_audio_source: str = self._default_concrete_audio_source()
@@ -874,6 +877,9 @@ class MainWindow(Adw.ApplicationWindow):
     def set_audio_attachment(self, path: str | Path | None) -> None:
         if path is None:
             self._audio_path = None
+            self._audio_attached_source = None
+            self._audio_attached_expr = ""
+            self._audio_attached_reading = ""
             self._last_audio_key = None
             self.audio_badge_box.set_visible(False)
             return
@@ -882,6 +888,24 @@ class MainWindow(Adw.ApplicationWindow):
         self.audio_badge_label.set_text("♪ 已就绪")
         self.audio_badge_box.set_tooltip_text(p.name)
         self.audio_badge_box.set_visible(True)
+
+    def _attached_audio_matches(self, expr: str, reading: str, target_source: str) -> bool:
+        """Return True if the currently attached audio was already fetched for this card & source."""
+        if not self._audio_path or not self._audio_attached_source:
+            return False
+        if not Path(self._audio_path).is_file():
+            return False
+        source_ok = (
+            self._audio_attached_source == target_source
+            or (target_source == "auto" and self._audio_attached_source == self._current_audio_source)
+        )
+        if not source_ok:
+            return False
+        if self._audio_attached_expr != expr:
+            return False
+        if reading and self._audio_attached_reading and reading != self._audio_attached_reading:
+            return False
+        return True
 
     def _get_enabled_audio_sources(self) -> list[tuple[str, str, str]]:
         """Return enabled concrete audio sources in the user's configured priority order."""
@@ -1030,12 +1054,14 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self._current_audio_source = source_id
         self._audio_source_overridden = True
-        self._last_audio_key = None
         self._sync_audio_source_button()
-        if (
-            fetch_and_play
-            and (self.expression_entry.get_text().strip() or self.reading_entry.get_text().strip())
-        ):
+        expr = self.expression_entry.get_text().strip()
+        reading = self.reading_entry.get_text().strip()
+        if fetch_and_play and (expr or reading):
+            if self._attached_audio_matches(expr, reading, source_id):
+                self.trigger_play_audio()
+                return
+            self._last_audio_key = None
             self.trigger_fetch_audio(auto_triggered=False, source_override=source_id)
 
     def set_picture_attachment(self, path: str | Path | None, detail: str = "") -> None:
@@ -1580,11 +1606,7 @@ class MainWindow(Adw.ApplicationWindow):
             if self._audio_source_overridden
             else (self.config.audio_source or "auto")
         )
-        key = (expr, reading, req_source)
-        if self._audio_path and self._last_audio_key in {
-            key,
-            (expr, reading, self._current_audio_source),
-        }:
+        if self._attached_audio_matches(expr, reading, req_source):
             return
         self.trigger_fetch_audio(auto_triggered=True, reading_override=reading)
 
@@ -1625,16 +1647,15 @@ class MainWindow(Adw.ApplicationWindow):
                 # Manual click when settings disabled auto-fetch still uses the currently shown source
                 req_source = self._current_audio_source
 
-        key = (expr, reading, req_source)
-        # On manual click, if this exact audio is already attached, replay immediately!
-        if (
-            not auto_triggered
-            and source_override is None
-            and self._audio_path
-            and self._last_audio_key in {key, (expr, reading, self._current_audio_source)}
-            and Path(self._audio_path).is_file()
-        ):
-            self.trigger_play_audio()
+        # If the currently attached audio already came from this source for this word, play directly!
+        effective_target = (
+            source_override
+            if source_override is not None
+            else (self._current_audio_source if not auto_triggered else req_source)
+        )
+        if self._attached_audio_matches(expr, reading, effective_target):
+            if not auto_triggered:
+                self.trigger_play_audio()
             return
 
         if not auto_triggered:
@@ -1660,6 +1681,9 @@ class MainWindow(Adw.ApplicationWindow):
             if actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
                 self._current_audio_source = actual_source
                 self._sync_audio_source_button()
+            self._audio_attached_source = self._current_audio_source
+            self._audio_attached_expr = expr
+            self._audio_attached_reading = reading
             self._last_audio_key = (expr, reading, self._current_audio_source)
             self.set_audio_attachment(path)
             if not auto_triggered:

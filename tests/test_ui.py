@@ -416,24 +416,31 @@ class TestHirobaUI(unittest.TestCase):
         self.assertEqual(self.window.audio_source_btn.get_label(), "TTS")
         self.assertEqual(len(self.audio.played), 0)
 
-        # Manual click on fetch_audio_btn plays audio automatically!
+        # Manual click on fetch_audio_btn plays the already-fetched audio directly WITHOUT re-fetching!
+        fetches_before = len(self.audio.requested_sources)
         self.window.trigger_fetch_audio(auto_triggered=False)
+        self.assertEqual(len(self.audio.requested_sources), fetches_before)
         self.assertEqual(len(self.audio.played), 1)
 
-        # Switching audio source via inline selector switches current card's source
-        # without clobbering config.audio_source ("auto"), and immediately fetches + plays!
+        # Selecting the SAME source ("google_tts") again also plays directly WITHOUT re-fetching!
+        self.window.set_audio_source("google_tts")
+        self.assertEqual(len(self.audio.requested_sources), fetches_before)
+        self.assertEqual(len(self.audio.played), 2)
+
+        # Switching audio source to a DIFFERENT source ("jpod101") fetches from jpod101 and plays!
         self.window.set_audio_source("jpod101")
         self.assertEqual(self.config.audio_source, "auto")
         self.assertEqual(self.window._current_audio_source, "jpod101")
         self.assertEqual(self.window.audio_source_btn.get_label(), "JPod")
+        self.assertEqual(len(self.audio.requested_sources), fetches_before + 1)
         self.assertEqual(self.audio.requested_sources[-1], "jpod101")
-        self.assertEqual(len(self.audio.played), 2)
+        self.assertEqual(len(self.audio.played), 3)
 
         # When audio_auto_play_on_fetch=True, auto-fetch on fill plays automatically too!
         self.config.audio_auto_play_on_fetch = True
         self.window.set_audio_attachment(None)
         self.window.trigger_llm_analyze()
-        self.assertEqual(len(self.audio.played), 3)
+        self.assertEqual(len(self.audio.played), 4)
 
         # Microphone recording toggle start/stop -> audio source button switches to "本地"
         self.window.record_audio_btn.set_active(True)
@@ -445,7 +452,7 @@ class TestHirobaUI(unittest.TestCase):
         self.assertTrue(str(self.window._audio_path).endswith("recorded.wav"))
         # Clicking fetch_audio_btn while in "本地" mode plays the local recording directly!
         self.window.trigger_fetch_audio(auto_triggered=False)
-        self.assertEqual(len(self.audio.played), 4)
+        self.assertEqual(len(self.audio.played), 5)
 
         # Add to Anki
         self.window.allow_dup_check.set_active(True)
