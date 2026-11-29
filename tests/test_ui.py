@@ -136,11 +136,32 @@ class MockAudioService:
     def __init__(self, tmp_dir: Path) -> None:
         self.tmp_dir = tmp_dir
         self.played: list[str] = []
+        self.requested_sources: list[str] = []
+        self.auto_resolved_source: str = "google_tts"
 
-    def fetch_audio(self, expression: str, reading: str = "", output_dir: Path | None = None) -> Path:
-        out = self.tmp_dir / f"{expression}.mp3"
+    def fetch_audio(
+        self,
+        expression: str,
+        reading: str = "",
+        output_dir: Path | None = None,
+        source: str | None = None,
+    ) -> Path:
+        path, _src = self.fetch_audio_with_source(expression, reading=reading, output_dir=output_dir, source=source)
+        return path
+
+    def fetch_audio_with_source(
+        self,
+        expression: str,
+        reading: str = "",
+        output_dir: Path | None = None,
+        source: str | None = None,
+    ) -> tuple[Path, str]:
+        req = source or "auto"
+        self.requested_sources.append(req)
+        actual = self.auto_resolved_source if req == "auto" else req
+        out = self.tmp_dir / f"{expression}_{actual}.mp3"
         out.write_bytes(b"ID3fake")
-        return out
+        return out, actual
 
     def play_audio(self, path: Path | str) -> None:
         self.played.append(str(path))
@@ -380,22 +401,27 @@ class TestHirobaUI(unittest.TestCase):
         self.assertTrue(self.window.dup_badge.get_visible())
 
         # LLM analysis populates reading, furigana, definition, sentence furigana, hint
-        # AND auto-fetches audio silently (audio_auto_play_on_fetch defaults to False)
+        # AND auto-fetches audio silently (audio_auto_play_on_fetch defaults to False).
+        # Auto cascade resolves to google_tts -> inline button shows "TTS" (no "自动" or "禁用").
         self.window.trigger_llm_analyze()
         self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
         self.assertIn("中国人，中国籍人士", _get_text(self.window.main_def_view))
         self.assertIn("例句翻译：我是中国人。", _get_text(self.window.main_def_view))
         self.assertIsNotNone(self.window._audio_path)
+        self.assertEqual(self.window.audio_source_btn.get_label(), "TTS")
         self.assertEqual(len(self.audio.played), 0)
 
         # Manual click on fetch_audio_btn plays audio automatically!
         self.window.trigger_fetch_audio(auto_triggered=False)
         self.assertEqual(len(self.audio.played), 1)
 
-        # Switching audio source via inline selector switches source AND immediately fetches + plays!
-        self.window.set_audio_source("google_tts")
-        self.assertEqual(self.config.audio_source, "google_tts")
-        self.assertEqual(self.window.audio_source_btn.get_label(), "TTS")
+        # Switching audio source via inline selector switches current card's source
+        # without clobbering config.audio_source ("auto"), and immediately fetches + plays!
+        self.window.set_audio_source("jpod101")
+        self.assertEqual(self.config.audio_source, "auto")
+        self.assertEqual(self.window._current_audio_source, "jpod101")
+        self.assertEqual(self.window.audio_source_btn.get_label(), "JPod")
+        self.assertEqual(self.audio.requested_sources[-1], "jpod101")
         self.assertEqual(len(self.audio.played), 2)
 
         # When audio_auto_play_on_fetch=True, auto-fetch on fill plays automatically too!

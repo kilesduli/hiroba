@@ -41,12 +41,11 @@ CARD_TYPE_ITEMS: list[tuple[CardType, str, str]] = [
 ]
 
 QUICK_AUDIO_SOURCES: list[tuple[str, str, str]] = [
-    ("auto", "自动", "自动回退 (JPod101 → VOICEVOX → Google TTS)"),
     ("jpod101", "JPod", "JapanesePod101 真人日语发音"),
     ("voicevox", "VVX", "VOICEVOX 本地语音合成"),
     ("google_tts", "TTS", "Google Translate 日语 TTS"),
-    ("none", "禁用", "禁用自动获取音频"),
 ]
+_CONCRETE_AUDIO_SOURCE_IDS = frozenset(s[0] for s in QUICK_AUDIO_SOURCES)
 
 
 def load_css() -> None:
@@ -106,6 +105,12 @@ class MainWindow(Adw.ApplicationWindow):
         # Active media & Lapis metadata state
         self._audio_path: str | None = None
         self._last_audio_key: tuple[str, str, str] | None = None
+        self._current_audio_source: str = (
+            self.config.audio_source
+            if self.config.audio_source in _CONCRETE_AUDIO_SOURCE_IDS
+            else "jpod101"
+        )
+        self._audio_source_overridden: bool = False
         self._recording_session: Any | None = None
         self._picture_path: str | None = None
         self._pitch_position_html: str = ""
@@ -892,7 +897,7 @@ class MainWindow(Adw.ApplicationWindow):
             lbl.set_xalign(0.0)
             lbl.set_hexpand(True)
             check = Gtk.Image.new_from_icon_name("object-select-symbolic")
-            check.set_visible(src_id == self.config.audio_source)
+            check.set_visible(src_id == self._current_audio_source)
             self._audio_source_checks[src_id] = check
             row.append(lbl)
             row.append(check)
@@ -907,9 +912,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.audio_source_btn.set_popover(popover)
         self._sync_audio_source_button()
 
+    def _default_concrete_audio_source(self) -> str:
+        cfg_src = (self.config.audio_source or "auto").strip().lower()
+        return cfg_src if cfg_src in _CONCRETE_AUDIO_SOURCE_IDS else "jpod101"
+
     def _sync_audio_source_button(self) -> None:
-        cur = self.config.audio_source or "auto"
-        short_lbl = "自动"
+        cur = (
+            self._current_audio_source
+            if self._current_audio_source in _CONCRETE_AUDIO_SOURCE_IDS
+            else self._default_concrete_audio_source()
+        )
+        short_lbl = "JPod"
         full_desc = "选择音频来源"
         for src_id, short, desc in QUICK_AUDIO_SOURCES:
             if src_id == cur:
@@ -919,28 +932,21 @@ class MainWindow(Adw.ApplicationWindow):
             if chk is not None:
                 chk.set_visible(src_id == cur)
         self.audio_source_btn.set_label(short_lbl)
-        self.audio_source_btn.set_tooltip_text(f"音频来源：{full_desc}（点击切换）")
+        self.audio_source_btn.set_tooltip_text(f"当前音频来源：{full_desc}（点击切换其他音源）")
 
     def set_audio_source(self, source_id: str, fetch_and_play: bool = True) -> None:
-        """Switch active audio source from main window and optionally fetch + play immediately."""
-        valid = {s[0] for s in QUICK_AUDIO_SOURCES}
-        if source_id not in valid:
+        """Switch concrete audio source for the current card and optionally fetch + play immediately."""
+        if source_id not in _CONCRETE_AUDIO_SOURCE_IDS:
             return
-        self.config.audio_source = source_id
-        if self.services.audio is not None and hasattr(self.services.audio, "config"):
-            self.services.audio.config.audio_source = source_id
+        self._current_audio_source = source_id
+        self._audio_source_overridden = True
         self._last_audio_key = None
         self._sync_audio_source_button()
-        try:
-            self.config.save()
-        except Exception:
-            pass
         if (
             fetch_and_play
-            and source_id != "none"
             and (self.expression_entry.get_text().strip() or self.reading_entry.get_text().strip())
         ):
-            self.trigger_fetch_audio(auto_triggered=False)
+            self.trigger_fetch_audio(auto_triggered=False, source_override=source_id)
 
     def set_picture_attachment(self, path: str | Path | None, detail: str = "") -> None:
         if path is None:
@@ -1028,6 +1034,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.dup_badge.set_visible(False)
         self.lookup_revealer.set_reveal_child(False)
         self.set_audio_attachment(None)
+        self._audio_source_overridden = False
+        self._current_audio_source = self._default_concrete_audio_source()
+        self._sync_audio_source_button()
         self.set_picture_attachment(None)
         self.status_label.set_text("已清空")
         self.focus_expression()
@@ -1454,12 +1463,21 @@ class MainWindow(Adw.ApplicationWindow):
         reading = self.reading_entry.get_text().strip()
         if not expr and not reading:
             return
-        key = (expr, reading, self.config.audio_source or "auto")
+        req_source = (
+            self._current_audio_source
+            if self._audio_source_overridden
+            else (self.config.audio_source or "auto")
+        )
+        key = (expr, reading, req_source)
         if self._audio_path and self._last_audio_key == key:
             return
         self.trigger_fetch_audio(auto_triggered=True)
 
-    def trigger_fetch_audio(self, auto_triggered: bool = False) -> None:
+    def trigger_fetch_audio(
+        self,
+        auto_triggered: bool = False,
+        source_override: str | None = None,
+    ) -> None:
         expr = self.expression_entry.get_text().strip()
         reading = self.reading_entry.get_text().strip()
         if not expr and not reading:
@@ -1471,30 +1489,55 @@ class MainWindow(Adw.ApplicationWindow):
             if not auto_triggered:
                 self.show_toast("音频服务未就绪")
             return
-        source = self.config.audio_source or "auto"
-        if source == "none":
-            if not auto_triggered:
-                self.show_toast("音频来源当前为「禁用」，请先切换音源")
-            return
 
-        key = (expr, reading, source)
-        # On manual click, if this exact (expr, reading, source) audio is already attached, replay immediately!
-        if not auto_triggered and self._audio_path and self._last_audio_key == key and Path(self._audio_path).is_file():
+        if source_override is not None:
+            req_source = source_override
+        elif self._audio_source_overridden:
+            req_source = self._current_audio_source
+        else:
+            req_source = (self.config.audio_source or "auto").strip().lower()
+            if req_source == "none":
+                if auto_triggered:
+                    return
+                # Manual click when settings disabled auto-fetch still uses the currently shown source
+                req_source = self._current_audio_source
+
+        key = (expr, reading, req_source)
+        # On manual click, if this exact audio is already attached, replay immediately!
+        if (
+            not auto_triggered
+            and source_override is None
+            and self._audio_path
+            and self._last_audio_key in {key, (expr, reading, self._current_audio_source)}
+            and Path(self._audio_path).is_file()
+        ):
             self.trigger_play_audio()
             return
 
         if not auto_triggered:
             self._set_busy(True, "正在获取音频...")
 
-        def _work() -> Path:
-            if hasattr(audio, "config") and audio.config is not None:
-                audio.config.audio_source = source
-            return audio.fetch_audio(expr or reading, reading=reading)
+        def _work() -> tuple[Path, str]:
+            if hasattr(audio, "fetch_audio_with_source"):
+                return audio.fetch_audio_with_source(
+                    expr or reading,
+                    reading=reading,
+                    source=req_source,
+                )
+            p = audio.fetch_audio(expr or reading, reading=reading)
+            actual = getattr(audio, "last_fetched_source", None) or (
+                req_source if req_source in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
+            )
+            return p, actual
 
-        def _ok(path: Path) -> None:
+        def _ok(res: tuple[Path, str]) -> None:
+            path, actual_source = res
             if not auto_triggered:
                 self._set_busy(False)
-            self._last_audio_key = key
+            if actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
+                self._current_audio_source = actual_source
+                self._sync_audio_source_button()
+            self._last_audio_key = (expr, reading, self._current_audio_source)
             self.set_audio_attachment(path)
             if not auto_triggered:
                 self.trigger_play_audio()
@@ -1669,6 +1712,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_selected_deck(self.config.default_deck)
         self.tags_entry.set_text(" ".join(self.config.default_tags or ["hiroba"]))
         self.picture_attach_check.set_active(bool(self.config.ocr_attach_screenshot))
+        if not self._audio_source_overridden:
+            self._current_audio_source = self._default_concrete_audio_source()
         self._sync_audio_source_button()
         self.reload_shortcuts()
         if self.services.on_config_changed is not None:

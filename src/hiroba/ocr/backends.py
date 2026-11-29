@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from PIL import Image, ImageOps
 
 from hiroba.config import AppConfig
 from hiroba.llm import LLMClient
@@ -15,6 +19,18 @@ from hiroba.models import OCRResult
 
 _MANGA_OCR_INSTANCE: Any = None
 _RAPID_OCR_INSTANCE: Any = None
+
+_CJK_INTER_SPACE_RE = re.compile(
+    r"(?<=[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef])[ \t]+"
+    r"(?=[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef])"
+)
+
+_LANG_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
+    "jpn": ("jpn", "script/Japanese"),
+    "jpn_vert": ("jpn_vert", "script/Japanese_vert"),
+    "script/Japanese": ("script/Japanese", "jpn"),
+    "script/Japanese_vert": ("script/Japanese_vert", "jpn_vert"),
+}
 
 
 def _is_local_url(url: str) -> bool:
@@ -116,15 +132,15 @@ def detect_available_backends(config: AppConfig) -> list[dict[str, Any]]:
     if tesseract_bin:
         langs = _get_tesseract_langs()
         lang_list = ", ".join(langs) if langs else "none detected"
-        has_jpn = "jpn" in langs
+        has_jpn = any(code in langs for code in ("jpn", "script/Japanese"))
         if has_jpn:
             tess_detail = f"Installed ({tesseract_bin}); languages: {lang_list}"
         else:
             tess_detail = (
                 f"Installed ({tesseract_bin}); languages: {lang_list}. "
-                "Missing Japanese tessdata (jpn) — install with: "
+                "Missing Japanese tessdata (jpn / script/Japanese) — install with: "
                 "sudo dnf install tesseract-langpack-jpn tesseract-langpack-jpn_vert "
-                "(or sudo apt install tesseract-ocr-jpn)"
+                "(or tesseract-script-japanese)"
             )
         tess_available = True
     else:
@@ -226,19 +242,87 @@ def _run_vision_llm(image_path: Path, config: AppConfig) -> OCRResult:
     return OCRResult(text=text.strip(), image_path=str(image_path), backend="vision_llm")
 
 
-def _select_tesseract_lang(requested: str, installed: list[str]) -> str:
-    """Filter requested ``lang+lang`` spec to languages actually installed in Tesseract."""
+def _select_tesseract_lang(
+    requested: str,
+    installed: list[str],
+    *,
+    is_vertical: bool = False,
+) -> str:
+    """Resolve requested ``lang+lang`` spec against installed Tesseract languages.
+
+    Automatically maps ``jpn`` <-> ``script/Japanese`` and ``jpn_vert`` <->
+    ``script/Japanese_vert``, and picks horizontal vs vertical Japanese models
+    according to image aspect ratio so they do not conflict.
+    """
     req_parts = [part.strip() for part in requested.split("+") if part.strip()]
     if not installed:
         return "+".join(req_parts) if req_parts else "eng"
 
     installed_set = set(installed)
-    matched = [lang for lang in req_parts if lang in installed_set]
+    matched: list[str] = []
+    for lang in req_parts:
+        candidates = _LANG_FALLBACK_ALIASES.get(lang, (lang,))
+        for cand in candidates:
+            if cand in installed_set:
+                if cand not in matched:
+                    matched.append(cand)
+                break
+
     if matched:
+        vert_models = {"jpn_vert", "script/Japanese_vert"}
+        horiz_models = {"jpn", "script/Japanese"}
+        has_horiz = any(m in horiz_models for m in matched)
+        has_vert = any(m in vert_models for m in matched)
+
+        if is_vertical and has_vert:
+            # Prefer vertical Japanese model for tall vertical text blocks
+            matched = [m for m in matched if m not in horiz_models]
+        elif not is_vertical and has_horiz:
+            # Avoid mixing vertical model into horizontal text (reduces accuracy)
+            matched = [m for m in matched if m not in vert_models]
+
         return "+".join(matched)
-    if "eng" in installed_set:
-        return "eng"
+
+    for fallback in ("jpn", "script/Japanese", "eng"):
+        if fallback in installed_set:
+            return fallback
     return installed[0]
+
+
+def _clean_japanese_ocr_text(text: str) -> str:
+    """Strip spurious spaces Tesseract inserts between adjacent CJK/kana characters."""
+    lines: list[str] = []
+    for raw_line in text.splitlines():
+        cleaned = _CJK_INTER_SPACE_RE.sub("", raw_line.strip())
+        if cleaned:
+            lines.append(cleaned)
+    return "\n".join(lines).strip()
+
+
+def _prepare_tesseract_image(image_path: Path) -> tuple[Path, bool, Path | None]:
+    """Inspect orientation and upscale small crops for sharper Tesseract recognition.
+
+    Returns ``(effective_path, is_vertical, temp_path_to_cleanup)``.
+    """
+    try:
+        with Image.open(image_path) as img:
+            w, h = img.size
+            is_vertical = h > max(w, 1) * 1.5 and w < 260
+            # Small cropped words/lines benefit strongly from 2x-3x upscaling + quiet border
+            if min(w, h) < 160 or max(w, h) < 360:
+                scale = 3 if min(w, h) < 80 else 2
+                resized = img.convert("RGB").resize(
+                    (w * scale, h * scale),
+                    Image.Resampling.LANCZOS,
+                )
+                padded = ImageOps.expand(resized, border=20, fill=(255, 255, 255))
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                padded.save(tmp_path, format="PNG")
+                return tmp_path, is_vertical, tmp_path
+            return image_path, is_vertical, None
+    except Exception:
+        return image_path, False, None
 
 
 def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
@@ -252,41 +336,55 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
         )
 
     installed_langs = _get_tesseract_langs()
-    effective_lang = _select_tesseract_lang(config.ocr_tesseract_lang, installed_langs)
+    eff_img, is_vertical, tmp_path = _prepare_tesseract_image(image_path)
+    effective_lang = _select_tesseract_lang(
+        config.ocr_tesseract_lang,
+        installed_langs,
+        is_vertical=is_vertical,
+    )
 
-    cmd = [tesseract, str(image_path), "stdout", "-l", effective_lang]
+    psm = "5" if is_vertical else "6"
+    cmd = [tesseract, str(eff_img), "stdout", "-l", effective_lang, "--psm", psm]
     try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return OCRResult(
-            text="",
-            image_path=str(image_path),
-            backend="tesseract",
-            error=f"Tesseract execution failed: {exc}",
-        )
-
-    if res.returncode != 0:
-        err_msg = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
-        if "jpn" not in installed_langs:
-            err_msg += (
-                " (Hint: install Japanese tessdata with "
-                "`sudo dnf install tesseract-langpack-jpn tesseract-langpack-jpn_vert`)"
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
             )
-        return OCRResult(
-            text="",
-            image_path=str(image_path),
-            backend="tesseract",
-            error=err_msg,
-        )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return OCRResult(
+                text="",
+                image_path=str(image_path),
+                backend="tesseract",
+                error=f"Tesseract execution failed: {exc}",
+            )
 
-    text = (res.stdout or "").strip()
-    return OCRResult(text=text, image_path=str(image_path), backend="tesseract")
+        if res.returncode != 0:
+            err_msg = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+            has_jpn = any(code in installed_langs for code in ("jpn", "script/Japanese"))
+            if not has_jpn:
+                err_msg += (
+                    " (Hint: install Japanese tessdata with "
+                    "`sudo dnf install tesseract-langpack-jpn tesseract-langpack-jpn_vert`)"
+                )
+            return OCRResult(
+                text="",
+                image_path=str(image_path),
+                backend="tesseract",
+                error=err_msg,
+            )
+
+        text = _clean_japanese_ocr_text(res.stdout or "")
+        return OCRResult(text=text, image_path=str(image_path), backend="tesseract")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def run_ocr(

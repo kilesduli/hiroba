@@ -95,6 +95,7 @@ class AudioService:
     def __init__(self, config: AppConfig, timeout: float = 12.0) -> None:
         self.config = config
         self.timeout = timeout
+        self.last_fetched_source: str | None = None
 
     def _get_audio_dir(self, output_dir: Path | None) -> Path:
         target_dir = Path(output_dir) if output_dir is not None else (get_cache_dir() / "audio")
@@ -212,20 +213,21 @@ class AudioService:
         out_path.write_bytes(resp.content)
         return out_path
 
-    def fetch_audio(
+    def fetch_audio_with_source(
         self,
         expression: str,
         reading: str = "",
         output_dir: Path | None = None,
-    ) -> Path:
-        """Fetch pronunciation audio using the configured source or ``auto`` cascade."""
+        source: str | None = None,
+    ) -> tuple[Path, str]:
+        """Fetch pronunciation audio and return ``(path, actual_source_id)``."""
         expr = expression.strip()
         read = reading.strip()
         if not expr and not read:
             raise AudioError("Cannot fetch audio for an empty expression.")
 
-        source = (self.config.audio_source or "auto").strip().lower()
-        if source == "none":
+        chosen = (source if source is not None else (self.config.audio_source or "auto")).strip().lower()
+        if chosen == "none":
             raise AudioError("Audio fetching is disabled (audio_source='none').")
 
         target_dir = self._get_audio_dir(output_dir)
@@ -236,21 +238,39 @@ class AudioService:
             "google_tts": self._fetch_google_tts,
         }
 
-        if source == "auto":
+        if chosen == "auto":
             order = ["jpod101", "voicevox", "google_tts"]
-        elif source in fetchers:
-            order = [source]
+        elif chosen in fetchers:
+            order = [chosen]
         else:
-            raise AudioError(f"Unknown audio source: {source!r}")
+            raise AudioError(f"Unknown audio source: {chosen!r}")
 
         errors: list[str] = []
         for name in order:
             try:
-                return fetchers[name](expr, read, target_dir)
+                path = fetchers[name](expr, read, target_dir)
+                self.last_fetched_source = name
+                return path, name
             except AudioError as exc:
                 errors.append(f"{name}: {exc}")
 
         raise AudioError("All audio sources failed: " + "; ".join(errors))
+
+    def fetch_audio(
+        self,
+        expression: str,
+        reading: str = "",
+        output_dir: Path | None = None,
+        source: str | None = None,
+    ) -> Path:
+        """Fetch pronunciation audio using the configured source or ``auto`` cascade."""
+        path, _actual = self.fetch_audio_with_source(
+            expression,
+            reading=reading,
+            output_dir=output_dir,
+            source=source,
+        )
+        return path
 
     def play_audio(self, path: Path | str) -> None:
         """Start non-blocking audio playback via mpv, pw-play, paplay, or ffplay."""
