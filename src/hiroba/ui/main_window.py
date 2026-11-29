@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+logger = logging.getLogger(__name__)
 
 from hiroba.models import (
     CapturePayload,
@@ -1618,6 +1621,8 @@ class MainWindow(Adw.ApplicationWindow):
     ) -> None:
         expr = self.expression_entry.get_text().strip()
         reading = (reading_override if reading_override is not None else self.reading_entry.get_text()).strip()
+        if not reading and expr and self._last_lookup is not None and self._last_lookup.query == expr:
+            reading = (self._last_lookup.suggested_reading or "").strip()
         if not expr and not reading:
             if not auto_triggered:
                 self.show_toast("请先输入单词或读音")
@@ -1655,27 +1660,44 @@ class MainWindow(Adw.ApplicationWindow):
         )
         if self._attached_audio_matches(expr, reading, effective_target):
             if not auto_triggered:
+                logger.info(
+                    "[音频] 复用已拉取音频 (%s): %s -> 直接播放",
+                    self._audio_attached_source,
+                    Path(self._audio_path).name if self._audio_path else "",
+                )
                 self.trigger_play_audio()
             return
 
         if not auto_triggered:
             self._set_busy(True, "正在获取音频...")
 
-        def _work() -> tuple[Path, str]:
+        def _work() -> tuple[Path, str, str]:
+            eff_reading = reading
+            # JPod101 requires kana reading; if user hasn't filled reading yet, resolve via local dictionary
+            if not eff_reading and expr and self.services.lookup_engine is not None:
+                try:
+                    lres = self.services.lookup_engine.lookup(expr)
+                    if lres.suggested_reading:
+                        eff_reading = lres.suggested_reading.strip()
+                        logger.info("[音频] 自动补全读音用于拉取音频: %r -> %r", expr, eff_reading)
+                except Exception:
+                    pass
+
             if hasattr(audio, "fetch_audio_with_source"):
-                return audio.fetch_audio_with_source(
-                    expr or reading,
-                    reading=reading,
+                p, actual = audio.fetch_audio_with_source(
+                    expr or eff_reading,
+                    reading=eff_reading,
                     source=req_source,
                 )
-            p = audio.fetch_audio(expr or reading, reading=reading)
+                return p, actual, eff_reading
+            p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
             actual = getattr(audio, "last_fetched_source", None) or (
                 req_source if req_source in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
             )
-            return p, actual
+            return p, actual, eff_reading
 
-        def _ok(res: tuple[Path, str]) -> None:
-            path, actual_source = res
+        def _ok(res: tuple[Path, str, str]) -> None:
+            path, actual_source, eff_reading = res
             if not auto_triggered:
                 self._set_busy(False)
             if actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
@@ -1683,8 +1705,8 @@ class MainWindow(Adw.ApplicationWindow):
                 self._sync_audio_source_button()
             self._audio_attached_source = self._current_audio_source
             self._audio_attached_expr = expr
-            self._audio_attached_reading = reading
-            self._last_audio_key = (expr, reading, self._current_audio_source)
+            self._audio_attached_reading = eff_reading
+            self._last_audio_key = (expr, eff_reading, self._current_audio_source)
             self.set_audio_attachment(path)
             if not auto_triggered:
                 self.trigger_play_audio()
