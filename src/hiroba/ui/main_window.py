@@ -100,6 +100,8 @@ class MainWindow(Adw.ApplicationWindow):
         # Internal state
         self._furigana_manual = False
         self._updating_furigana = False
+        self._reading_auto_filled = False
+        self._updating_reading = False
         self._dup_timeout_id: int | None = None
         self._anki_connected = False
         self._anki_version: int | None = None
@@ -798,7 +800,17 @@ class MainWindow(Adw.ApplicationWindow):
         self._schedule_duplicate_check()
 
     def _on_reading_changed(self, _entry: Gtk.Entry) -> None:
+        if not self._updating_reading:
+            self._reading_auto_filled = False
         self._sync_auto_furigana()
+
+    def _set_reading_programmatic(self, value: str, auto: bool = True) -> None:
+        self._updating_reading = True
+        try:
+            self.reading_entry.set_text(value)
+        finally:
+            self._updating_reading = False
+        self._reading_auto_filled = auto
 
     def _on_furigana_changed(self, _entry: Gtk.Entry) -> None:
         if self._updating_furigana:
@@ -1309,17 +1321,31 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.lookup_revealer.set_reveal_child(True)
 
-        # Auto-fill empty reading / definition if requested
-        if auto_fill_if_empty:
-            if not self.reading_entry.get_text().strip() and result.suggested_reading:
-                self.reading_entry.set_text(result.suggested_reading)
-                if result.suggested_furigana and not self._furigana_manual:
-                    self._set_furigana_programmatic(result.suggested_furigana, manual=False)
-            if not _get_text(self.main_def_view).strip():
-                if has_exact:
-                    self._apply_entry_fill(result.exact_entries[0], include_reading=False)
-                elif has_compounds:
-                    self._apply_compound_fill(result, include_reading=False)
+        # Auto-fill reading, furigana, and empty definition/glossary right on lookup
+        cur_reading = self.reading_entry.get_text().strip()
+        if result.suggested_reading and (not cur_reading or self._reading_auto_filled):
+            self._set_reading_programmatic(result.suggested_reading, auto=True)
+            expr = self.expression_entry.get_text().strip() or result.query
+            furi = result.suggested_furigana or safe_build_furigana(expr, result.suggested_reading)
+            if furi and not self._furigana_manual:
+                self._set_furigana_programmatic(furi, manual=False)
+        elif result.suggested_furigana and not self.furigana_entry.get_text().strip():
+            self._set_furigana_programmatic(result.suggested_furigana, manual=False)
+
+        if auto_fill_if_empty and not _get_text(self.main_def_view).strip():
+            if has_exact:
+                self._apply_entry_fill(result.exact_entries[0], include_reading=False)
+            elif has_compounds:
+                self._apply_compound_fill(result, include_reading=False)
+        elif not _get_text(self.glossary_view).strip():
+            if has_exact:
+                g_html = safe_format_glossary_html(result.exact_entries)
+                if g_html:
+                    _set_text(self.glossary_view, g_html)
+            elif has_compounds:
+                comp_entries = [e for c in result.components for e in c.entries[:2]]
+                if comp_entries:
+                    _set_text(self.glossary_view, safe_format_glossary_html(comp_entries))
 
         # After clicking 查词, automatically request audio in priority order
         self._maybe_auto_fetch_audio(
@@ -1520,7 +1546,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services.run_async(_work, _ok, _err)
 
-    def trigger_lookup(self, auto_fill_if_empty: bool = False) -> None:
+    def trigger_lookup(self, auto_fill_if_empty: bool = True) -> None:
         expr = self.expression_entry.get_text().strip()
         if not expr:
             self.show_toast("请先输入要查询的单词")

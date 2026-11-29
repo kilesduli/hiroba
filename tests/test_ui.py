@@ -380,19 +380,21 @@ class TestHirobaUI(unittest.TestCase):
         self.window.expression_entry.set_text("中国人")
         self.window.trigger_lookup()
 
+        # Lookup immediately auto-fills reading, furigana, and empty definition/glossary!
         self.assertTrue(self.window.lookup_revealer.get_reveal_child())
         self.assertTrue(self.window.compound_box.get_visible())
         self.assertTrue(self.window.pitch_badge.get_visible())
         self.assertTrue(self.window.freq_badge.get_visible())
-
-        # Fill reading & definition from compound breakdown
-        assert self.window._last_lookup is not None
-        self.window._apply_compound_fill(self.window._last_lookup, include_reading=True)
         self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
         self.assertEqual(self.window.furigana_entry.get_text(), "中国人[ちゅうごくじん]")
         self.assertIn("中国", _get_text(self.window.main_def_view))
         self.assertIn("人", _get_text(self.window.main_def_view))
         self.assertIn("yomitan-glossary", _get_text(self.window.glossary_view))
+
+        # Manual re-fill from drawer still works cleanly
+        assert self.window._last_lookup is not None
+        self.window._apply_compound_fill(self.window._last_lookup, include_reading=True)
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
 
         # Fill definition only preserves custom reading
         self.window.reading_entry.set_text("カスタム")
