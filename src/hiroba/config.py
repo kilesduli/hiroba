@@ -57,6 +57,7 @@ class AppConfig:
 
     # Audio
     audio_source: str = "auto"  # auto | jpod101 | google_tts | voicevox | none
+    audio_auto_play_on_fetch: bool = False
     voicevox_url: str = "http://127.0.0.1:50021"
     voicevox_speaker: int = 1
 

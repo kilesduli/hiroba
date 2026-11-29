@@ -837,6 +837,13 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.audio_source_row.connect("notify::selected", _on_audio_source_changed)
         audio_group.add(self.audio_source_row)
 
+        self.audio_auto_play_row = Adw.SwitchRow(
+            title="自动请求音频后自动播放",
+            subtitle="仅在填入结果自动获取音频时生效；手动点击播放按钮始终自动播放",
+        )
+        self.audio_auto_play_row.set_active(bool(self.config.audio_auto_play_on_fetch))
+        audio_group.add(self.audio_auto_play_row)
+
         self.voicevox_url_row = Adw.EntryRow(title="VOICEVOX URL")
         self.voicevox_url_row.set_text(self.config.voicevox_url)
         audio_group.add(self.voicevox_url_row)
@@ -1235,6 +1242,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         audio_idx = self.audio_source_row.get_selected()
         if 0 <= audio_idx < len(AUDIO_SOURCES):
             self.config.audio_source = AUDIO_SOURCES[audio_idx][0]
+        self.config.audio_auto_play_on_fetch = bool(self.audio_auto_play_row.get_active())
         self.config.voicevox_url = (
             self.voicevox_url_row.get_text().strip() or "http://127.0.0.1:50021"
         )

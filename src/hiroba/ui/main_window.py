@@ -40,6 +40,14 @@ CARD_TYPE_ITEMS: list[tuple[CardType, str, str]] = [
     (CardType.AUDIO, "音频", "Lapis 听力音频卡 (Audio)"),
 ]
 
+QUICK_AUDIO_SOURCES: list[tuple[str, str, str]] = [
+    ("auto", "自动", "自动回退 (JPod101 → VOICEVOX → Google TTS)"),
+    ("jpod101", "JPod", "JapanesePod101 真人日语发音"),
+    ("voicevox", "VVX", "VOICEVOX 本地语音合成"),
+    ("google_tts", "TTS", "Google Translate 日语 TTS"),
+    ("none", "禁用", "禁用自动获取音频"),
+]
+
 
 def load_css() -> None:
     """Load the compact custom CSS stylesheet once per display."""
@@ -97,6 +105,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Active media & Lapis metadata state
         self._audio_path: str | None = None
+        self._last_audio_key: tuple[str, str, str] | None = None
         self._recording_session: Any | None = None
         self._picture_path: str | None = None
         self._pitch_position_html: str = ""
@@ -253,14 +262,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.fetch_audio_btn = Gtk.Button(icon_name="audio-volume-high-symbolic")
         self.fetch_audio_btn.add_css_class("compact-btn")
-        self.fetch_audio_btn.set_tooltip_text("获取/生成发音音频")
-        self.fetch_audio_btn.connect("clicked", lambda *_: self.trigger_fetch_audio())
+        self.fetch_audio_btn.set_tooltip_text("获取并播放发音音频")
+        self.fetch_audio_btn.connect("clicked", lambda *_: self.trigger_fetch_audio(auto_triggered=False))
 
-        self.play_audio_btn = Gtk.Button(icon_name="media-playback-start-symbolic")
-        self.play_audio_btn.add_css_class("compact-btn")
-        self.play_audio_btn.set_tooltip_text("试听音频")
-        self.play_audio_btn.set_sensitive(False)
-        self.play_audio_btn.connect("clicked", lambda *_: self.trigger_play_audio())
+        self.audio_source_btn = Gtk.MenuButton()
+        self.audio_source_btn.add_css_class("compact-btn")
+        self.audio_source_btn.set_tooltip_text("选择音频来源（切换后立即获取并播放）")
+        self._build_audio_source_popover()
 
         self.record_audio_btn = Gtk.ToggleButton()
         self.record_audio_btn.set_icon_name("audio-input-microphone-symbolic")
@@ -269,7 +277,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.record_audio_btn.connect("toggled", self._on_record_toggled)
 
         audio_group.append(self.fetch_audio_btn)
-        audio_group.append(self.play_audio_btn)
+        audio_group.append(self.audio_source_btn)
         audio_group.append(self.record_audio_btn)
 
         read_row.append(self.reading_entry)
@@ -858,15 +866,81 @@ class MainWindow(Adw.ApplicationWindow):
     def set_audio_attachment(self, path: str | Path | None) -> None:
         if path is None:
             self._audio_path = None
-            self.play_audio_btn.set_sensitive(False)
+            self._last_audio_key = None
             self.audio_badge_box.set_visible(False)
             return
         p = Path(path)
         self._audio_path = str(p)
-        self.play_audio_btn.set_sensitive(True)
         self.audio_badge_label.set_text("♪ 已就绪")
         self.audio_badge_box.set_tooltip_text(p.name)
         self.audio_badge_box.set_visible(True)
+
+    def _build_audio_source_popover(self) -> None:
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+
+        self._audio_source_checks: dict[str, Gtk.Image] = {}
+        for src_id, short_lbl, full_desc in QUICK_AUDIO_SOURCES:
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            lbl = Gtk.Label(label=full_desc)
+            lbl.set_xalign(0.0)
+            lbl.set_hexpand(True)
+            check = Gtk.Image.new_from_icon_name("object-select-symbolic")
+            check.set_visible(src_id == self.config.audio_source)
+            self._audio_source_checks[src_id] = check
+            row.append(lbl)
+            row.append(check)
+            btn.set_child(row)
+            btn.connect(
+                "clicked",
+                lambda *_, sid=src_id, pop=popover: (pop.popdown(), self.set_audio_source(sid)),
+            )
+            box.append(btn)
+
+        popover.set_child(box)
+        self.audio_source_btn.set_popover(popover)
+        self._sync_audio_source_button()
+
+    def _sync_audio_source_button(self) -> None:
+        cur = self.config.audio_source or "auto"
+        short_lbl = "自动"
+        full_desc = "选择音频来源"
+        for src_id, short, desc in QUICK_AUDIO_SOURCES:
+            if src_id == cur:
+                short_lbl = short
+                full_desc = desc
+            chk = self._audio_source_checks.get(src_id)
+            if chk is not None:
+                chk.set_visible(src_id == cur)
+        self.audio_source_btn.set_label(short_lbl)
+        self.audio_source_btn.set_tooltip_text(f"音频来源：{full_desc}（点击切换）")
+
+    def set_audio_source(self, source_id: str, fetch_and_play: bool = True) -> None:
+        """Switch active audio source from main window and optionally fetch + play immediately."""
+        valid = {s[0] for s in QUICK_AUDIO_SOURCES}
+        if source_id not in valid:
+            return
+        self.config.audio_source = source_id
+        if self.services.audio is not None and hasattr(self.services.audio, "config"):
+            self.services.audio.config.audio_source = source_id
+        self._last_audio_key = None
+        self._sync_audio_source_button()
+        try:
+            self.config.save()
+        except Exception:
+            pass
+        if (
+            fetch_and_play
+            and source_id != "none"
+            and (self.expression_entry.get_text().strip() or self.reading_entry.get_text().strip())
+        ):
+            self.trigger_fetch_audio(auto_triggered=False)
 
     def set_picture_attachment(self, path: str | Path | None, detail: str = "") -> None:
         if path is None:
@@ -987,6 +1061,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         if auto_lookup and payload.expression and self.services.lookup_engine is not None:
             self.trigger_lookup(auto_fill_if_empty=not bool(payload.definition))
+        elif payload.expression or payload.reading:
+            self._maybe_auto_fetch_audio()
 
         self.show_toast(f"已捕获: {payload.expression[:24]}")
 
@@ -1180,6 +1256,7 @@ class MainWindow(Adw.ApplicationWindow):
             _set_text(self.glossary_view, glossary_html)
 
         self.status_label.set_text(f"已填入: {entry.expression}")
+        self._maybe_auto_fetch_audio()
 
     def _apply_compound_fill(self, result: LookupResult, include_reading: bool = True) -> None:
         if include_reading:
@@ -1211,6 +1288,7 @@ class MainWindow(Adw.ApplicationWindow):
             _set_text(self.glossary_view, safe_format_glossary_html(comp_entries))
 
         self.status_label.set_text("已填入复合词拆解结果")
+        self._maybe_auto_fetch_audio()
 
     def apply_llm_result(self, result: LLMAnalysisResult) -> None:
         """Apply structured output from LLMClient.analyze_expression."""
@@ -1249,6 +1327,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.hint_entry.set_text(result.notes.strip())
 
         self.show_toast("AI 分析完成")
+        self._maybe_auto_fetch_audio()
 
     def apply_ocr_result(self, result: OCRResult) -> None:
         """Populate expression/sentence and picture preview from an OCRResult."""
@@ -1365,30 +1444,67 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services.run_async(_work, _ok, _err)
 
-    def trigger_fetch_audio(self) -> None:
+    def _maybe_auto_fetch_audio(self) -> None:
+        """Automatically request audio in background after filling a result."""
+        if (self.config.audio_source or "auto") == "none":
+            return
+        if self.services.audio is None or self._recording_session is not None:
+            return
         expr = self.expression_entry.get_text().strip()
         reading = self.reading_entry.get_text().strip()
         if not expr and not reading:
-            self.show_toast("请先输入单词或读音")
+            return
+        key = (expr, reading, self.config.audio_source or "auto")
+        if self._audio_path and self._last_audio_key == key:
+            return
+        self.trigger_fetch_audio(auto_triggered=True)
+
+    def trigger_fetch_audio(self, auto_triggered: bool = False) -> None:
+        expr = self.expression_entry.get_text().strip()
+        reading = self.reading_entry.get_text().strip()
+        if not expr and not reading:
+            if not auto_triggered:
+                self.show_toast("请先输入单词或读音")
             return
         audio = self.services.audio
         if audio is None:
-            self.show_toast("音频服务未就绪")
+            if not auto_triggered:
+                self.show_toast("音频服务未就绪")
+            return
+        source = self.config.audio_source or "auto"
+        if source == "none":
+            if not auto_triggered:
+                self.show_toast("音频来源当前为「禁用」，请先切换音源")
             return
 
-        self._set_busy(True, "正在获取音频...")
+        key = (expr, reading, source)
+        # On manual click, if this exact (expr, reading, source) audio is already attached, replay immediately!
+        if not auto_triggered and self._audio_path and self._last_audio_key == key and Path(self._audio_path).is_file():
+            self.trigger_play_audio()
+            return
+
+        if not auto_triggered:
+            self._set_busy(True, "正在获取音频...")
 
         def _work() -> Path:
+            if hasattr(audio, "config") and audio.config is not None:
+                audio.config.audio_source = source
             return audio.fetch_audio(expr or reading, reading=reading)
 
         def _ok(path: Path) -> None:
-            self._set_busy(False)
+            if not auto_triggered:
+                self._set_busy(False)
+            self._last_audio_key = key
             self.set_audio_attachment(path)
-            self.show_toast("发音音频已就绪")
+            if not auto_triggered:
+                self.trigger_play_audio()
+            elif self.config.audio_auto_play_on_fetch:
+                self.trigger_play_audio()
 
         def _err(exc: Exception) -> None:
-            self._set_busy(False, "音频获取失败")
-            self.show_toast(f"音频获取失败: {exc}")
+            if not auto_triggered:
+                self._set_busy(False, "音频获取失败")
+                self.show_toast(f"音频获取失败: {exc}")
 
         self.services.run_async(_work, _ok, _err)
 
@@ -1553,6 +1669,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_selected_deck(self.config.default_deck)
         self.tags_entry.set_text(" ".join(self.config.default_tags or ["hiroba"]))
         self.picture_attach_check.set_active(bool(self.config.ocr_attach_screenshot))
+        self._sync_audio_source_button()
         self.reload_shortcuts()
         if self.services.on_config_changed is not None:
             self.services.on_config_changed(self.config)
