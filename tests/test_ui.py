@@ -456,13 +456,54 @@ class TestHirobaUI(unittest.TestCase):
         self.window.trigger_fetch_audio(auto_triggered=False)
         self.assertEqual(len(self.audio.played), 5)
 
-        # Add to Anki
-        self.window.allow_dup_check.set_active(True)
+        # No allow_dup_check in advanced fields!
+        self.assertFalse(hasattr(self.window, "allow_dup_check"))
+
+        # Because dup_badge (⚠ 已存在) is visible for 中国人, trigger_add_to_anki prompts before adding
         self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), 0)
+        self.assertIsNotNone(self.window._last_dup_dialog)
+        dlg = self.window._last_dup_dialog
+        dlg.emit("response", "force")
+        dlg.force_close()
         self.assertEqual(len(self.anki.added_notes), 1)
         draft, allow_dup = self.anki.added_notes[0]
         self.assertEqual(draft.expression, "中国人")
         self.assertTrue(allow_dup)
+
+        # Fresh non-duplicate word submits directly with allow_duplicate=False and no dialog
+        self.anki.duplicates = []
+        self.window.expression_entry.set_text("学生")
+        self.window.check_duplicate_async("学生")
+        self.assertFalse(self.window.dup_badge.get_visible())
+        self.window.trigger_add_to_anki()
+        self.assertIsNone(self.window._last_dup_dialog)
+        self.assertEqual(len(self.anki.added_notes), 2)
+        self.assertEqual(self.anki.added_notes[1][0].expression, "学生")
+        self.assertFalse(self.anki.added_notes[1][1])
+
+        # Duplicate error returned from AnkiConnect on submit -> prompts & allows force retry
+        orig_add = self.anki.add_lapis_note
+
+        def _fail_dup_once(d: LapisNoteDraft, allow_duplicate: bool = False) -> int:
+            if not allow_duplicate:
+                raise RuntimeError("cannot create note because it is a duplicate")
+            return orig_add(d, allow_duplicate=True)
+
+        self.anki.add_lapis_note = _fail_dup_once  # type: ignore[method-assign]
+        try:
+            self.window.expression_entry.set_text("日本")
+            self.window.trigger_add_to_anki()
+            self.assertEqual(len(self.anki.added_notes), 2)
+            self.assertIsNotNone(self.window._last_dup_dialog)
+            dlg2 = self.window._last_dup_dialog
+            dlg2.emit("response", "force")
+            dlg2.force_close()
+            self.assertEqual(len(self.anki.added_notes), 3)
+            self.assertEqual(self.anki.added_notes[2][0].expression, "日本")
+            self.assertTrue(self.anki.added_notes[2][1])
+        finally:
+            self.anki.add_lapis_note = orig_add  # type: ignore[method-assign]
         # Settings audio source switches immediately sync to MainWindow dropdown & label!
         sw = self.window.open_settings()
         try:

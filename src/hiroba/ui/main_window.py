@@ -126,6 +126,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._pitch_is_verb_or_adj: bool = False
         self._frequency_html: str = ""
         self._freq_sort: str = ""
+        self._duplicate_note_ids: list[int] = []
+        self._last_dup_dialog: Any | None = None
         self._last_lookup: LookupResult | None = None
         self._settings_window: Any | None = None
 
@@ -578,16 +580,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.misc_info_entry.add_css_class("compact-entry")
         adv_box.append(self.misc_info_entry)
 
-        tags_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.tags_entry = Gtk.Entry()
         self.tags_entry.set_hexpand(True)
         self.tags_entry.set_placeholder_text("标签（空格分隔），如 hiroba")
         self.tags_entry.add_css_class("compact-entry")
-        self.allow_dup_check = Gtk.CheckButton(label="允许重复")
-        self.allow_dup_check.set_tooltip_text("即使 Anki 中已有相同词条也强制添加")
-        tags_row.append(self.tags_entry)
-        tags_row.append(self.allow_dup_check)
-        adv_box.append(tags_row)
+        adv_box.append(self.tags_entry)
 
         self.advanced_expander.set_child(adv_box)
         self.body_box.append(self.advanced_expander)
@@ -939,6 +936,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self._dup_timeout_id is not None:
             GLib.source_remove(self._dup_timeout_id)
             self._dup_timeout_id = None
+        self._duplicate_note_ids = []
         expr = self.expression_entry.get_text().strip()
         if not expr or self.services.anki is None:
             self.dup_badge.set_visible(False)
@@ -955,6 +953,7 @@ class MainWindow(Adw.ApplicationWindow):
         expr = (expression if expression is not None else self.expression_entry.get_text()).strip()
         anki = self.services.anki
         if not expr or anki is None:
+            self._duplicate_note_ids = []
             self.dup_badge.set_visible(False)
             return
 
@@ -967,14 +966,21 @@ class MainWindow(Adw.ApplicationWindow):
         def _done(note_ids: list[int]) -> None:
             if self.expression_entry.get_text().strip() != expr:
                 return
+            self._duplicate_note_ids = list(note_ids or [])
             if note_ids:
                 self.dup_badge.set_text(f"⚠ 已存在 ({len(note_ids)})")
-                self.dup_badge.set_tooltip_text(f"Anki 中已找到 {len(note_ids)} 张相同词条卡片")
+                self.dup_badge.set_tooltip_text(
+                    f"Anki 中已找到 {len(note_ids)} 张相同词条卡片（提交时将提示是否强制重复添加）"
+                )
                 self.dup_badge.set_visible(True)
             else:
                 self.dup_badge.set_visible(False)
 
-        self.services.run_async(_work, _done, lambda _e: self.dup_badge.set_visible(False))
+        def _err(_e: Exception) -> None:
+            self._duplicate_note_ids = []
+            self.dup_badge.set_visible(False)
+
+        self.services.run_async(_work, _done, _err)
 
     # ------------------------------------------------------------------
     # Media Attachments
@@ -1243,7 +1249,7 @@ class MainWindow(Adw.ApplicationWindow):
         _set_text(self.glossary_view, "")
         self.hint_entry.set_text("")
         self.misc_info_entry.set_text("")
-        self.allow_dup_check.set_active(False)
+        self._duplicate_note_ids = []
 
         self._pitch_position_html = ""
         self._pitch_categories = ""
@@ -2001,7 +2007,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services.run_async(_work, _ok, _err)
 
-    def trigger_add_to_anki(self) -> None:
+    def trigger_add_to_anki(self, *, force_duplicate: bool = False) -> None:
         draft = self.build_note_draft()
         if not draft.expression and draft.sentence and draft.card_type == CardType.SENTENCE:
             draft.expression = draft.sentence
@@ -2015,12 +2021,23 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_toast("AnkiConnect 客户端未初始化")
             return
 
-        allow_dup = self.allow_dup_check.get_active()
+        if not force_duplicate and (self._duplicate_note_ids or self.dup_badge.get_visible()):
+            self._prompt_force_duplicate(draft, count=len(self._duplicate_note_ids))
+            return
+
+        self._submit_draft_to_anki(draft, allow_duplicate=force_duplicate)
+
+    def _submit_draft_to_anki(self, draft: LapisNoteDraft, *, allow_duplicate: bool = False) -> None:
+        anki = self.services.anki
+        if anki is None:
+            self.show_toast("AnkiConnect 客户端未初始化")
+            return
+
         self.add_btn.set_sensitive(False)
         self._set_busy(True, "正在添加到 Anki...")
 
         def _work() -> int:
-            return anki.add_lapis_note(draft, allow_duplicate=allow_dup)
+            return anki.add_lapis_note(draft, allow_duplicate=allow_duplicate)
 
         def _ok(note_id: int) -> None:
             self.add_btn.set_sensitive(True)
@@ -2030,10 +2047,46 @@ class MainWindow(Adw.ApplicationWindow):
 
         def _err(exc: Exception) -> None:
             self.add_btn.set_sensitive(True)
+            msg = str(exc)
+            if not allow_duplicate and "duplicate" in msg.lower():
+                self._set_busy(False, "检测到重复词条")
+                self._prompt_force_duplicate(draft, reason=msg)
+                return
             self._set_busy(False, "添加失败")
-            self.show_toast(f"添加失败: {exc}", timeout=5)
+            self.show_toast(f"添加失败: {msg}", timeout=5)
 
         self.services.run_async(_work, _ok, _err)
+
+    def _prompt_force_duplicate(
+        self,
+        draft: LapisNoteDraft,
+        *,
+        count: int = 0,
+        reason: str = "",
+    ) -> None:
+        dialog = Adw.AlertDialog()
+        dialog.set_heading("是否强制重复添加？")
+        if count > 0:
+            body = f"牌组「{draft.deck_name}」中已存在 {count} 张词条为「{draft.expression}」的卡片。"
+        elif reason:
+            body = f"Anki 提示该词条已存在（{reason}）。是否仍然强制添加？"
+        else:
+            body = f"牌组「{draft.deck_name}」中已存在相同词条「{draft.expression}」。是否强制重复添加？"
+        dialog.set_body(body)
+        dialog.add_response("cancel", "取消")
+        dialog.add_response("force", "强制重复添加")
+        dialog.set_response_appearance("force", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def _on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            self._last_dup_dialog = None
+            if response == "force":
+                self._submit_draft_to_anki(draft, allow_duplicate=True)
+
+        dialog.connect("response", _on_response)
+        self._last_dup_dialog = dialog
+        dialog.present(self)
 
     def open_logs(self) -> Any:
         from hiroba.ui.log_window import LogWindow

@@ -285,8 +285,15 @@ class LLMClient:
             '(empty string if no sentence provided)\n'
             '- "sentence_furigana": Anki furigana bracket syntax for the context sentence '
             '(empty string if no sentence provided)\n'
-            '- "pitch_hint": Japanese pitch accent hint if known (e.g. "0 (平板)", "3 (中高)"), '
-            "or empty string if uncertain\n"
+            '- "pitch_hint": Japanese pitch accent downstep number and category if known '
+            '(e.g. "0 (平板)", "5 (中高)"), or empty string if uncertain. '
+            "When counting moras (拍) for the downstep position, strictly follow standard Japanese mora rules:\n"
+            "  * 促音 (っ / ッ) counts as 1 independent mora (do NOT exclude it).\n"
+            "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
+            "do NOT count as separate moras; they merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
+            "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
+            '  * Example: 十中八九 (じっちゅうはっく) has 7 moras [じ, っ, ちゅ, う, は, っ, く]; '
+            'downstep after は -> "5 (中高)".\n'
             f'- "notes": brief memory tip or nuance in {target_lang} (may be empty)\n'
         )
 
