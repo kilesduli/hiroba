@@ -2,9 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+_BLOCK_HTML_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:div|p|ul|ol|li|table|thead|tbody|tfoot|tr|td|th|blockquote|pre|hr|h[1-6]|details|summary)\b",
+    re.IGNORECASE,
+)
+_BR_BEFORE_NL_RE = re.compile(r"(<br\s*/?>)[ \t]*\n", re.IGNORECASE)
+_NL_BEFORE_BR_RE = re.compile(r"\n[ \t]*(<br\s*/?>)", re.IGNORECASE)
+
+
+def text_to_anki_html(text: str) -> str:
+    """Convert plain-text newlines into ``<br>`` for Anki WebView rendering.
+
+    Structured block HTML (such as Yomitan/MDX glossary HTML) is left untouched,
+    while inline HTML tags (such as ``<b>target</b>`` in sentences) are preserved.
+    """
+    if not text or ("\n" not in text and "\r" not in text):
+        return text
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if _BLOCK_HTML_TAG_RE.search(normalized):
+        return normalized
+    normalized = _BR_BEFORE_NL_RE.sub(r"\1", normalized)
+    normalized = _NL_BEFORE_BR_RE.sub(r"\1", normalized)
+    return normalized.replace("\n", "<br>")
 
 
 class CardType(str, Enum):
@@ -56,15 +80,15 @@ class LapisNoteDraft:
             "ExpressionFurigana": self.expression_furigana,
             "ExpressionReading": self.expression_reading,
             "ExpressionAudio": self.expression_audio,
-            "SelectionText": self.selection_text,
-            "MainDefinition": self.main_definition,
+            "SelectionText": text_to_anki_html(self.selection_text),
+            "MainDefinition": text_to_anki_html(self.main_definition),
             "DefinitionPicture": self.definition_picture,
-            "Sentence": self.sentence,
-            "SentenceFurigana": self.sentence_furigana,
+            "Sentence": text_to_anki_html(self.sentence),
+            "SentenceFurigana": text_to_anki_html(self.sentence_furigana),
             "SentenceAudio": self.sentence_audio,
             "Picture": self.picture,
-            "Glossary": self.glossary,
-            "Hint": self.hint,
+            "Glossary": text_to_anki_html(self.glossary),
+            "Hint": text_to_anki_html(self.hint),
             "IsWordAndSentenceCard": "x" if self.card_type == CardType.WORD_AND_SENTENCE else "",
             "IsClickCard": "x" if self.card_type == CardType.CLICK else "",
             "IsSentenceCard": "x" if self.card_type == CardType.SENTENCE else "",
@@ -73,7 +97,7 @@ class LapisNoteDraft:
             "PitchCategories": self.pitch_categories,
             "Frequency": self.frequency,
             "FreqSort": self.freq_sort,
-            "MiscInfo": self.misc_info,
+            "MiscInfo": text_to_anki_html(self.misc_info),
         }
 
 

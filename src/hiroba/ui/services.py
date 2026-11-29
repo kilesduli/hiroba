@@ -153,10 +153,18 @@ def safe_format_frequency_fields(freqs: list[FrequencyEntry]) -> tuple[str, str]
 
 
 def summarize_entry_text(entry: TermEntry, max_items: int = 3) -> str:
-    """Build a crisp plain-text definition summary for MainDefinition."""
+    """Build a readable plain-text definition summary for MainDefinition."""
     parts = [g.strip() for g in entry.glossary_text if g and g.strip()]
     if parts:
-        return "；".join(parts[:max_items])
+        selected = parts[:max_items]
+        use_newlines = len(selected) > 1 and any(
+            ("\n" in p)
+            or (len(p) >= 16)
+            or any(ch in p for ch in ("。", "．", "【", "［", "¶"))
+            for p in selected
+        )
+        sep = "\n" if use_newlines else "；"
+        return sep.join(selected)
     if entry.glossary_html:
         plain = re.sub(r"<[^>]+>", " ", entry.glossary_html)
         plain = re.sub(r"\s+", " ", html.unescape(plain)).strip()

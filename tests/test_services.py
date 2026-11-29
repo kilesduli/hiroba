@@ -260,6 +260,63 @@ class TestAnkiConnectClient(unittest.TestCase):
         self.assertEqual(set(self._captured_note["fields"].keys()), set(subset_fields))
         self.assertNotIn("MiscInfo", self._captured_note["fields"])
 
+    def test_lapis_multiline_fields_convert_newlines_to_br(self) -> None:
+        from hiroba.models import TermEntry, text_to_anki_html
+        from hiroba.ui.services import summarize_entry_text
+
+        main_def = (
+            "がく‐せい［学生］⟨名⟩\n"
+            "◯ 学校で教育を受けている人。\n"
+            "▲ 「～生活・～証」大学生活・学生证\n"
+            "▶ふつう、中学・高校生は「生徒」として区別する。"
+        )
+        glossary_html = (
+            '<div class="yomitan-glossary">\n'
+            "<ol>\n<li>item 1</li>\n</ol>\n</div>"
+        )
+        draft = LapisNoteDraft(
+            expression="学生",
+            main_definition=main_def,
+            sentence="私は<b>学生</b>です。\nよろしくお願いします。",
+            glossary=glossary_html,
+            hint="第一行\n第二行",
+        )
+        fields = draft.to_anki_fields()
+        self.assertEqual(
+            fields["MainDefinition"],
+            "がく‐せい［学生］⟨名⟩<br>◯ 学校で教育を受けている人。<br>"
+            "▲ 「～生活・～証」大学生活・学生证<br>▶ふつう、中学・高校生は「生徒」として区別する。",
+        )
+        self.assertEqual(
+            fields["Sentence"],
+            "私は<b>学生</b>です。<br>よろしくお願いします。",
+        )
+        # Structured HTML glossary must stay intact without injecting <br>
+        self.assertEqual(fields["Glossary"], glossary_html)
+        self.assertEqual(fields["Hint"], "第一行<br>第二行")
+
+        # Mixed <br> and \n should not duplicate <br>
+        self.assertEqual(text_to_anki_html("A<br>\nB\nC"), "A<br>B<br>C")
+
+        # MDX-style multi-block entries should join with newlines, short glosses with ；
+        mdx_entry = TermEntry(
+            expression="学生",
+            reading="がくせい",
+            dictionary="小学館日中辞典",
+            glossary_text=["がくせい【学生】", "学生xuésheng．", "小・中・高等学校も“学生”という．"],
+        )
+        self.assertEqual(
+            summarize_entry_text(mdx_entry),
+            "がくせい【学生】\n学生xuésheng．\n小・中・高等学校も“学生”という．",
+        )
+        short_entry = TermEntry(
+            expression="学生",
+            reading="がくせい",
+            dictionary="JMdict",
+            glossary_text=["student", "pupil"],
+        )
+        self.assertEqual(summarize_entry_text(short_entry), "student；pupil")
+
 
 class TestLLMClient(unittest.TestCase):
     def setUp(self) -> None:

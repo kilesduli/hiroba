@@ -591,15 +591,41 @@ class YomitanLookupEngine:
                     summary = summary[:117] + "..."
                 dict_hit_notes.append(f"{seg_text}({len(reordered)}条@{chosen.dictionary})")
 
-            components.append(
-                CompoundComponent(
-                    text=seg_text,
-                    reading=comp_reading,
-                    furigana=comp_furigana,
-                    summary=summary,
-                    entries=reordered,
+            components_added = False
+            if (
+                not reordered
+                and len(seg_text) >= 2
+                and has_kanji(seg_text)
+            ):
+                sub_dp = self._decompose_compound(seg_text)
+                if (
+                    len(sub_dp.components) >= 2
+                    and any(c.entries for c in sub_dp.components)
+                    and not has_kanji(sub_dp.suggested_reading)
+                ):
+                    components.extend(sub_dp.components)
+                    logger.info(
+                        "[词典子拆分] %r (形态素整词无词典释义) -> %s",
+                        seg_text,
+                        " + ".join(f"{c.text}[{c.reading}]" for c in sub_dp.components),
+                    )
+                    for sc in sub_dp.components:
+                        if sc.entries:
+                            dict_hit_notes.append(
+                                f"{sc.text}({len(sc.entries)}条@{sc.entries[0].dictionary})"
+                            )
+                    components_added = True
+
+            if not components_added:
+                components.append(
+                    CompoundComponent(
+                        text=seg_text,
+                        reading=comp_reading,
+                        furigana=comp_furigana,
+                        summary=summary,
+                        entries=reordered,
+                    )
                 )
-            )
 
         suggested_reading = "".join(c.reading for c in components)
         suggested_furigana = _join_furigana_parts([c.furigana for c in components])
