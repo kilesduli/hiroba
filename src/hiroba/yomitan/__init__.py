@@ -12,6 +12,7 @@ from hiroba.yomitan.furigana import (
     hiragana_to_katakana,
     is_kana,
     katakana_to_hiragana,
+    parse_pitch_hint,
 )
 from hiroba.yomitan.lookup import YomitanLookupEngine
 from hiroba.yomitan.structured_content import (
@@ -38,6 +39,7 @@ __all__ = [
     "has_kanji",
     "format_glossary_html",
     "format_pitch_fields",
+    "parse_pitch_hint",
     "format_frequency_fields",
     "render_glossary",
     "render_glossary_item",

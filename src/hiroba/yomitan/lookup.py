@@ -641,14 +641,17 @@ class YomitanLookupEngine:
             suggested_furigana,
         )
 
+        pitches = self.db.find_pitch_accents(text, suggested_reading)
+        frequencies = self.db.find_frequencies(text, suggested_reading)
+
         return LookupResult(
             query=text,
             exact_entries=[],
             components=components,
             suggested_reading=suggested_reading,
             suggested_furigana=suggested_furigana,
-            pitches=[],
-            frequencies=[],
+            pitches=pitches,
+            frequencies=frequencies,
             is_compound_fallback=True,
         )
 
@@ -834,14 +837,17 @@ class YomitanLookupEngine:
             suggested_furigana,
         )
 
+        pitches = self.db.find_pitch_accents(text, suggested_reading)
+        frequencies = self.db.find_frequencies(text, suggested_reading)
+
         return LookupResult(
             query=text,
             exact_entries=[],
             components=components,
             suggested_reading=suggested_reading,
             suggested_furigana=suggested_furigana,
-            pitches=[],
-            frequencies=[],
+            pitches=pitches,
+            frequencies=frequencies,
             is_compound_fallback=True,
         )
 

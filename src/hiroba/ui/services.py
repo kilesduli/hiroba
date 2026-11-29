@@ -107,12 +107,38 @@ def safe_format_glossary_html(entries: list[TermEntry]) -> str:
         return f'<div style="text-align: left;" class="yomitan-glossary"><ol>{"".join(items)}</ol></div>'
 
 
-def safe_format_pitch_fields(pitches: list[PitchAccentEntry], reading: str) -> tuple[str, str]:
+def safe_parse_pitch_hint(
+    text: str,
+    reading: str = "",
+    source: str = "manual",
+    is_verb_or_adj: bool = False,
+) -> list[PitchAccentEntry]:
+    """Parse user or LLM pitch text into PitchAccentEntry objects."""
+    try:
+        from hiroba.yomitan.furigana import parse_pitch_hint
+
+        return parse_pitch_hint(text, reading=reading, source=source, is_verb_or_adj=is_verb_or_adj)
+    except Exception:
+        entries: list[PitchAccentEntry] = []
+        seen: set[int] = set()
+        for m in re.finditer(r"\d+", text or ""):
+            pos = int(m.group(0))
+            if 0 <= pos <= 30 and pos not in seen:
+                seen.add(pos)
+                entries.append(PitchAccentEntry(dictionary=source, reading=reading, position=pos))
+        return entries
+
+
+def safe_format_pitch_fields(
+    pitches: list[PitchAccentEntry],
+    reading: str,
+    is_verb_or_adj: bool = False,
+) -> tuple[str, str]:
     """Format pitch fields for Lapis (PitchPosition HTML, PitchCategories)."""
     try:
         from hiroba.yomitan.furigana import format_pitch_fields
 
-        return format_pitch_fields(pitches, reading)
+        return format_pitch_fields(pitches, reading, is_verb_or_adj=is_verb_or_adj)
     except Exception:
         if not pitches:
             return "", ""
@@ -123,6 +149,8 @@ def safe_format_pitch_fields(pitches: list[PitchAccentEntry], reading: str) -> t
             positions.append(f"<span>[{p.position}]</span>")
             if p.position == 0:
                 cat = "heiban"
+            elif is_verb_or_adj:
+                cat = "kifuku"
             elif p.position == 1:
                 cat = "atamadaka"
             elif p.position >= mora_len:

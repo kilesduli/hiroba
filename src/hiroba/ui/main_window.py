@@ -21,6 +21,7 @@ from hiroba.models import (
     LapisNoteDraft,
     LookupResult,
     OCRResult,
+    PitchAccentEntry,
     TermEntry,
 )
 from hiroba.ui.services import (
@@ -29,6 +30,7 @@ from hiroba.ui.services import (
     safe_format_frequency_fields,
     safe_format_glossary_html,
     safe_format_pitch_fields,
+    safe_parse_pitch_hint,
     summarize_compound_result,
     summarize_entry_text,
 )
@@ -120,6 +122,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._picture_path: str | None = None
         self._pitch_position_html: str = ""
         self._pitch_categories: str = ""
+        self._updating_pitch: bool = False
+        self._pitch_is_verb_or_adj: bool = False
         self._frequency_html: str = ""
         self._freq_sort: str = ""
         self._last_lookup: LookupResult | None = None
@@ -314,6 +318,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.reset_furigana_btn.set_visible(False)
         self.reset_furigana_btn.connect("clicked", lambda *_: self.reset_auto_furigana())
 
+        # Compact pitch accent numeric input (e.g. "0", "5", "0,2")
+        self.pitch_entry = Gtk.Entry()
+        self.pitch_entry.set_width_chars(5)
+        self.pitch_entry.set_max_width_chars(8)
+        self.pitch_entry.set_placeholder_text("声调")
+        self.pitch_entry.add_css_class("compact-entry")
+        self.pitch_entry.set_tooltip_text(
+            "日语声调核数字（如 0、5 或 0,2）。导入 Kanjium 等声调词典或使用 AI 查词时自动填充，也可手动输入"
+        )
+        self.pitch_entry.connect("changed", self._on_pitch_changed)
+
         # Compact audio badge (visible when audio is attached or recording)
         self.audio_badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         self.audio_badge_box.add_css_class("pill-audio")
@@ -330,6 +345,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         furi_row.append(self.furigana_entry)
         furi_row.append(self.reset_furigana_btn)
+        furi_row.append(self.pitch_entry)
         furi_row.append(self.audio_badge_box)
         card.append(furi_row)
 
@@ -803,6 +819,81 @@ class MainWindow(Adw.ApplicationWindow):
         if not self._updating_reading:
             self._reading_auto_filled = False
         self._sync_auto_furigana()
+        if self.pitch_entry.get_text().strip():
+            self._sync_pitch_from_entry()
+
+    def _on_pitch_changed(self, _entry: Gtk.Entry) -> None:
+        if self._updating_pitch:
+            return
+        self._sync_pitch_from_entry()
+
+    def _sync_pitch_from_entry(self) -> None:
+        raw = self.pitch_entry.get_text().strip()
+        if not raw:
+            self._pitch_position_html = ""
+            self._pitch_categories = ""
+            self.pitch_badge.set_visible(False)
+            return
+        reading = self.reading_entry.get_text().strip()
+        entries = safe_parse_pitch_hint(
+            raw,
+            reading=reading,
+            source="manual",
+            is_verb_or_adj=self._pitch_is_verb_or_adj,
+        )
+        if not entries:
+            self._pitch_position_html = ""
+            self._pitch_categories = ""
+            self.pitch_badge.set_visible(False)
+            return
+        self._set_pitch_entries(
+            entries,
+            reading,
+            is_verb_or_adj=self._pitch_is_verb_or_adj,
+            update_entry=False,
+        )
+
+    def _set_pitch_entries(
+        self,
+        pitches: list[PitchAccentEntry],
+        reading: str,
+        *,
+        is_verb_or_adj: bool = False,
+        update_entry: bool = True,
+    ) -> None:
+        self._pitch_is_verb_or_adj = is_verb_or_adj
+        self._pitch_position_html, self._pitch_categories = safe_format_pitch_fields(
+            pitches, reading, is_verb_or_adj=is_verb_or_adj
+        )
+        unique_positions: list[int] = []
+        for p in pitches:
+            if p.position >= 0 and p.position not in unique_positions:
+                unique_positions.append(p.position)
+
+        if update_entry:
+            self._updating_pitch = True
+            try:
+                self.pitch_entry.set_text(", ".join(str(pos) for pos in unique_positions[:4]))
+            finally:
+                self._updating_pitch = False
+
+        if unique_positions:
+            pos_str = "/".join(f"[{pos}]" for pos in unique_positions[:3])
+            cat_str = self._pitch_categories.split(",")[0] if self._pitch_categories else ""
+            cat_cn = {
+                "heiban": "平板",
+                "atamadaka": "头高",
+                "nakadaka": "中高",
+                "odaka": "尾高",
+                "kifuku": "起伏",
+            }.get(cat_str, cat_str)
+            self.pitch_badge.set_text(f"音调 {pos_str}" + (f" {cat_cn}" if cat_cn else ""))
+            self.pitch_badge.set_tooltip_text(
+                f"Lapis PitchPosition: {pos_str} ({self._pitch_categories or 'auto'})"
+            )
+            self.pitch_badge.set_visible(True)
+        else:
+            self.pitch_badge.set_visible(False)
 
     def _set_reading_programmatic(self, value: str, auto: bool = True) -> None:
         self._updating_reading = True
@@ -1156,6 +1247,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         self._pitch_position_html = ""
         self._pitch_categories = ""
+        self._pitch_is_verb_or_adj = False
+        self._updating_pitch = True
+        try:
+            self.pitch_entry.set_text("")
+        finally:
+            self._updating_pitch = False
         self._frequency_html = ""
         self._freq_sort = ""
         self._last_lookup = None
@@ -1215,19 +1312,23 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Update pitch & frequency metadata + badges
         reading_for_pitch = result.suggested_reading or self.reading_entry.get_text().strip()
-        self._pitch_position_html, self._pitch_categories = safe_format_pitch_fields(
-            result.pitches, reading_for_pitch
-        )
-        if result.pitches:
-            pos_str = "/".join(f"[{p.position}]" for p in result.pitches[:3])
-            cat_str = self._pitch_categories.split(",")[0] if self._pitch_categories else ""
-            self.pitch_badge.set_text(f"音调 {pos_str}" + (f" {cat_str}" if cat_str else ""))
-            self.pitch_badge.set_tooltip_text(
-                f"Pitch: {pos_str} ({self._pitch_categories})"
+        is_verb_or_adj = False
+        if result.exact_entries:
+            top_tags = [
+                t.lower()
+                for t in (result.exact_entries[0].rules + result.exact_entries[0].definition_tags)
+            ]
+            is_verb_or_adj = any(
+                t in ("v1", "v5", "vk", "vs", "vz", "adj-i", "v", "vt", "vi", "動詞", "形容詞")
+                or t.startswith(("v5", "v1", "vs", "adj-i"))
+                for t in top_tags
             )
-            self.pitch_badge.set_visible(True)
-        else:
-            self.pitch_badge.set_visible(False)
+        self._set_pitch_entries(
+            result.pitches,
+            reading_for_pitch,
+            is_verb_or_adj=is_verb_or_adj,
+            update_entry=True,
+        )
 
         self._frequency_html, self._freq_sort = safe_format_frequency_fields(result.frequencies)
         if result.frequencies:
@@ -1480,9 +1581,24 @@ class MainWindow(Adw.ApplicationWindow):
                 )
                 _set_text(self.main_def_view, combined)
 
-        if result.pitch_hint and not self.pitch_badge.get_visible():
-            self.pitch_badge.set_text(result.pitch_hint.strip())
-            self.pitch_badge.set_visible(True)
+        if result.pitch_hint and not self._pitch_position_html:
+            llm_reading = result.reading.strip() or self.reading_entry.get_text().strip()
+            parsed_pitches = safe_parse_pitch_hint(
+                result.pitch_hint,
+                reading=llm_reading,
+                source="AI",
+                is_verb_or_adj=self._pitch_is_verb_or_adj,
+            )
+            if parsed_pitches:
+                self._set_pitch_entries(
+                    parsed_pitches,
+                    llm_reading,
+                    is_verb_or_adj=self._pitch_is_verb_or_adj,
+                    update_entry=True,
+                )
+            elif not self.pitch_badge.get_visible():
+                self.pitch_badge.set_text(result.pitch_hint.strip())
+                self.pitch_badge.set_visible(True)
 
         if result.notes and not self.hint_entry.get_text().strip():
             self.hint_entry.set_text(result.notes.strip())

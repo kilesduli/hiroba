@@ -568,6 +568,41 @@ class TestHirobaUI(unittest.TestCase):
             settings.destroy()
             _flush_gtk_events()
 
+    def test_pitch_accent_from_llm_and_manual_entry(self) -> None:
+        # 1) LLM pitch_hint ("5 (中高)") populates PitchPosition & PitchCategories for Lapis
+        self.window.expression_entry.set_text("十中八九")
+        self.window.apply_llm_result(
+            LLMAnalysisResult(
+                expression="十中八九",
+                reading="じっちゅうはっく",
+                furigana="十中八九[じっちゅうはっく]",
+                main_definition="十有八九",
+                pitch_hint="5 (中高)",
+            )
+        )
+        self.assertEqual(self.window.pitch_entry.get_text(), "5")
+        fields = self.window.build_note_draft().to_anki_fields()
+        self.assertEqual(fields["PitchPosition"], "<span>[5]</span>")
+        self.assertEqual(fields["PitchCategories"], "nakadaka")
+        self.assertTrue(self.window.pitch_badge.get_visible())
+        self.assertIn("[5]", self.window.pitch_badge.get_text())
+
+        # 2) Manual pitch edit supports multiple numbers & circled digits
+        self.window.pitch_entry.set_text("0, ⑤")
+        fields2 = self.window.build_note_draft().to_anki_fields()
+        self.assertEqual(
+            fields2["PitchPosition"],
+            "<ol><li><span>[0]</span></li><li><span>[5]</span></li></ol>",
+        )
+        self.assertEqual(fields2["PitchCategories"], "heiban,nakadaka")
+
+        # 3) Clearing pitch_entry clears PitchPosition and hides badge
+        self.window.pitch_entry.set_text("")
+        fields3 = self.window.build_note_draft().to_anki_fields()
+        self.assertEqual(fields3["PitchPosition"], "")
+        self.assertEqual(fields3["PitchCategories"], "")
+        self.assertFalse(self.window.pitch_badge.get_visible())
+
 
 if __name__ == "__main__":
     unittest.main()
