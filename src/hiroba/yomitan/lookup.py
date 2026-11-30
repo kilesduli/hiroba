@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
-from hiroba.models import CompoundComponent, LookupResult, TermEntry
+from hiroba.models import (
+    CompoundComponent,
+    LookupResult,
+    SentenceToken,
+    TermEntry,
+    strip_bold_tags,
+)
 
 logger = logging.getLogger(__name__)
 from hiroba.yomitan.database import DictionaryDatabase
@@ -21,6 +28,91 @@ from hiroba.yomitan.furigana import (
 )
 from hiroba.yomitan.structured_content import render_glossary
 from hiroba.yomitan.tokenizer import MorphTokenizer
+
+_CONTENT_POS_SET = frozenset(
+    {
+        "名詞",
+        "代名詞",
+        "動詞",
+        "形容詞",
+        "形状詞",
+        "副詞",
+        "連体詞",
+        "感動詞",
+        "接続詞",
+        "接頭詞",
+        "接頭辞",
+    }
+)
+_PUNCT_POS_SET = frozenset({"記号", "補助記号", "空白"})
+_CLAUSE_PARTICLES = frozenset(
+    {
+        "は",
+        "が",
+        "を",
+        "に",
+        "へ",
+        "で",
+        "と",
+        "から",
+        "まで",
+        "より",
+        "も",
+        "けど",
+        "けれど",
+        "けれども",
+        "ので",
+        "のに",
+        "ば",
+        "なら",
+        "か",
+        "ね",
+        "よ",
+        "わ",
+    }
+)
+_SUBSIDIARY_VERBS = frozenset({"いる", "ある", "くる", "いく", "みる", "おく", "しまう", "おる"})
+_PREDICATE_POS_SET = frozenset({"動詞", "形容詞", "形状詞"})
+_INFLECTION_AUX_BASES = frozenset(
+    {
+        "ない",
+        "た",
+        "だ",
+        "ます",
+        "れる",
+        "られる",
+        "せる",
+        "させる",
+        "たい",
+        "う",
+        "よう",
+        "ぬ",
+        "ん",
+        "ず",
+        "まい",
+        "らしい",
+        "そう",
+        "べし",
+    }
+)
+_BOLD_SPLIT_RE = re.compile(r"(<b>.*?</b>)", re.IGNORECASE | re.DOTALL)
+_SENTENCE_END_PUNCT = frozenset("。！？!?\n")
+
+
+def _is_sentence_heuristic_fallback(text: str) -> bool:
+    """Fallback sentence detector when no morphological tokenizer is installed."""
+    if not text:
+        return False
+    if any(ch in _SENTENCE_END_PUNCT for ch in text):
+        return True
+    if "、" in text and len(text) >= 6:
+        return True
+    if len(text) >= 12:
+        return True
+    if len(text) >= 7 and any(p in text[1:-1] for p in ("は", "が", "を", "に", "で", "と")):
+        return True
+    return False
+
 
 _MAX_SCAN_LEN = 24
 _MAX_COMPOUND_SPAN = 16
@@ -232,18 +324,204 @@ class YomitanLookupEngine:
         logger.debug("[查词] %r 无精确命中，进入词典 DP 切分", query)
         return self._decompose_compound(query)
 
+    def is_sentence(self, text: str) -> bool:
+        """Classify whether ``text`` is a sentence/clause (True) or a single word/phrase (False)."""
+        cleaned = strip_bold_tags(text or "").strip()
+        if not cleaned:
+            return False
+
+        # Explicit sentence-ending punctuation or multiline text is always a sentence
+        if any(ch in _SENTENCE_END_PUNCT for ch in cleaned):
+            return True
+        if "、" in cleaned and len(cleaned) >= 6:
+            return True
+
+        # Exact dictionary entries (e.g. idioms/proverbs like 十中八九) are words, not sentences
+        try:
+            if self._lookup_single(cleaned, max_results=1):
+                return False
+        except Exception:
+            pass
+
+        tok = self.tokenizer
+        if tok is not None and tok.is_available:
+            raw_tokens = tok.tokenize(cleaned)
+            non_punct = [
+                t for t in raw_tokens if t.pos not in _PUNCT_POS_SET and t.surface.strip()
+            ]
+            if len(non_punct) <= 1:
+                return False
+
+            # Detect single conjugated verb/adj (+ trailing aux or て + subsidiary verb like 食べている)
+            first_pos = non_punct[0].pos
+            has_clause_particle = any(
+                t.pos == "助詞" and t.surface in _CLAUSE_PARTICLES for t in non_punct
+            )
+            if first_pos in _PREDICATE_POS_SET and not has_clause_particle:
+                if all(t.pos == "助動詞" for t in non_punct[1:]):
+                    return False
+                if (
+                    len(non_punct) >= 3
+                    and non_punct[1].surface in ("て", "で")
+                    and non_punct[2].base_form in _SUBSIDIARY_VERBS
+                    and all(t.pos in ("助動詞", "助詞") for t in non_punct[3:])
+                ):
+                    return False
+
+            content_tokens = [t for t in non_punct if t.pos in _CONTENT_POS_SET]
+            has_predicate = any(t.pos in _PREDICATE_POS_SET for t in non_punct) or any(
+                t.pos == "助動詞" and t.base_form in ("です", "だ", "ます") for t in non_punct
+            )
+
+            # Clause particle connecting multiple segments -> sentence
+            if has_clause_particle and len(content_tokens) >= 2:
+                return True
+            if has_clause_particle and has_predicate:
+                return True
+            # Multiple content words with a predicate (e.g. 昨日買った本 / すぐ行く)
+            if len(content_tokens) >= 2 and has_predicate and len(cleaned) >= 5:
+                return True
+            # 3+ independent content words (e.g. long headline or clause without particles)
+            if len(content_tokens) >= 3 and len(cleaned) >= 7:
+                return True
+            return False
+
+        return _is_sentence_heuristic_fallback(cleaned)
+
+    def analyze_sentence_tokens(self, sentence: str) -> list[SentenceToken]:
+        """Split a sentence into clickable SentenceToken chips with exact character spans."""
+        plain = strip_bold_tags(sentence or "")
+        if not plain.strip():
+            return []
+
+        tok = self.tokenizer
+        if tok is not None and tok.is_available:
+            raw_tokens = tok.tokenize(plain)
+            if raw_tokens:
+                # Align every MorphToken to exact [start, end) offsets in ``plain``
+                positioned: list[tuple[Any, int, int]] = []
+                cursor = 0
+                for mt in raw_tokens:
+                    surf = mt.surface
+                    if not surf:
+                        continue
+                    idx = plain.find(surf, cursor)
+                    if idx == -1:
+                        idx = cursor
+                    start = idx
+                    end = min(len(plain), start + len(surf))
+                    cursor = end
+                    positioned.append((mt, start, end))
+
+                # Merge predicate (動詞/形容詞/形状詞) + immediately following inflection auxiliaries
+                # (e.g. 来 + ない -> 来ない [lemma=来る], 買っ + た -> 買った [lemma=買う])
+                merged: list[SentenceToken] = []
+                i = 0
+                while i < len(positioned):
+                    mt, start, end = positioned[i]
+                    surf = plain[start:end]
+                    pos = mt.pos or ""
+                    base = mt.base_form if (mt.base_form and mt.base_form != "*") else surf
+                    reading = mt.reading or surf
+
+                    if pos in _PREDICATE_POS_SET:
+                        j = i + 1
+                        while j < len(positioned):
+                            nxt, n_start, n_end = positioned[j]
+                            if n_start != end:
+                                break
+                            nxt_base = nxt.base_form if (nxt.base_form and nxt.base_form != "*") else nxt.surface
+                            if nxt.pos == "助動詞" and nxt_base in _INFLECTION_AUX_BASES:
+                                end = n_end
+                                reading += nxt.reading or nxt.surface
+                                j += 1
+                            else:
+                                break
+                        surf = plain[start:end]
+                        i = j
+                    else:
+                        i += 1
+
+                    is_punct = (pos in _PUNCT_POS_SET) or (not surf.strip()) or all(
+                        ch in _SENTENCE_BREAKS or ch.isspace() for ch in surf
+                    )
+                    is_content = (pos in _CONTENT_POS_SET) and not is_punct
+                    merged.append(
+                        SentenceToken(
+                            surface=surf,
+                            base_form=base,
+                            reading=reading,
+                            pos=pos,
+                            start=start,
+                            end=end,
+                            is_content_word=is_content,
+                            is_punctuation=is_punct,
+                        )
+                    )
+                return merged
+
+        # Fallback when no morphological tokenizer is installed: use dictionary DP components
+        dp_res = self._decompose_compound(plain)
+        fallback_tokens: list[SentenceToken] = []
+        cursor = 0
+        for comp in dp_res.components:
+            surf = comp.text
+            if not surf:
+                continue
+            idx = plain.find(surf, cursor)
+            if idx == -1:
+                idx = cursor
+            start = idx
+            end = min(len(plain), start + len(surf))
+            cursor = end
+            is_punct = (not surf.strip()) or all(ch in _SENTENCE_BREAKS or ch.isspace() for ch in surf)
+            base = comp.entries[0].expression if comp.entries else surf
+            is_content = (not is_punct) and (has_kanji(surf) or len(surf) >= 2 or bool(comp.entries))
+            fallback_tokens.append(
+                SentenceToken(
+                    surface=surf,
+                    base_form=base,
+                    reading=comp.reading or surf,
+                    pos="",
+                    start=start,
+                    end=end,
+                    is_content_word=is_content,
+                    is_punctuation=is_punct,
+                )
+            )
+        return fallback_tokens
+
+    def _annotate_plain_furigana(self, plain: str) -> str:
+        if not plain or not has_kanji(plain):
+            return plain
+        tok = self.tokenizer
+        if tok is not None and tok.is_available:
+            res = self._decompose_with_tokenizer(plain, tok)
+            if res is not None and res.suggested_furigana:
+                return res.suggested_furigana
+        res = self._decompose_compound(plain)
+        return res.suggested_furigana or plain
+
     def annotate_sentence_furigana(self, sentence: str) -> str:
-        """Return Anki bracket furigana for a sentence using MeCab/Sudachi or dictionary DP."""
+        """Return Anki bracket furigana for a sentence, preserving ``<b>...</b>`` target highlights."""
         cleaned = (sentence or "").strip()
         if not cleaned or not has_kanji(cleaned):
             return cleaned
-        tok = self.tokenizer
-        if tok is not None and tok.is_available:
-            res = self._decompose_with_tokenizer(cleaned, tok)
-            if res is not None and res.suggested_furigana:
-                return res.suggested_furigana
-        res = self._decompose_compound(cleaned)
-        return res.suggested_furigana or cleaned
+        if "<b>" not in cleaned.lower():
+            return self._annotate_plain_furigana(cleaned)
+
+        parts: list[str] = []
+        for chunk in _BOLD_SPLIT_RE.split(cleaned):
+            if not chunk:
+                continue
+            low = chunk.lower()
+            if low.startswith("<b>") and low.endswith("</b>"):
+                inner = chunk[3:-4]
+                annotated_inner = self._annotate_plain_furigana(inner)
+                parts.append(f"<b>{annotated_inner}</b>")
+            else:
+                parts.append(self._annotate_plain_furigana(chunk))
+        return "".join(parts)
 
     def lookup_sentence_prefix(self, sentence: str, offset: int = 0) -> LookupResult:
         """Look up the longest matching word or compound starting at sentence[offset:]."""

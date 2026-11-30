@@ -644,6 +644,86 @@ class TestHirobaUI(unittest.TestCase):
         self.assertEqual(fields3["PitchCategories"], "")
         self.assertFalse(self.window.pitch_badge.get_visible())
 
+    def test_ergonomic_sentence_token_chips_selection_and_keep_sentence(self) -> None:
+        from hiroba.models import SentenceToken
+
+        # Attach rich fake sentence helpers onto fake lookup_engine
+        def _fake_is_sentence(text: str) -> bool:
+            return "。" in text or "は" in text
+
+        def _fake_tokens(sentence: str) -> list[SentenceToken]:
+            # "私は中国人です。"
+            return [
+                SentenceToken("私", "私", "わたし", "名詞", 0, 1, True, False),
+                SentenceToken("は", "は", "は", "助詞", 1, 2, False, False),
+                SentenceToken("中国人", "中国人", "ちゅうごくじん", "名詞", 2, 5, True, False),
+                SentenceToken("です", "です", "です", "助動詞", 5, 7, False, False),
+                SentenceToken("。", "。", "。", "記号", 7, 8, False, True),
+            ]
+
+        def _fake_annotate(sentence: str) -> str:
+            return sentence.replace("私", "私[わたし]").replace("中国人", "中国人[ちゅうごくじん]")
+
+        self.lookup_engine.is_sentence = _fake_is_sentence  # type: ignore[attr-defined]
+        self.lookup_engine.analyze_sentence_tokens = _fake_tokens  # type: ignore[attr-defined]
+        self.lookup_engine.annotate_sentence_furigana = _fake_annotate  # type: ignore[attr-defined]
+
+        # 1) Pasting a full sentence into top box and clicking Lookup stages it with Token Chips
+        self.window.clear_fields()
+        self.window.expression_entry.set_text("私は中国人です。")
+        self.window.trigger_lookup()
+        self.assertEqual(self.window.expression_entry.get_text(), "")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は中国人です。")
+        self.assertEqual(self.window.get_card_type(), CardType.SENTENCE)
+        self.assertTrue(self.window.sentence_tokens_revealer.get_reveal_child())
+        self.assertEqual(len(self.window._sentence_tokens), 5)
+
+        # 2) Clicking token chip [中国人] (index 2) sets Expression, bolds ONLY 中国人,
+        # syncs bold SentenceFurigana, switches to context card type, and runs lookup!
+        self.window.select_sentence_token(2)
+        self.assertEqual(self.window.expression_entry.get_text(), "中国人")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は<b>中国人</b>です。")
+        self.assertEqual(
+            self.window.sentence_furigana_entry.get_text(),
+            "私[わたし]は<b>中国人[ちゅうごくじん]</b>です。",
+        )
+        self.assertEqual(self.window.get_card_type(), CardType.WORD_AND_SENTENCE)
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
+
+        # 3) Clicking a different token [私] (index 0) cleanly moves <b> without leaving stale tags!
+        self.window.set_card_type(CardType.CLICK)
+        self.window.select_sentence_token(0)
+        self.assertEqual(self.window.expression_entry.get_text(), "私")
+        self.assertEqual(_get_text(self.window.sentence_view), "<b>私</b>は中国人です。")
+        # Keeps user's chosen CLICK card type!
+        self.assertEqual(self.window.get_card_type(), CardType.CLICK)
+
+        # 4) Shift+Click (extend_selection=True) to index 2 selects phrase "私は中国人"
+        self.window.select_sentence_token(2, extend_selection=True)
+        self.assertEqual(self.window.expression_entry.get_text(), "私は中国人")
+        self.assertEqual(_get_text(self.window.sentence_view), "<b>私は中国人</b>です。")
+
+        # 5) Highlighting text inside sentence_view reveals "选中设为词条" and sets target cleanly
+        buf = self.window.sentence_view.get_buffer()
+        it1 = buf.get_iter_at_offset(5)  # inside "<b>私は中国人</b>です。" -> "中国人"
+        it2 = buf.get_iter_at_offset(8)
+        buf.select_range(it1, it2)
+        self.assertTrue(self.window.selection_to_expr_btn.get_visible())
+        self.window.apply_sentence_selection_as_expression()
+        self.assertEqual(self.window.expression_entry.get_text(), "中国人")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は<b>中国人</b>です。")
+
+        # 6) With 保留例句 active, adding to Anki clears only word fields & keeps sentence + chips!
+        self.window.keep_sentence_btn.set_active(True)
+        self.anki.duplicates = []
+        self.window.check_duplicate_async("中国人")
+        before_count = len(self.anki.added_notes)
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), before_count + 1)
+        self.assertEqual(self.window.expression_entry.get_text(), "")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は中国人です。")
+        self.assertTrue(self.window.sentence_tokens_revealer.get_reveal_child())
+
 
 if __name__ == "__main__":
     unittest.main()

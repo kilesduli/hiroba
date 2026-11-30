@@ -123,8 +123,11 @@ class TestHotkeysAndShortcuts(unittest.TestCase):
         try:
             self.assertIn("Alt+R", win.clear_btn.get_tooltip_text() or "")
             win.trigger_clipboard_text_capture()
-            self.assertEqual(win.expression_entry.get_text(), "私は中国人です。")
+            buf = win.sentence_view.get_buffer()
+            sent_txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            self.assertEqual(sent_txt, "私は中国人です。")
             self.assertEqual(win.get_card_type(), CardType.SENTENCE)
+            self.assertTrue(win.sentence_tokens_revealer.get_reveal_child())
 
             # SettingsWindow shortcut editing persists to config and reloads MainWindow tooltips
             sw = SettingsWindow(services=services, transient_for=win)

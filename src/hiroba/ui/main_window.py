@@ -22,7 +22,10 @@ from hiroba.models import (
     LookupResult,
     OCRResult,
     PitchAccentEntry,
+    SentenceToken,
     TermEntry,
+    apply_bold_span,
+    strip_bold_tags,
 )
 from hiroba.ui.services import (
     UIServices,
@@ -129,6 +132,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._duplicate_note_ids: list[int] = []
         self._last_dup_dialog: Any | None = None
         self._last_lookup: LookupResult | None = None
+        self._sentence_tokens: list[SentenceToken] = []
+        self._token_buttons: list[Gtk.Button | None] = []
+        self._selected_token_range: tuple[int, int] | None = None
+        self._updating_sentence: bool = False
+        self._sentence_token_timeout_id: int | None = None
         self._settings_window: Any | None = None
 
         # Window geometry & styling
@@ -474,25 +482,42 @@ class MainWindow(Adw.ApplicationWindow):
         self.body_box.append(def_scroll)
 
         # Sentence
-        sent_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sent_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         sent_lbl = Gtk.Label(label="例句 / 原句 (Sentence)")
         sent_lbl.add_css_class("section-label")
         sent_lbl.set_halign(Gtk.Align.START)
         sent_lbl.set_hexpand(True)
 
+        self.selection_to_expr_btn = Gtk.Button(label="选中设为词条")
+        self.selection_to_expr_btn.add_css_class("suggested-action")
+        self.selection_to_expr_btn.add_css_class("tiny-btn")
+        self.selection_to_expr_btn.set_tooltip_text("将例句中鼠标选中的文字设为目标词条，自动标粗并查词")
+        self.selection_to_expr_btn.set_visible(False)
+        self.selection_to_expr_btn.connect("clicked", lambda *_: self.apply_sentence_selection_as_expression())
+
+        self.keep_sentence_btn = Gtk.ToggleButton(label="保留例句")
+        self.keep_sentence_btn.add_css_class("flat")
+        self.keep_sentence_btn.add_css_class("tiny-btn")
+        self.keep_sentence_btn.set_tooltip_text("制卡后保留当前例句与词块，方便连续点选句中多个生词")
+
         bold_btn = Gtk.Button(label="标粗词条")
         bold_btn.add_css_class("flat")
         bold_btn.add_css_class("tiny-btn")
-        bold_btn.set_tooltip_text("在例句中用 <b>词条</b> 高亮当前单词")
+        bold_btn.set_tooltip_text("在例句中用 <b>词条</b> 高亮当前单词并同步例句振假名")
         bold_btn.connect("clicked", lambda *_: self.highlight_expression_in_sentence())
 
         sent_header.append(sent_lbl)
+        sent_header.append(self.selection_to_expr_btn)
+        sent_header.append(self.keep_sentence_btn)
         sent_header.append(bold_btn)
         self.body_box.append(sent_header)
 
         self.sentence_view = Gtk.TextView()
         self.sentence_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
         self.sentence_view.set_accepts_tab(False)
+        sent_buf = self.sentence_view.get_buffer()
+        sent_buf.connect("changed", self._on_sentence_changed)
+        sent_buf.connect("notify::has-selection", self._on_sentence_selection_changed)
         sent_scroll = Gtk.ScrolledWindow()
         sent_scroll.add_css_class("compact-text-frame")
         sent_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -500,6 +525,34 @@ class MainWindow(Adw.ApplicationWindow):
         sent_scroll.set_max_content_height(100)
         sent_scroll.set_child(self.sentence_view)
         self.body_box.append(sent_scroll)
+
+        # Interactive MeCab Token Chips bar (1-click word mining from sentence)
+        self.sentence_tokens_revealer = Gtk.Revealer()
+        self.sentence_tokens_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.sentence_tokens_revealer.set_transition_duration(150)
+        self.sentence_tokens_revealer.set_reveal_child(False)
+
+        tokens_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        tokens_bar.add_css_class("token-chips-bar")
+
+        tokens_hint_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.tokens_hint_label = Gtk.Label(label="点选句中词块设为目标词（Shift+点击可连选短语）")
+        self.tokens_hint_label.add_css_class("status-caption")
+        self.tokens_hint_label.set_halign(Gtk.Align.START)
+        self.tokens_hint_label.set_hexpand(True)
+        tokens_hint_row.append(self.tokens_hint_label)
+        tokens_bar.append(tokens_hint_row)
+
+        self.sentence_tokens_flow = Gtk.FlowBox()
+        self.sentence_tokens_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.sentence_tokens_flow.set_homogeneous(False)
+        self.sentence_tokens_flow.set_column_spacing(3)
+        self.sentence_tokens_flow.set_row_spacing(4)
+        self.sentence_tokens_flow.set_max_children_per_line(24)
+        tokens_bar.append(self.sentence_tokens_flow)
+
+        self.sentence_tokens_revealer.set_child(tokens_bar)
+        self.body_box.append(self.sentence_tokens_revealer)
 
         # Screenshot / Picture Preview Strip
         self.picture_revealer = Gtk.Revealer()
@@ -1190,13 +1243,317 @@ class MainWindow(Adw.ApplicationWindow):
         self.picture_attach_check.set_active(bool(self.config.ocr_attach_screenshot))
         self.picture_revealer.set_reveal_child(True)
 
+    def _set_sentence_programmatic(self, text: str) -> None:
+        self._updating_sentence = True
+        try:
+            _set_text(self.sentence_view, text)
+        finally:
+            self._updating_sentence = False
+
+    def _on_sentence_changed(self, _buf: Gtk.TextBuffer) -> None:
+        if self._updating_sentence:
+            return
+        self._schedule_sentence_tokens_refresh()
+
+    def _on_sentence_selection_changed(self, buf: Gtk.TextBuffer, _pspec: Any) -> None:
+        has_sel = bool(buf.get_has_selection())
+        if has_sel:
+            bounds = buf.get_selection_bounds()
+            if bounds:
+                sel_text = strip_bold_tags(buf.get_text(bounds[0], bounds[1], True)).strip()
+                has_sel = bool(sel_text)
+        self.selection_to_expr_btn.set_visible(has_sel)
+
+    def _schedule_sentence_tokens_refresh(self) -> None:
+        if self._sentence_token_timeout_id is not None:
+            GLib.source_remove(self._sentence_token_timeout_id)
+            self._sentence_token_timeout_id = None
+
+        text = _get_text(self.sentence_view).strip()
+        if not text:
+            self._clear_sentence_tokens()
+            return
+
+        def _fire() -> bool:
+            self._sentence_token_timeout_id = None
+            self.refresh_sentence_tokens()
+            return False
+
+        self._sentence_token_timeout_id = GLib.timeout_add(200, _fire)
+
+    def _clear_sentence_tokens(self) -> None:
+        if self._sentence_token_timeout_id is not None:
+            GLib.source_remove(self._sentence_token_timeout_id)
+            self._sentence_token_timeout_id = None
+        self._sentence_tokens = []
+        self._token_buttons = []
+        self._selected_token_range = None
+        child = self.sentence_tokens_flow.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.sentence_tokens_flow.remove(child)
+            child = nxt
+        self.sentence_tokens_revealer.set_reveal_child(False)
+        self.selection_to_expr_btn.set_visible(False)
+
+    def _is_sentence_text(self, text: str) -> bool:
+        cleaned = strip_bold_tags(text or "").strip()
+        if not cleaned:
+            return False
+        engine = self.services.lookup_engine
+        if engine is not None and hasattr(engine, "is_sentence"):
+            try:
+                return bool(engine.is_sentence(cleaned))
+            except Exception:
+                pass
+        return (
+            len(cleaned) >= 12
+            or any(p in cleaned for p in ("。", "！", "？", "!", "?", "\n"))
+            or ("、" in cleaned and len(cleaned) >= 6)
+        )
+
+    def _sync_sentence_furigana(self, sentence: str | None = None) -> None:
+        raw = (sentence if sentence is not None else _get_text(self.sentence_view)).strip()
+        if not raw:
+            self.sentence_furigana_entry.set_text("")
+            return
+        engine = self.services.lookup_engine
+        if engine is not None and hasattr(engine, "annotate_sentence_furigana"):
+            try:
+                annotated = engine.annotate_sentence_furigana(raw)
+                if annotated:
+                    self.sentence_furigana_entry.set_text(annotated)
+            except Exception:
+                pass
+
+    def _is_shift_pressed(self) -> bool:
+        try:
+            display = self.get_display()
+            if display is None:
+                return False
+            seat = display.get_default_seat()
+            if seat is None:
+                return False
+            keyboard = seat.get_keyboard()
+            if keyboard is None:
+                return False
+            return bool(keyboard.get_modifier_state() & Gdk.ModifierType.SHIFT_MASK)
+        except Exception:
+            return False
+
+    def refresh_sentence_tokens(self, sentence: str | None = None) -> None:
+        """Tokenize the current sentence and render interactive 1-click word chips."""
+        raw = sentence if sentence is not None else _get_text(self.sentence_view)
+        plain = strip_bold_tags(raw)
+        if not plain.strip():
+            self._clear_sentence_tokens()
+            return
+
+        tokens: list[SentenceToken] = []
+        engine = self.services.lookup_engine
+        if engine is not None and hasattr(engine, "analyze_sentence_tokens"):
+            try:
+                tokens = engine.analyze_sentence_tokens(plain)
+            except Exception:
+                tokens = []
+
+        if not tokens:
+            # Lightweight fallback when lookup_engine is None (e.g., standalone unit tests)
+            tokens = [
+                SentenceToken(
+                    surface=plain.strip(),
+                    base_form=plain.strip(),
+                    reading="",
+                    pos="",
+                    start=0,
+                    end=len(plain.strip()),
+                    is_content_word=True,
+                    is_punctuation=False,
+                )
+            ]
+
+        self._clear_sentence_tokens()
+        self._sentence_tokens = tokens
+        self._token_buttons = [None] * len(tokens)
+
+        for idx, tok in enumerate(tokens):
+            if tok.is_punctuation:
+                lbl = Gtk.Label(label=tok.surface)
+                lbl.add_css_class("token-punct")
+                lbl.set_valign(Gtk.Align.CENTER)
+                self.sentence_tokens_flow.append(lbl)
+                continue
+
+            btn = Gtk.Button(label=tok.surface)
+            btn.add_css_class("token-chip")
+            if not tok.is_content_word:
+                btn.add_css_class("token-chip-func")
+            tip_parts = [f"词块: {tok.surface}"]
+            if tok.base_form and tok.base_form != tok.surface:
+                tip_parts.append(f"原形: {tok.base_form}")
+            if tok.reading and tok.reading != tok.surface:
+                tip_parts.append(f"读音: {tok.reading}")
+            if tok.pos:
+                tip_parts.append(tok.pos)
+            tip_parts.append("点击设为词条 · Shift+点击连选短语")
+            btn.set_tooltip_text(" · ".join(tip_parts))
+            btn.connect(
+                "clicked",
+                lambda *_a, i=idx: self.select_sentence_token(
+                    i, extend_selection=self._is_shift_pressed()
+                ),
+            )
+            self._token_buttons[idx] = btn
+            self.sentence_tokens_flow.append(btn)
+
+        # Highlight matching token if a bolded span already exists in raw sentence
+        self._highlight_existing_bold_token(raw)
+        self.sentence_tokens_revealer.set_reveal_child(bool(tokens))
+
+    def _highlight_existing_bold_token(self, raw_sentence: str) -> None:
+        if "<b>" not in raw_sentence.lower():
+            return
+        low = raw_sentence.lower()
+        b_start = low.find("<b>")
+        b_end = low.find("</b>", b_start + 3)
+        if b_start == -1 or b_end == -1:
+            return
+        plain_start = len(strip_bold_tags(raw_sentence[:b_start]))
+        plain_end = plain_start + len(strip_bold_tags(raw_sentence[b_start + 3 : b_end]))
+        matched = [
+            i
+            for i, t in enumerate(self._sentence_tokens)
+            if not t.is_punctuation and t.start >= plain_start and t.end <= plain_end
+        ]
+        if matched:
+            self._set_active_token_range((matched[0], matched[-1]))
+
+    def _set_active_token_range(self, token_range: tuple[int, int] | None) -> None:
+        self._selected_token_range = token_range
+        lo, hi = token_range if token_range is not None else (-1, -1)
+        for idx, btn in enumerate(self._token_buttons):
+            if btn is None:
+                continue
+            if lo <= idx <= hi:
+                btn.add_css_class("token-chip-active")
+            else:
+                btn.remove_css_class("token-chip-active")
+
+    def select_sentence_token(self, index: int, *, extend_selection: bool = False) -> None:
+        """Select one token (or a Shift+click range) from the sentence chips as target Expression."""
+        if not (0 <= index < len(self._sentence_tokens)):
+            return
+        if extend_selection and self._selected_token_range is not None:
+            anchor = self._selected_token_range[0]
+            lo, hi = min(anchor, index), max(anchor, index)
+        else:
+            lo = hi = index
+
+        self._set_active_token_range((lo, hi))
+        plain = strip_bold_tags(_get_text(self.sentence_view))
+        start = self._sentence_tokens[lo].start
+        end = self._sentence_tokens[hi].end
+        if lo == hi:
+            tok = self._sentence_tokens[lo]
+            target_expr = (
+                tok.base_form
+                if (tok.base_form and tok.base_form != "*")
+                else tok.surface
+            )
+        else:
+            target_expr = plain[start:end].strip()
+
+        if not target_expr:
+            return
+        self._apply_sentence_target_selection(target_expr, start, end)
+
+    def apply_sentence_selection_as_expression(self) -> None:
+        """Use the currently highlighted text inside sentence_view as the target Expression."""
+        buf = self.sentence_view.get_buffer()
+        bounds = buf.get_selection_bounds()
+        if not bounds:
+            return
+        it_start, it_end = bounds
+        raw_before = buf.get_text(buf.get_start_iter(), it_start, True)
+        raw_selected = buf.get_text(it_start, it_end, True)
+        plain_selected = strip_bold_tags(raw_selected)
+        stripped = plain_selected.strip()
+        if not stripped:
+            return
+        lead_ws = len(plain_selected) - len(plain_selected.lstrip())
+        plain_start = len(strip_bold_tags(raw_before)) + lead_ws
+        plain_end = plain_start + len(stripped)
+        self._set_active_token_range(None)
+        self._apply_sentence_target_selection(stripped, plain_start, plain_end)
+        self._highlight_existing_bold_token(_get_text(self.sentence_view))
+        self.selection_to_expr_btn.set_visible(False)
+
+    def _preferred_context_card_type(self) -> CardType:
+        """Return preferred Lapis card type for word-with-sentence mining."""
+        cfg_ct = (self.config.default_card_type or "").strip().lower()
+        if cfg_ct in (
+            CardType.WORD_AND_SENTENCE.value,
+            CardType.CLICK.value,
+            CardType.AUDIO.value,
+        ):
+            return CardType(cfg_ct)
+        return CardType.WORD_AND_SENTENCE
+
+    def _apply_sentence_target_selection(
+        self, target_expr: str, plain_start: int, plain_end: int
+    ) -> None:
+        raw_sent = _get_text(self.sentence_view)
+        bolded = apply_bold_span(raw_sent, plain_start, plain_end)
+        self._set_sentence_programmatic(bolded)
+        self._sync_sentence_furigana(bolded)
+
+        # Reset stale word-specific fields while preserving Sentence, Picture, and Token Chips
+        self._clear_word_fields()
+        self.expression_entry.set_text(target_expr)
+
+        # Auto-switch from Vocab/Sentence to a context-aware card type; keep user's Click/Audio/Word+Sent choice
+        if self.get_card_type() in (CardType.VOCAB, CardType.SENTENCE):
+            self.set_card_type(self._preferred_context_card_type())
+
+        self.status_label.set_text(f"已选定词条: {target_expr}")
+        if self.services.lookup_engine is not None:
+            self.trigger_lookup(auto_fill_if_empty=True, allow_sentence_redirect=False)
+        else:
+            self._maybe_auto_fetch_audio(reset_source_order=True)
+
+    def stage_sentence(
+        self,
+        text: str,
+        *,
+        auto_card_type: bool = True,
+        clear_expression: bool = True,
+    ) -> None:
+        """Stage a detected sentence into Sentence view and reveal 1-click Token Chips."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        if clear_expression:
+            self._clear_word_fields()
+        self._set_sentence_programmatic(cleaned)
+        self.refresh_sentence_tokens(cleaned)
+        self._sync_sentence_furigana(cleaned)
+        if auto_card_type:
+            self.set_card_type(CardType.SENTENCE)
+        self.status_label.set_text("检测到句子：点选下方词块设为词条，或直接制整句卡")
+
     def highlight_expression_in_sentence(self) -> None:
         expr = self.expression_entry.get_text().strip()
         sent = _get_text(self.sentence_view)
-        if not expr or not sent or f"<b>{expr}</b>" in sent:
+        if not expr or not sent:
             return
-        if expr in sent:
-            _set_text(self.sentence_view, sent.replace(expr, f"<b>{expr}</b>", 1))
+        plain = strip_bold_tags(sent)
+        idx = plain.find(expr)
+        if idx == -1:
+            return
+        bolded = apply_bold_span(plain, idx, idx + len(expr))
+        self._set_sentence_programmatic(bolded)
+        self._sync_sentence_furigana(bolded)
+        self._highlight_existing_bold_token(bolded)
 
     # ------------------------------------------------------------------
     # Draft Construction & Clear
@@ -1239,16 +1596,14 @@ class MainWindow(Adw.ApplicationWindow):
             picture_path=picture_path,
         )
 
-    def clear_fields(self) -> None:
+    def _clear_word_fields(self) -> None:
+        """Clear word-specific fields while keeping Sentence, Picture, MiscInfo, and Token Chips."""
         self.expression_entry.set_text("")
         self.reading_entry.set_text("")
         self._set_furigana_programmatic("", manual=False)
         _set_text(self.main_def_view, "")
-        _set_text(self.sentence_view, "")
-        self.sentence_furigana_entry.set_text("")
         _set_text(self.glossary_view, "")
         self.hint_entry.set_text("")
-        self.misc_info_entry.set_text("")
         self._duplicate_note_ids = []
 
         self._pitch_position_html = ""
@@ -1272,6 +1627,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._audio_source_overridden = False
         self._current_audio_source = self._default_concrete_audio_source()
         self._sync_audio_source_button()
+
+    def clear_fields(self) -> None:
+        self._clear_word_fields()
+        self._set_sentence_programmatic("")
+        self.sentence_furigana_entry.set_text("")
+        self._clear_sentence_tokens()
+        self.misc_info_entry.set_text("")
         self.set_picture_attachment(None)
         self.status_label.set_text("已清空")
         self.focus_expression()
@@ -1284,31 +1646,43 @@ class MainWindow(Adw.ApplicationWindow):
         self, payload: CapturePayload, auto_lookup: bool = True
     ) -> None:
         """Populate form fields from a browser extension /api/capture payload."""
-        if payload.expression:
-            self.expression_entry.set_text(payload.expression.strip())
-        if payload.reading:
-            self.reading_entry.set_text(payload.reading.strip())
-        if payload.definition:
-            _set_text(self.main_def_view, payload.definition.strip())
-        if payload.sentence:
-            _set_text(self.sentence_view, payload.sentence.strip())
-
-        if payload.is_sentence:
-            self.set_card_type(CardType.SENTENCE)
-        elif payload.sentence and self.get_card_type() == CardType.VOCAB:
-            # Keep user's default card type unless explicitly sentence capture
-            pass
+        expr = (payload.expression or "").strip()
+        sent = (payload.sentence or "").strip()
 
         misc_parts = [p for p in (payload.title.strip(), payload.url.strip()) if p]
         if misc_parts:
             self.misc_info_entry.set_text(" · ".join(misc_parts))
 
-        if auto_lookup and payload.expression and self.services.lookup_engine is not None:
-            self.trigger_lookup(auto_fill_if_empty=not bool(payload.definition))
-        elif payload.expression or payload.reading:
+        # Pure sentence capture (no separate target word) -> stage into Sentence + Token Chips
+        if payload.is_sentence and (not expr or expr == sent):
+            target_sent = sent or expr
+            self.stage_sentence(target_sent, auto_card_type=True, clear_expression=True)
+            self.show_toast(f"已捕获句子: {target_sent[:20]}")
+            return
+
+        if expr:
+            self.expression_entry.set_text(expr)
+        if payload.reading:
+            self.reading_entry.set_text(payload.reading.strip())
+        if payload.definition:
+            _set_text(self.main_def_view, payload.definition.strip())
+        if sent:
+            self._set_sentence_programmatic(sent)
+            self.refresh_sentence_tokens(sent)
+            self._sync_sentence_furigana(sent)
+
+        if payload.is_sentence:
+            self.set_card_type(CardType.SENTENCE)
+
+        if auto_lookup and expr and self.services.lookup_engine is not None:
+            self.trigger_lookup(
+                auto_fill_if_empty=not bool(payload.definition),
+                allow_sentence_redirect=not bool(sent),
+            )
+        elif expr or payload.reading:
             self._maybe_auto_fetch_audio()
 
-        self.show_toast(f"已捕获: {payload.expression[:24]}")
+        self.show_toast(f"已捕获: {expr[:24]}")
 
     def apply_lookup_result(
         self, result: LookupResult, auto_fill_if_empty: bool = False
@@ -1650,19 +2024,18 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_toast(result.error or "OCR 未识别到文字")
             return
 
-        # Heuristic: long text or sentence punctuation -> Sentence mode, else Expression
-        is_sentence = len(text) > 12 or any(p in text for p in ("。", "！", "？", "\n", "、"))
-        if is_sentence:
-            _set_text(self.sentence_view, text)
-            if not self.expression_entry.get_text().strip():
-                self.expression_entry.set_text(text)
-                self.set_card_type(CardType.SENTENCE)
-            self.show_toast(f"OCR 识别到句子 ({result.backend})")
+        if self._is_sentence_text(text):
+            self.stage_sentence(
+                text,
+                auto_card_type=True,
+                clear_expression=not bool(self.expression_entry.get_text().strip()),
+            )
+            self.show_toast(f"OCR 识别到句子 ({result.backend})：可点选下方词块设为词条")
         else:
             self.expression_entry.set_text(text)
             self.show_toast(f"OCR 识别: {text}")
             if self.services.lookup_engine is not None:
-                self.trigger_lookup(auto_fill_if_empty=True)
+                self.trigger_lookup(auto_fill_if_empty=True, allow_sentence_redirect=False)
 
     # ------------------------------------------------------------------
     # Async Actions
@@ -1690,12 +2063,28 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services.run_async(_work, _ok, _err)
 
-    def trigger_lookup(self, auto_fill_if_empty: bool = True) -> None:
+    def trigger_lookup(
+        self,
+        auto_fill_if_empty: bool = True,
+        *,
+        allow_sentence_redirect: bool = True,
+    ) -> None:
         expr = self.expression_entry.get_text().strip()
         if not expr:
             self.show_toast("请先输入要查询的单词")
             self.focus_expression()
             return
+
+        # Smart single-entry routing: pasting a full sentence into top box stages it with Token Chips
+        if (
+            allow_sentence_redirect
+            and not _get_text(self.sentence_view).strip()
+            and self._is_sentence_text(expr)
+        ):
+            self.stage_sentence(expr, auto_card_type=True, clear_expression=True)
+            self.show_toast("检测到句子：点选下方词块即可查词制卡")
+            return
+
         engine = self.services.lookup_engine
         if engine is None:
             self.show_toast("尚未初始化 Yomitan 词典引擎")
@@ -1992,14 +2381,17 @@ class MainWindow(Adw.ApplicationWindow):
             if not cleaned:
                 self.show_toast("剪贴板中没有文本")
                 return
-            is_sent = len(cleaned) >= 14 or any(p in cleaned for p in ("。", "！", "？", "\n"))
-            payload = CapturePayload(
-                expression=cleaned,
-                sentence=cleaned if is_sent else "",
-                is_sentence=is_sent,
-            )
-            self.apply_capture_payload(payload, auto_lookup=True)
-            self.show_toast(f"已从剪贴板取词: {cleaned[:18]}")
+            if self._is_sentence_text(cleaned):
+                self.stage_sentence(cleaned, auto_card_type=True, clear_expression=True)
+                self.show_toast(f"已从剪贴板捕获句子: {cleaned[:18]}")
+            else:
+                payload = CapturePayload(
+                    expression=cleaned,
+                    sentence="",
+                    is_sentence=False,
+                )
+                self.apply_capture_payload(payload, auto_lookup=True)
+                self.show_toast(f"已从剪贴板取词: {cleaned[:18]}")
 
         def _err(exc: Exception) -> None:
             self._set_busy(False, "剪贴板取词失败")
@@ -2010,7 +2402,7 @@ class MainWindow(Adw.ApplicationWindow):
     def trigger_add_to_anki(self, *, force_duplicate: bool = False) -> None:
         draft = self.build_note_draft()
         if not draft.expression and draft.sentence and draft.card_type == CardType.SENTENCE:
-            draft.expression = draft.sentence
+            draft.expression = strip_bold_tags(draft.sentence)
         if not draft.expression:
             self.show_toast("请先填写单词或句子")
             self.focus_expression()
@@ -2043,7 +2435,15 @@ class MainWindow(Adw.ApplicationWindow):
             self.add_btn.set_sensitive(True)
             self._set_busy(False, f"已添加 #{note_id}")
             self.show_toast(f"✓ 已添加到 Anki (#{note_id})")
-            self.clear_fields()
+            if self.keep_sentence_btn.get_active() and _get_text(self.sentence_view).strip():
+                plain_sent = strip_bold_tags(_get_text(self.sentence_view))
+                self._clear_word_fields()
+                self._set_sentence_programmatic(plain_sent)
+                self._sync_sentence_furigana(plain_sent)
+                self._set_active_token_range(None)
+                self.status_label.set_text(f"已添加 #{note_id}（已保留例句，可继续点选下一个词）")
+            else:
+                self.clear_fields()
 
         def _err(exc: Exception) -> None:
             self.add_btn.set_sensitive(True)

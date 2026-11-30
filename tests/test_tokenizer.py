@@ -142,6 +142,92 @@ class TestMorphologicalTokenizerAndHybridLookup(unittest.TestCase):
         self.assertEqual(tok.backend_name, "none")
         self.assertIn("mecab-ipadic", tok.detail)
 
+    def test_sentence_detection_token_chips_and_bold_furigana(self) -> None:
+        zpath = self.tmp / "sent_dict.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("index.json", json.dumps({"title": "Test Dict", "format": 3, "revision": "1"}))
+            zf.writestr(
+                "term_bank_1.json",
+                json.dumps(
+                    [
+                        ["十中八九", "じっちゅうはっく", "n", "", 90, ["十有八九"], 1, ""],
+                    ],
+                    ensure_ascii=False,
+                ),
+            )
+        fake_outputs = {
+            "中国人": "中国人\t名詞,一般,*,*,*,*,中国人,チュウゴクジン,チュウゴクジン\nEOS\n",
+            "食べている": (
+                "食べ\t動詞,自立,*,*,一段,連用形,食べる,タベ,タベ\n"
+                "て\t助詞,接続助詞,*,*,*,*,て,テ,テ\n"
+                "いる\t動詞,非自立,*,*,一段,基本形,いる,イル,イル\nEOS\n"
+            ),
+            "来なかった": (
+                "来\t動詞,自立,*,*,カ変・来ル,未然形,来る,コ,コ\n"
+                "なかっ\t助動詞,*,*,*,特殊・ナイ,連用タ接続,ない,ナカッ,ナカッ\n"
+                "た\t助動詞,*,*,*,特殊・タ,基本形,た,タ,タ\nEOS\n"
+            ),
+            "彼は十中八九来ないと思う。": (
+                "彼\t名詞,代名詞,一般,*,*,*,彼,カレ,カレ\n"
+                "は\t助詞,係助詞,*,*,*,*,は,ハ,ワ\n"
+                "十中八九\t名詞,副詞可能,*,*,*,*,十中八九,ジュッチュウハック,ジュッチューハック\n"
+                "来\t動詞,自立,*,*,カ変・来ル,未然形,来る,コ,コ\n"
+                "ない\t助動詞,*,*,*,特殊・ナイ,基本形,ない,ナイ,ナイ\n"
+                "と\t助詞,格助詞,引用,*,*,*,と,ト,ト\n"
+                "思う\t動詞,自立,*,*,五段・ワ行促音便,基本形,思う,オモウ,オモウ\n"
+                "。\t記号,句点,*,*,*,*,。,。,。\nEOS\n"
+            ),
+            "彼は": "彼\t名詞,代名詞,一般,*,*,*,彼,カレ,カレ\nは\t助詞,係助詞,*,*,*,*,は,ハ,ワ\nEOS\n",
+            "十中八九": "十中八九\t名詞,副詞可能,*,*,*,*,十中八九,ジュッチュウハック,ジュッチューハック\nEOS\n",
+            "来ないと思う。": (
+                "来\t動詞,自立,*,*,カ変・来ル,未然形,来る,コ,コ\n"
+                "ない\t助動詞,*,*,*,特殊・ナイ,基本形,ない,ナイ,ナイ\n"
+                "と\t助詞,格助詞,引用,*,*,*,と,ト,ト\n"
+                "思う\t動詞,自立,*,*,五段・ワ行促音便,基本形,思う,オモウ,オモウ\n"
+                "。\t記号,句点,*,*,*,*,。,。,。\nEOS\n"
+            ),
+            "私は中国人です": (
+                "私\t名詞,代名詞,一般,*,*,*,私,ワタシ,ワタシ\n"
+                "は\t助詞,係助詞,*,*,*,*,は,ハ,ワ\n"
+                "中国人\t名詞,一般,*,*,*,*,中国人,チュウゴクジン,チュウゴクジン\n"
+                "です\t助動詞,*,*,*,特殊・デス,基本形,です,デス,デス\nEOS\n"
+            ),
+        }
+        tok = MorphTokenizer(
+            mecab_runner=_make_fake_mecab_runner(fake_outputs),
+            which_fn=lambda name: "/usr/bin/mecab" if name == "mecab" else None,
+            backend_override="mecab",
+        )
+        db = DictionaryDatabase(self.tmp / "sent.db")
+        try:
+            db.import_zip(zpath)
+            engine = YomitanLookupEngine(db, tokenizer=tok, use_morphological=True)
+
+            # Words vs sentences
+            self.assertFalse(engine.is_sentence("中国人"))
+            self.assertFalse(engine.is_sentence("食べている"))
+            self.assertFalse(engine.is_sentence("来なかった"))
+            self.assertTrue(engine.is_sentence("彼は十中八九来ないと思う。"))
+            self.assertTrue(engine.is_sentence("私は中国人です"))
+
+            # Token chips merge verb + inflectional auxiliary (来 + ない -> 来ない, lemma=来る)
+            tokens = engine.analyze_sentence_tokens("彼は十中八九来ないと思う。")
+            surfaces = [t.surface for t in tokens]
+            self.assertEqual(surfaces, ["彼", "は", "十中八九", "来ない", "と", "思う", "。"])
+            konai = tokens[3]
+            self.assertEqual(konai.base_form, "来る")
+            self.assertTrue(konai.is_content_word)
+            self.assertEqual("彼は十中八九来ないと思う。"[konai.start : konai.end], "来ない")
+            self.assertFalse(tokens[1].is_content_word)  # は
+            self.assertTrue(tokens[-1].is_punctuation)  # 。
+
+            # Bold-preserving sentence furigana
+            bold_furi = engine.annotate_sentence_furigana("彼は<b>十中八九</b>来ないと思う。")
+            self.assertIn("<b>十中八九[じゅっちゅうはっく]</b>", bold_furi)
+            self.assertIn("彼[かれ]は", bold_furi)
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,22 @@ _BLOCK_HTML_TAG_RE = re.compile(
 )
 _BR_BEFORE_NL_RE = re.compile(r"(<br\s*/?>)[ \t]*\n", re.IGNORECASE)
 _NL_BEFORE_BR_RE = re.compile(r"\n[ \t]*(<br\s*/?>)", re.IGNORECASE)
+_BOLD_TAG_RE = re.compile(r"</?b>", re.IGNORECASE)
+
+
+def strip_bold_tags(text: str) -> str:
+    """Remove ``<b>`` and ``</b>`` tags from a sentence string."""
+    if not text:
+        return ""
+    return _BOLD_TAG_RE.sub("", text)
+
+
+def apply_bold_span(sentence: str, start: int, end: int) -> str:
+    """Strip any existing ``<b>`` tags and bold the exact ``[start:end]`` slice."""
+    plain = strip_bold_tags(sentence)
+    if not plain or start < 0 or end <= start or end > len(plain):
+        return plain
+    return f"{plain[:start]}<b>{plain[start:end]}</b>{plain[end:]}"
 
 
 def text_to_anki_html(text: str) -> str:
@@ -168,6 +184,20 @@ class CompoundComponent:
     furigana: str
     summary: str = ""
     entries: list[TermEntry] = field(default_factory=list)
+
+
+@dataclass
+class SentenceToken:
+    """Clickable token chip extracted from a Japanese sentence."""
+
+    surface: str
+    base_form: str
+    reading: str
+    pos: str
+    start: int
+    end: int
+    is_content_word: bool = True
+    is_punctuation: bool = False
 
 
 @dataclass

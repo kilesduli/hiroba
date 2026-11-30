@@ -200,3 +200,50 @@ window.lapis-main-window {
 .status-dot-pending {
   background-color: #9a9996;
 }
+
+/* Interactive MeCab sentence token chips */
+.token-chips-bar {
+  background-color: var(--card-bg-color);
+  border: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+  border-radius: 8px;
+  padding: 5px 7px;
+}
+
+.token-chip {
+  min-height: 22px;
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.token-chip:hover {
+  background-color: color-mix(in srgb, @accent_bg_color 18%, transparent);
+}
+
+.token-chip-func {
+  opacity: 0.62;
+  background-color: transparent;
+  padding: 2px 5px;
+}
+
+.token-chip-func:hover {
+  opacity: 0.95;
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.token-chip-active,
+.token-chip-active:hover {
+  opacity: 1.0;
+  background-color: @accent_bg_color;
+  color: @accent_fg_color;
+  font-weight: 600;
+}
+
+.token-punct {
+  font-size: 12px;
+  opacity: 0.52;
+  padding: 0 2px;
+}
