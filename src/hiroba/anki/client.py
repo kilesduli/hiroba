@@ -269,3 +269,25 @@ class AnkiConnectClient:
         if note_id is None:
             raise AnkiConnectError("AnkiConnect returned null note ID from addNote.")
         return int(note_id)
+
+    def update_note_fields(
+        self,
+        note_id: int,
+        fields: dict[str, str],
+        model_name: str | None = None,
+    ) -> None:
+        """Update specific fields on an existing Anki note via ``updateNoteFields``."""
+        if not fields:
+            return
+        outgoing = dict(fields)
+        if model_name:
+            try:
+                valid_fields = self.model_field_names(model_name)
+            except AnkiConnectError:
+                valid_fields = []
+            if valid_fields:
+                valid_set = set(valid_fields)
+                outgoing = {k: v for k, v in outgoing.items() if k in valid_set}
+        if not outgoing:
+            return
+        self.invoke("updateNoteFields", note={"id": int(note_id), "fields": outgoing})

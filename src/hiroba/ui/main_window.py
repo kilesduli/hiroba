@@ -2582,6 +2582,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self.status_label.set_text(f"已添加 #{note_id}（已保留例句，可继续点选下一个词）")
             else:
                 self.clear_fields()
+            self._maybe_post_add_llm_pitch(note_id, draft)
 
         def _err(exc: Exception) -> None:
             self.add_btn.set_sensitive(True)
@@ -2592,6 +2593,88 @@ class MainWindow(Adw.ApplicationWindow):
                 return
             self._set_busy(False, "添加失败")
             self.show_toast(f"添加失败: {msg}", timeout=5)
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _is_llm_configured(self) -> bool:
+        if (self.config.llm_api_key or "").strip():
+            return True
+        base = (self.config.llm_base_url or "").strip().lower()
+        return any(h in base for h in ("127.0.0.1", "localhost", "::1"))
+
+    def _maybe_post_add_llm_pitch(self, note_id: int, draft: LapisNoteDraft) -> None:
+        """Asynchronously analyze Japanese word pitch via LLM and patch the newly added Anki note."""
+        if not getattr(self.config, "llm_auto_pitch_after_add", False):
+            return
+        if draft.language != "ja":
+            return
+        if draft.card_type == CardType.SENTENCE:
+            return
+        expr = (draft.expression or "").strip()
+        if not expr or self._is_sentence_text(expr):
+            return
+        if (draft.pitch_position or "").strip():
+            return
+
+        llm = self.services.llm
+        anki = self.services.anki
+        if llm is None or anki is None:
+            return
+        if not hasattr(llm, "analyze_pitch") or not hasattr(anki, "update_note_fields"):
+            return
+        if not self._is_llm_configured():
+            return
+
+        reading = (draft.expression_reading or "").strip()
+        plain_sent = strip_bold_tags(draft.sentence or "").strip()
+
+        def _work() -> tuple[str, str, str] | None:
+            hint, is_va = llm.analyze_pitch(
+                expr,
+                reading=reading,
+                sentence=plain_sent,
+            )
+            entries = safe_parse_pitch_hint(
+                hint,
+                reading=reading,
+                source="AI",
+                is_verb_or_adj=is_va,
+            )
+            if not entries:
+                return None
+            pitch_html, pitch_cat = safe_format_pitch_fields(
+                entries,
+                reading,
+                is_verb_or_adj=is_va,
+            )
+            if not pitch_html:
+                return None
+            anki.update_note_fields(
+                note_id,
+                {
+                    "PitchPosition": pitch_html,
+                    "PitchCategories": pitch_cat,
+                },
+                model_name=draft.model_name,
+            )
+            pos_str = "/".join(f"[{p.position}]" for p in entries[:3])
+            return pos_str, pitch_html, pitch_cat
+
+        def _ok(res: tuple[str, str, str] | None) -> None:
+            if not res:
+                return
+            pos_str, pitch_html, pitch_cat = res
+            logger.info(
+                "[声调补充] 已为卡片 #%d (%s) 回写声调: PitchPosition=%s, PitchCategories=%s",
+                note_id,
+                expr,
+                pitch_html,
+                pitch_cat,
+            )
+            self.show_toast(f"✓ 已为「{expr}」自动补充声调 {pos_str}")
+
+        def _err(exc: Exception) -> None:
+            logger.warning("[声调补充] 卡片 #%d (%s) 声调分析或回写失败: %s", note_id, expr, exc)
 
         self.services.run_async(_work, _ok, _err)
 

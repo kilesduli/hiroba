@@ -375,6 +375,55 @@ class LLMClient:
             raw_response=raw_response,
         )
 
+    def analyze_pitch(
+        self,
+        expression: str,
+        reading: str = "",
+        sentence: str = "",
+    ) -> tuple[str, bool]:
+        """Lightweight LLM call dedicated to Japanese pitch accent analysis.
+
+        Returns ``(pitch_hint, is_verb_or_adj)`` such as ``("5 (中高)", False)``.
+        """
+        expr = expression.strip()
+        if not expr:
+            raise LLMError("Cannot analyze pitch for an empty expression.")
+
+        system_prompt = (
+            "You are a Tokyo standard Japanese pitch accent (アクセント) expert. "
+            "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
+            "containing these exact keys:\n"
+            '- "pitch_hint": downstep number and category (e.g. "0 (平板)", "1 (頭高)", "5 (中高)", "2 (尾高)", "2 (起伏)"), '
+            'or "" if genuinely uncertain. Strictly follow Japanese mora (拍) counting rules:\n'
+            "  * 促音 (っ / ッ) counts as 1 independent mora.\n"
+            "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
+            "merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
+            "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
+            '  * Example: 十中八九 (じっちゅうはっく) = 7 moras [じ, っ, ちゅ, う, は, っ, く] -> "5 (中高)".\n'
+            '- "is_verb_or_adj": boolean, true if the word is a verb or i-adjective (起伏式 when downstep > 0), else false.\n'
+        )
+        user_lines = [f"Word: {expr}"]
+        if reading.strip():
+            user_lines.append(f"Reading: {reading.strip()}")
+        if sentence.strip():
+            user_lines.append(f"Context sentence: {sentence.strip()}")
+
+        raw = self._chat_completion(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "\n".join(user_lines)},
+            ],
+            temperature=0.0,
+            max_tokens=96,
+        )
+        parsed = _extract_json_dict(raw)
+        if parsed is None:
+            cleaned = _THINK_TAG_RE.sub("", raw).strip()
+            return cleaned, False
+        hint = _coerce_str(parsed.get("pitch_hint"))
+        is_va = bool(parsed.get("is_verb_or_adj", False))
+        return hint, is_va
+
     def ocr_image(self, image_path: Path | str) -> str:
         """Extract Japanese or English text from an image using an OpenAI-compatible Vision model."""
         data_uri = _encode_image_to_data_uri(Path(image_path))

@@ -453,6 +453,44 @@ class HirobaApplication(Adw.Application):
         )
         try:
             note_id = self.services.anki.add_lapis_note(draft)
+            # Optional background LLM pitch enrichment for Japanese words when no pitch dict matched
+            if (
+                self.config.llm_auto_pitch_after_add
+                and lang == "ja"
+                and card_type != CardType.SENTENCE
+                and not pitch_pos
+                and self.services.llm is not None
+                and hasattr(self.services.llm, "analyze_pitch")
+                and hasattr(self.services.anki, "update_note_fields")
+                and (
+                    (self.config.llm_api_key or "").strip()
+                    or any(
+                        h in (self.config.llm_base_url or "").lower()
+                        for h in ("127.0.0.1", "localhost", "::1")
+                    )
+                )
+            ):
+                import threading
+                from hiroba.ui.services import safe_parse_pitch_hint
+
+                def _enrich() -> None:
+                    try:
+                        hint, is_va = self.services.llm.analyze_pitch(
+                            expr, reading=reading, sentence=(payload.sentence or "").strip()
+                        )
+                        entries = safe_parse_pitch_hint(hint, reading=reading, source="AI", is_verb_or_adj=is_va)
+                        p_html, p_cat = safe_format_pitch_fields(entries, reading, is_verb_or_adj=is_va)
+                        if p_html:
+                            self.services.anki.update_note_fields(
+                                note_id,
+                                {"PitchPosition": p_html, "PitchCategories": p_cat},
+                                model_name=draft.model_name,
+                            )
+                            logger.info("[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)", note_id, expr, p_html, p_cat)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[声调补充] 快捷卡片 #%d 失败: %s", note_id, exc)
+
+                threading.Thread(target=_enrich, daemon=True).start()
             return {"ok": True, "note_id": note_id}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}

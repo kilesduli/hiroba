@@ -724,6 +724,78 @@ class TestHirobaUI(unittest.TestCase):
         self.assertEqual(_get_text(self.window.sentence_view), "私は中国人です。")
         self.assertTrue(self.window.sentence_tokens_revealer.get_reveal_child())
 
+    def test_post_add_llm_pitch_enrichment_and_toggle(self) -> None:
+        updated_calls: list[tuple[int, dict[str, str], str | None]] = []
+        pitch_calls: list[tuple[str, str, str]] = []
+
+        def fake_update(note_id: int, fields: dict[str, str], model_name: str | None = None) -> None:
+            updated_calls.append((note_id, dict(fields), model_name))
+
+        def fake_analyze_pitch(expression: str, reading: str = "", sentence: str = "") -> tuple[str, bool]:
+            pitch_calls.append((expression, reading, sentence))
+            return "0 (平板)", False
+
+        self.anki.update_note_fields = fake_update  # type: ignore[attr-defined]
+        self.llm.analyze_pitch = fake_analyze_pitch  # type: ignore[attr-defined]
+        self.config.llm_api_key = "sk-test"
+        self.config.llm_auto_pitch_after_add = True
+        self.anki.duplicates = []
+
+        # 1) Japanese word without pitch -> adds card, then LLM analyzes pitch & patches Anki note!
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.WORD_AND_SENTENCE)
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        _set_text(self.window.sentence_view, "私は<b>学生</b>です。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(pitch_calls), 1)
+        self.assertEqual(pitch_calls[0], ("学生", "がくせい", "私は学生です。"))
+        self.assertEqual(len(updated_calls), 1)
+        nid, patched, model_name = updated_calls[0]
+        self.assertEqual(patched["PitchPosition"], "<span>[0]</span>")
+        self.assertEqual(patched["PitchCategories"], "heiban")
+        self.assertEqual(model_name, "Lapis")
+
+        # 2) Already has pitch -> skips LLM call!
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.VOCAB)
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        self.window.pitch_entry.set_text("0")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(pitch_calls), 1)
+
+        # 3) Full sentence card -> skips LLM pitch!
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.SENTENCE)
+        _set_text(self.window.sentence_view, "私は学生です。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(pitch_calls), 1)
+
+        # 4) English card -> skips Japanese pitch!
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.VOCAB)
+        self.window.expression_entry.set_text("ephemeral")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(pitch_calls), 1)
+
+        # 5) Toggle OFF in SettingsWindow -> skips LLM pitch!
+        sw = SettingsWindow(services=self.services, transient_for=self.window)
+        try:
+            self.assertTrue(sw.llm_auto_pitch_row.get_active())
+            sw.llm_auto_pitch_row.set_active(False)
+            sw.apply_to_config()
+            self.assertFalse(self.config.llm_auto_pitch_after_add)
+        finally:
+            sw.destroy()
+
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.VOCAB)
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(pitch_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

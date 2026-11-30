@@ -398,6 +398,49 @@ class TestLLMClient(unittest.TestCase):
             self.assertEqual(resolve_log_level(), logging.WARNING)
 
     @mock.patch("hiroba.llm.client.requests.post")
+    def test_analyze_pitch_and_update_note_fields(self, mock_post: mock.Mock) -> None:
+        mock_post.return_value = _mock_response(
+            json_data={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"pitch_hint": "5 (中高)", "is_verb_or_adj": false}'
+                        }
+                    }
+                ]
+            }
+        )
+        hint, is_va = self.client.analyze_pitch("十中八九", reading="じっちゅうはっく")
+        self.assertEqual(hint, "5 (中高)")
+        self.assertFalse(is_va)
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent_json["max_tokens"], 96)
+        self.assertIn("促音 (っ / ッ)", sent_json["messages"][0]["content"])
+
+        with mock.patch("hiroba.anki.client.requests.post") as anki_post:
+            captured: list[dict] = []
+
+            def fake_anki(url: str, json: dict, timeout: float) -> mock.Mock:
+                captured.append(json)
+                if json["action"] == "modelFieldNames":
+                    return _mock_response(json_data={"result": LAPIS_22_FIELDS, "error": None})
+                return _mock_response(json_data={"result": None, "error": None})
+
+            anki_post.side_effect = fake_anki
+            ac = AnkiConnectClient()
+            ac.update_note_fields(
+                1700000099,
+                {"PitchPosition": "<span>[5]</span>", "PitchCategories": "nakadaka", "Bogus": "drop"},
+                model_name="Lapis",
+            )
+            upd = [c for c in captured if c["action"] == "updateNoteFields"][0]
+            self.assertEqual(upd["params"]["note"]["id"], 1700000099)
+            self.assertEqual(
+                upd["params"]["note"]["fields"],
+                {"PitchPosition": "<span>[5]</span>", "PitchCategories": "nakadaka"},
+            )
+
+    @mock.patch("hiroba.llm.client.requests.post")
     def test_analyze_expression_graceful_fallback_on_non_json(self, mock_post: mock.Mock) -> None:
         mock_post.return_value = _mock_response(
             json_data={"choices": [{"message": {"content": "意思是：吃（动词）"}}]}

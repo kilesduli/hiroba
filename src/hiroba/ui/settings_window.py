@@ -336,6 +336,19 @@ class SettingsWindow(Adw.PreferencesWindow):
         api_group.add(self.llm_test_row)
 
         page.add(api_group)
+
+        auto_group = Adw.PreferencesGroup(
+            title="AI 自动化增强",
+            description="在后台自动补全词典缺失的元数据，不阻塞制卡流程",
+        )
+        self.llm_auto_pitch_row = Adw.SwitchRow(
+            title="制卡后自动用 AI 补充日语声调",
+            subtitle="添加日语单词（或句中选词）到 Anki 且当前无声调时，后台调用 LLM 分析音调并回写卡片",
+        )
+        self.llm_auto_pitch_row.set_active(bool(self.config.llm_auto_pitch_after_add))
+        auto_group.add(self.llm_auto_pitch_row)
+
+        page.add(auto_group)
         self.add(page)
 
     def _detect_llm_preset_index(self) -> int:
@@ -1584,6 +1597,7 @@ class SettingsWindow(Adw.PreferencesWindow):
         lang_idx = self.llm_lang_row.get_selected()
         if 0 <= lang_idx < len(self._target_langs):
             self.config.llm_target_lang = self._target_langs[lang_idx]
+        self.config.llm_auto_pitch_after_add = bool(self.llm_auto_pitch_row.get_active())
 
         # OCR (drag-order + enable switches)
         self.config.ocr_backend = "auto"

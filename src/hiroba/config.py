@@ -52,6 +52,7 @@ class AppConfig:
     llm_target_lang: str = "简体中文"
     llm_temperature: float = 0.2
     llm_timeout: int = 45
+    llm_auto_pitch_after_add: bool = True
 
     # OCR
     ocr_backend: str = "auto"  # legacy override; "auto" uses ocr_backend_order + ocr_enabled_backends
