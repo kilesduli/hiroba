@@ -316,15 +316,14 @@ class LLMClient:
                 '(empty string if no sentence provided)\n'
                 '- "sentence_furigana": Anki furigana bracket syntax for the context sentence '
                 '(empty string if no sentence provided)\n'
-                '- "pitch_hint": Japanese pitch accent downstep number and category if known '
-                '(e.g. "0 (平板)", "5 (中高)"), or empty string if uncertain. '
+                '- "pitch_hint": Japanese pitch accent downstep number ONLY (e.g. "0", "1", "4", or "0, 2"), '
+                "without category words, or empty string if uncertain. "
                 "When counting moras (拍) for the downstep position, strictly follow standard Japanese mora rules:\n"
                 "  * 促音 (っ / ッ) counts as 1 independent mora (do NOT exclude it).\n"
                 "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
                 "do NOT count as separate moras; they merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
                 "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
-                '  * Example: 十中八九 (じっちゅうはっく) has 7 moras [じ, っ, ちゅ, う, は, っ, く]; '
-                'downstep after は -> "5 (中高)".\n'
+                '  * Example: 十中八九 (1:じ 2:っ 3:ちゅ 4:う 5:は 6:っ 7:く, drop after は) -> "5".\n'
                 f'- "notes": brief memory tip or nuance in {target_lang} (may be empty)\n'
             )
             mode_desc = "full Japanese sentence" if is_sentence else "Japanese word or compound expression"
@@ -396,7 +395,7 @@ class LLMClient:
     ) -> tuple[str, bool]:
         """Lightweight LLM call dedicated to Japanese pitch accent analysis.
 
-        Returns ``(pitch_hint, is_verb_or_adj)`` such as ``("5 (中高)", False)``.
+        Returns ``(pitch_hint, is_verb_or_adj)`` such as ``("4", False)``.
         """
         expr = expression.strip()
         if not expr:
@@ -406,16 +405,16 @@ class LLMClient:
             "You are a Tokyo standard Japanese pitch accent (アクセント / NHK日本語発音アクセント新辞典) expert. "
             "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
             "containing these exact keys:\n"
-            '- "pitch_hint": downstep number and category (e.g. "0 (平板)", "1 (頭高)", "4 (中高)", "2 (尾高)", "2 (起伏)"), '
+            '- "pitch_hint": downstep number ONLY (e.g. "0", "1", "4", or "0, 2"), without any category names, '
             'or "" if genuinely uncertain.\n'
             "  * If a numbered Moras list is provided below (e.g. 1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん), "
             "USE THOSE EXACT MORA NUMBERS to locate the downstep (下げ核) — do NOT recount raw characters!\n"
             "  * Strictly follow Japanese mora (拍) rules: 促音 (っ / ッ), 長音 (ー), and 撥音 (ん / ン) each count as 1 mora; "
             "拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ / ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) merge with the preceding kana into 1 mora.\n"
-            "  * Examples: 学生(1:が 2:く 3:せ 4:い) -> \"0 (平板)\"; "
-            "雨(1:あ 2:め) -> \"1 (頭高)\"; "
-            "中国人(1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん, drop after く) -> \"4 (中高)\".\n"
-            '- "is_verb_or_adj": boolean, true if the word is a verb or i-adjective (起伏式 when downstep > 0), else false.\n'
+            '  * Examples: 学生(1:が 2:く 3:せ 4:い) -> "0"; '
+            '雨(1:あ 2:め) -> "1"; '
+            '中国人(1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん, drop after く) -> "4".\n'
+            '- "is_verb_or_adj": boolean, true if the word is a verb or i-adjective, else false.\n'
         )
         user_lines = [f"Word: {expr}"]
         if reading.strip():

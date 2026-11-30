@@ -1012,18 +1012,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         if unique_positions:
             pos_str = "/".join(f"[{pos}]" for pos in unique_positions[:3])
-            cat_str = self._pitch_categories.split(",")[0] if self._pitch_categories else ""
-            cat_cn = {
-                "heiban": "平板",
-                "atamadaka": "头高",
-                "nakadaka": "中高",
-                "odaka": "尾高",
-                "kifuku": "起伏",
-            }.get(cat_str, cat_str)
-            self.pitch_badge.set_text(f"音调 {pos_str}" + (f" {cat_cn}" if cat_cn else ""))
-            self.pitch_badge.set_tooltip_text(
-                f"Lapis PitchPosition: {pos_str} ({self._pitch_categories or 'auto'})"
-            )
+            self.pitch_badge.set_text(f"音调 {pos_str}")
+            self.pitch_badge.set_tooltip_text(f"Lapis PitchPosition: {pos_str}")
             self.pitch_badge.set_visible(True)
         else:
             self.pitch_badge.set_visible(False)

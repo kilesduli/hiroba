@@ -275,10 +275,10 @@ class TestTextScannerPureLogic(unittest.TestCase):
         self.assertEqual(result["quoteInner"], "明日はきっと晴れるでしょう！")
         self.assertEqual(result["afterQuote"], "本当にそうなればいいな。")
         self.assertEqual(result["multiline"], "二行目の新しい単語です。")
-        self.assertEqual(result["pitch0"], "[0] 平板")
-        self.assertEqual(result["pitch1"], "[1] 頭高")
-        self.assertEqual(result["pitchOdaka"], "[2] 尾高")
-        self.assertEqual(result["pitchNakadaka"], "[2] 中高")
+        self.assertEqual(result["pitch0"], "[0]")
+        self.assertEqual(result["pitch1"], "[1]")
+        self.assertEqual(result["pitchOdaka"], "[2]")
+        self.assertEqual(result["pitchNakadaka"], "[2]")
 
     def test_lookup_result_and_capture_payload_contract(self) -> None:
         """Verify compatibility with models.LookupResult.to_dict() and models.CapturePayload."""

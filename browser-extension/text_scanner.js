@@ -322,17 +322,11 @@
   }
 
   /**
-   * Formats a compact pitch accent label from pitch position + reading.
+   * Formats a compact numeric pitch accent label (e.g. "[0]", "[4]").
    */
-  function formatPitchLabel(position, reading) {
+  function formatPitchLabel(position) {
     if (typeof position !== "number" || !Number.isFinite(position)) return "";
-    if (position === 0) return `[0] 平板`;
-    if (position === 1) return `[1] 頭高`;
-    const moraLen = reading ? Array.from(reading.replace(/[ゃゅょぁぃぅぇぉャュョァィゥェォ]/g, "")).length : 0;
-    if (moraLen > 0 && position >= moraLen) {
-      return `[${position}] 尾高`;
-    }
-    return `[${position}] 中高`;
+    return `[${position}]`;
   }
 
   function filterCleanGlossaryLines(lines, expr) {
