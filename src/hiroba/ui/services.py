@@ -184,6 +184,28 @@ def summarize_entry_text(entry: TermEntry, max_items: int = 3) -> str:
     """Build a readable plain-text definition summary for MainDefinition."""
     parts = [g.strip() for g in entry.glossary_text if g and g.strip()]
     if parts:
+        # For English MDX dictionaries (OALDPE / LDOCE5++), skip redundant header/IPA/Word-family lines
+        from hiroba.language import detect_language
+
+        if detect_language(entry.expression) == "en" and len(parts) > 3:
+            expr_low = entry.expression.strip().lower()
+            filtered: list[str] = []
+            for p in parts:
+                pl = p.lower()
+                if pl == expr_low:
+                    continue
+                if pl in ("noun", "verb", "adjective", "adverb", "preposition", "conjunction", "pronoun", "interjection"):
+                    continue
+                if p.startswith("/") and p.endswith("/") and len(p) <= 48:
+                    continue
+                if pl.startswith(("word family", "related topics:", "opal ", "oxford ")) or p.isdigit():
+                    continue
+                filtered.append(p)
+                if len(filtered) >= max_items:
+                    break
+            if filtered:
+                return "\n".join(filtered)
+
         selected = parts[:max_items]
         use_newlines = len(selected) > 1 and any(
             ("\n" in p)

@@ -375,6 +375,8 @@ class HirobaApplication(Adw.Application):
         if not expr:
             return {"ok": False, "error": "词条为空"}
 
+        from hiroba.language import detect_language, extract_english_pos_from_entries
+
         reading = (payload.reading or "").strip()
         definition = (payload.definition or "").strip()
         glossary = ""
@@ -382,6 +384,12 @@ class HirobaApplication(Adw.Application):
         pitch_cat = ""
         freq_html = ""
         freq_sort = ""
+        part_of_speech = ""
+        lang = (
+            detect_language(expr or payload.sentence)
+            if self.config.auto_detect_language
+            else "ja"
+        )
 
         if self.services.lookup_engine is not None:
             try:
@@ -395,12 +403,15 @@ class HirobaApplication(Adw.Application):
                         definition = summarize_compound_result(res)
                 if res.exact_entries:
                     glossary = safe_format_glossary_html(res.exact_entries)
-                pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
+                    if lang == "en":
+                        part_of_speech = extract_english_pos_from_entries(res.exact_entries)
+                if lang == "ja":
+                    pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
                 freq_html, freq_sort = safe_format_frequency_fields(res.frequencies)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Quick-add lookup failed for %s: %s", expr, exc)
 
-        furigana = safe_build_furigana(expr, reading)
+        furigana = "" if lang == "en" else safe_build_furigana(expr, reading)
         try:
             card_type = (
                 CardType.SENTENCE
@@ -410,10 +421,20 @@ class HirobaApplication(Adw.Application):
         except ValueError:
             card_type = CardType.VOCAB
 
+        target_deck = (
+            (self.config.english_deck or "english")
+            if lang == "en"
+            else (self.config.default_deck or "japanese")
+        )
+        target_model = (
+            (self.config.english_model or "Hiroba English")
+            if lang == "en"
+            else (self.config.default_model or "Lapis")
+        )
         misc_parts = [p for p in (payload.title.strip(), payload.url.strip()) if p]
         draft = LapisNoteDraft(
-            deck_name=self.config.default_deck or "japanese",
-            model_name=self.config.default_model or "Lapis",
+            deck_name=target_deck,
+            model_name=target_model,
             expression=expr,
             expression_furigana=furigana,
             expression_reading=reading,
@@ -427,6 +448,8 @@ class HirobaApplication(Adw.Application):
             freq_sort=freq_sort,
             misc_info=" · ".join(misc_parts),
             tags=list(self.config.default_tags or ["hiroba"]),
+            language=lang,
+            part_of_speech=part_of_speech,
         )
         try:
             note_id = self.services.anki.add_lapis_note(draft)

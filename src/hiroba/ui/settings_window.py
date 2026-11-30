@@ -241,6 +241,38 @@ class SettingsWindow(Adw.PreferencesWindow):
         note_group.add(self.default_tags_row)
 
         page.add(note_group)
+
+        en_group = Adw.PreferencesGroup(
+            title="英文制卡与自动语言切换",
+            description="根据抓取或输入的文本自动识别日语 / 英文并切换牌组与模板",
+        )
+
+        self.auto_detect_lang_row = Adw.SwitchRow(
+            title="自动识别日语 / 英文模式",
+            subtitle="无需手动切换，抓取英文时自动进入英文制卡模式并切到英文牌组",
+        )
+        self.auto_detect_lang_row.set_active(bool(self.config.auto_detect_language))
+        en_group.add(self.auto_detect_lang_row)
+
+        self.english_deck_row = Adw.EntryRow(title="英文目标牌组 (English Deck)")
+        self.english_deck_row.set_text(self.config.english_deck or "english")
+        en_group.add(self.english_deck_row)
+
+        self.english_model_row = Adw.EntryRow(title="英文笔记类型 (English Model)")
+        self.english_model_row.set_text(self.config.english_model or "Hiroba English")
+        en_group.add(self.english_model_row)
+
+        self.install_en_model_row = Adw.ActionRow(
+            title="在 Anki 中创建英文模板",
+            subtitle="一键安装 Hiroba English 模板（16 字段，支持音标/词性/例句翻译及 5 种卡型）",
+        )
+        self.install_en_model_btn = Gtk.Button(label="一键创建")
+        self.install_en_model_btn.set_valign(Gtk.Align.CENTER)
+        self.install_en_model_btn.connect("clicked", lambda *_: self._create_english_model())
+        self.install_en_model_row.add_suffix(self.install_en_model_btn)
+        en_group.add(self.install_en_model_row)
+
+        page.add(en_group)
         self.add(page)
 
     # ------------------------------------------------------------------
@@ -1529,6 +1561,9 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.config.ankiconnect_api_key = self.anki_key_row.get_text().strip()
         self.config.default_deck = self.default_deck_row.get_text().strip() or "japanese"
         self.config.default_model = self.default_model_row.get_text().strip() or "Lapis"
+        self.config.auto_detect_language = bool(self.auto_detect_lang_row.get_active())
+        self.config.english_deck = self.english_deck_row.get_text().strip() or "english"
+        self.config.english_model = self.english_model_row.get_text().strip() or "Hiroba English"
 
         ct_idx = self.default_card_type_row.get_selected()
         if 0 <= ct_idx < len(CARD_TYPE_ITEMS):
@@ -1590,6 +1625,32 @@ class SettingsWindow(Adw.PreferencesWindow):
                 setattr(self.config, field_name, accel)
 
         return self.config
+
+    def _create_english_model(self) -> None:
+        anki = self.services.anki
+        if anki is None:
+            self._show_toast("AnkiConnect 客户端未初始化")
+            return
+        model_name = self.english_model_row.get_text().strip() or "Hiroba English"
+        deck_name = self.english_deck_row.get_text().strip() or "english"
+        self.install_en_model_btn.set_sensitive(False)
+
+        def _work() -> bool:
+            anki.create_deck(deck_name)
+            return bool(anki.ensure_english_model(model_name))
+
+        def _ok(created: bool) -> None:
+            self.install_en_model_btn.set_sensitive(True)
+            if created:
+                self._show_toast(f"✓ 已在 Anki 创建模板「{model_name}」与牌组「{deck_name}」")
+            else:
+                self._show_toast(f"模板「{model_name}」已存在，无需重复创建")
+
+        def _err(exc: Exception) -> None:
+            self.install_en_model_btn.set_sensitive(True)
+            self._show_toast(f"创建英文模板失败: {exc}")
+
+        self.services.run_async(_work, _ok, _err)
 
     def save_settings(self, path: Path | None = None) -> AppConfig:
         self.apply_to_config()

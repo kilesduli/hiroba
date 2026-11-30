@@ -11,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 import requests
 
@@ -293,9 +294,70 @@ class AudioService:
         out_path.write_bytes(s_resp.content)
         return out_path
 
-    def _fetch_google_tts(self, expression: str, reading: str, target_dir: Path) -> Path:
+    def _fetch_english_dict_audio(self, expression: str, _reading: str, target_dir: Path) -> Path:
+        """Fetch real English human pronunciation MP3 from Free Dictionary API."""
+        word = expression.strip().lower()
+        if not word or " " in word:
+            raise AudioError("English dictionary audio supports single words only.")
+        out_path = target_dir / _cache_filename("en_dict", word, "", "mp3")
+        if out_path.is_file() and out_path.stat().st_size > 256:
+            return out_path
+
+        try:
+            resp = requests.get(
+                f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(word)}",
+                headers={"User-Agent": _USER_AGENT},
+                timeout=min(self.timeout, 8.0),
+            )
+        except requests.RequestException as exc:
+            raise AudioError(f"English dictionary API request failed: {exc}") from exc
+
+        if resp.status_code != 200:
+            raise AudioError(f"English dictionary has no audio for {word!r}.")
+
+        audio_url = ""
+        try:
+            data = resp.json()
+            if isinstance(data, list):
+                for entry in data:
+                    for ph in (entry.get("phonetics") or []):
+                        candidate = str(ph.get("audio") or "").strip()
+                        if candidate.startswith(("http://", "https://")):
+                            audio_url = candidate
+                            # Prefer US/UK standard mp3 if available
+                            if "-us." in candidate or "-uk." in candidate:
+                                break
+                    if audio_url:
+                        break
+        except ValueError as exc:
+            raise AudioError(f"Invalid JSON from English dictionary API: {exc}") from exc
+
+        if not audio_url:
+            raise AudioError(f"English dictionary has no audio URL for {word!r}.")
+
+        try:
+            a_resp = requests.get(audio_url, headers={"User-Agent": _USER_AGENT}, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise AudioError(f"Failed to download English pronunciation audio: {exc}") from exc
+
+        if a_resp.status_code != 200 or len(a_resp.content) < 256:
+            raise AudioError(f"Invalid English audio payload (HTTP {a_resp.status_code}).")
+
+        out_path.write_bytes(a_resp.content)
+        return out_path
+
+    def _fetch_google_tts(
+        self,
+        expression: str,
+        reading: str,
+        target_dir: Path,
+        *,
+        lang: str = "ja",
+    ) -> Path:
         text = expression.strip() or reading.strip()
-        out_path = target_dir / _cache_filename("google_tts", text, reading, "mp3")
+        tl = "en" if lang == "en" else "ja"
+        cache_tag = f"google_tts_{tl}" if tl != "ja" else "google_tts"
+        out_path = target_dir / _cache_filename(cache_tag, text, "" if tl == "en" else reading, "mp3")
         if out_path.is_file() and out_path.stat().st_size > 256:
             return out_path
 
@@ -305,7 +367,7 @@ class AudioService:
                 params={
                     "ie": "UTF-8",
                     "q": text,
-                    "tl": "ja",
+                    "tl": tl,
                     "client": "tw-ob",
                 },
                 headers={"User-Agent": _USER_AGENT},
@@ -330,6 +392,7 @@ class AudioService:
         reading: str = "",
         output_dir: Path | None = None,
         source: str | None = None,
+        lang: str = "ja",
     ) -> tuple[Path, str]:
         """Fetch pronunciation audio and return ``(path, actual_source_id)``."""
         expr = expression.strip()
@@ -342,6 +405,29 @@ class AudioService:
             raise AudioError("Audio fetching is disabled (audio_source='none').")
 
         target_dir = self._get_audio_dir(output_dir)
+
+        if lang == "en":
+            en_fetchers: dict[str, Callable[[str, str, Path], Path]] = {
+                "en_dict": self._fetch_english_dict_audio,
+                "google_tts": lambda e, r, d: self._fetch_google_tts(e, r, d, lang="en"),
+            }
+            if chosen == "google_tts":
+                order = ["google_tts"]
+            else:
+                order = ["en_dict", "google_tts"]
+            errors: list[str] = []
+            logger.debug("[音频:EN] 请求英文发音: expr=%r, 顺序=%s", expr, order)
+            for name in order:
+                try:
+                    path = en_fetchers[name](expr, "", target_dir)
+                    reported = "google_tts" if name == "google_tts" else "en_dict"
+                    self.last_fetched_source = reported
+                    logger.debug("[音频:EN] 命中音源 %s -> %s", reported, path.name)
+                    return path, reported
+                except AudioError as exc:
+                    logger.debug("[音频:EN] 音源 %s 跳过: %s", name, exc)
+                    errors.append(f"{name}: {exc}")
+            raise AudioError("All English audio sources failed: " + "; ".join(errors))
 
         fetchers: dict[str, Callable[[str, str, Path], Path]] = {
             "jpod101": self._fetch_jpod101,
@@ -365,7 +451,7 @@ class AudioService:
         else:
             raise AudioError(f"Unknown audio source: {chosen!r}")
 
-        errors: list[str] = []
+        errors = []
         logger.debug("[音频] 请求发音: expr=%r, reading=%r, 顺序=%s", expr, read, order)
         for name in order:
             try:
@@ -385,6 +471,7 @@ class AudioService:
         reading: str = "",
         output_dir: Path | None = None,
         source: str | None = None,
+        lang: str = "ja",
     ) -> Path:
         """Fetch pronunciation audio using the configured source or ``auto`` cascade."""
         path, _actual = self.fetch_audio_with_source(
@@ -392,6 +479,7 @@ class AudioService:
             reading=reading,
             output_dir=output_dir,
             source=source,
+            lang=lang,
         )
         return path
 

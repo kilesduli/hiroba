@@ -38,6 +38,9 @@ class AppConfig:
     ankiconnect_api_key: str = ""
     default_deck: str = "japanese"
     default_model: str = "Lapis"
+    english_deck: str = "english"
+    english_model: str = "Hiroba English"
+    auto_detect_language: bool = True
     default_tags: list[str] = field(default_factory=lambda: ["hiroba"])
     default_card_type: str = "vocab"  # vocab | word_and_sentence | sentence | click | audio
 

@@ -84,23 +84,60 @@ class LapisNoteDraft:
     misc_info: str = ""
     tags: list[str] = field(default_factory=lambda: ["hiroba"])
 
+    # Language mode & English-specific fields ("ja" | "en")
+    language: str = "ja"
+    part_of_speech: str = ""
+    sentence_translation: str = ""
+
     # Optional local media attachments to upload via AnkiConnect storeMediaFile
     expression_audio_path: str | None = None
     sentence_audio_path: str | None = None
     picture_path: str | None = None
 
     def to_anki_fields(self) -> dict[str, str]:
-        """Convert draft into Lapis field dictionary (all 22 standard Lapis fields)."""
+        """Convert draft into target Anki model fields (Lapis 22-field or Hiroba English 16-field)."""
+        if self.language == "en" and self.model_name.strip().lower() not in ("lapis", "basic"):
+            return {
+                "Word": self.expression,
+                "Phonetic": self.expression_reading,
+                "PartOfSpeech": self.part_of_speech,
+                "WordAudio": self.expression_audio,
+                "MainDefinition": text_to_anki_html(self.main_definition),
+                "Glossary": text_to_anki_html(self.glossary),
+                "Sentence": text_to_anki_html(self.sentence),
+                "SentenceTranslation": text_to_anki_html(self.sentence_translation),
+                "SentenceAudio": self.sentence_audio,
+                "Picture": self.picture,
+                "Hint": text_to_anki_html(self.hint),
+                "IsWordAndSentenceCard": "x" if self.card_type == CardType.WORD_AND_SENTENCE else "",
+                "IsClickCard": "x" if self.card_type == CardType.CLICK else "",
+                "IsSentenceCard": "x" if self.card_type == CardType.SENTENCE else "",
+                "IsAudioCard": "x" if self.card_type == CardType.AUDIO else "",
+                "MiscInfo": text_to_anki_html(self.misc_info),
+            }
+
+        if self.language == "en" and self.model_name.strip().lower() == "basic":
+            front = self.sentence if self.card_type == CardType.SENTENCE and self.sentence else self.expression
+            back_parts = [p for p in (self.expression_reading, self.part_of_speech, self.main_definition, self.sentence_translation) if p]
+            return {
+                "Front": text_to_anki_html(front),
+                "Back": text_to_anki_html("\n".join(back_parts)),
+            }
+
         return {
             "Expression": self.expression,
-            "ExpressionFurigana": self.expression_furigana,
+            "ExpressionFurigana": "" if self.language == "en" else self.expression_furigana,
             "ExpressionReading": self.expression_reading,
             "ExpressionAudio": self.expression_audio,
             "SelectionText": text_to_anki_html(self.selection_text),
             "MainDefinition": text_to_anki_html(self.main_definition),
             "DefinitionPicture": self.definition_picture,
             "Sentence": text_to_anki_html(self.sentence),
-            "SentenceFurigana": text_to_anki_html(self.sentence_furigana),
+            "SentenceFurigana": (
+                text_to_anki_html(self.sentence_translation)
+                if self.language == "en" and self.sentence_translation and not self.sentence_furigana
+                else text_to_anki_html(self.sentence_furigana)
+            ),
             "SentenceAudio": self.sentence_audio,
             "Picture": self.picture,
             "Glossary": text_to_anki_html(self.glossary),
@@ -109,8 +146,8 @@ class LapisNoteDraft:
             "IsClickCard": "x" if self.card_type == CardType.CLICK else "",
             "IsSentenceCard": "x" if self.card_type == CardType.SENTENCE else "",
             "IsAudioCard": "x" if self.card_type == CardType.AUDIO else "",
-            "PitchPosition": self.pitch_position,
-            "PitchCategories": self.pitch_categories,
+            "PitchPosition": "" if self.language == "en" else self.pitch_position,
+            "PitchCategories": "" if self.language == "en" else self.pitch_categories,
             "Frequency": self.frequency,
             "FreqSort": self.freq_sort,
             "MiscInfo": text_to_anki_html(self.misc_info),
@@ -273,6 +310,8 @@ class LLMAnalysisResult:
     sentence_translation: str = ""
     sentence_furigana: str = ""
     pitch_hint: str = ""
+    part_of_speech: str = ""
+    language: str = "ja"
     notes: str = ""
     raw_response: str = ""
 

@@ -137,6 +137,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._selected_token_range: tuple[int, int] | None = None
         self._updating_sentence: bool = False
         self._sentence_token_timeout_id: int | None = None
+        self._language_mode: str = "ja"  # "ja" | "en"
         self._settings_window: Any | None = None
 
         # Window geometry & styling
@@ -339,6 +340,13 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self.pitch_entry.connect("changed", self._on_pitch_changed)
 
+        # English-only compact Part-of-Speech entry (shown in English mode instead of furigana + pitch)
+        self.pos_entry = Gtk.Entry()
+        self.pos_entry.set_hexpand(True)
+        self.pos_entry.set_placeholder_text("词性（如 noun / verb / adj. / phrasal verb）")
+        self.pos_entry.add_css_class("compact-entry")
+        self.pos_entry.set_visible(False)
+
         # Compact audio badge (visible when audio is attached or recording)
         self.audio_badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
         self.audio_badge_box.add_css_class("pill-audio")
@@ -356,6 +364,7 @@ class MainWindow(Adw.ApplicationWindow):
         furi_row.append(self.furigana_entry)
         furi_row.append(self.reset_furigana_btn)
         furi_row.append(self.pitch_entry)
+        furi_row.append(self.pos_entry)
         furi_row.append(self.audio_badge_box)
         card.append(furi_row)
 
@@ -384,8 +393,18 @@ class MainWindow(Adw.ApplicationWindow):
         self.deck_dropdown.set_selected(0)
         self.deck_dropdown.set_tooltip_text("目标 Anki 牌组")
 
+        self.lang_mode_btn = Gtk.Button(label="日语")
+        self.lang_mode_btn.add_css_class("flat")
+        self.lang_mode_btn.add_css_class("tiny-btn")
+        self.lang_mode_btn.set_tooltip_text("当前语言模式（根据抓取/输入内容自动切换，点击也可手动切换）")
+        self.lang_mode_btn.connect(
+            "clicked",
+            lambda *_: self.set_language_mode("en" if self._language_mode == "ja" else "ja"),
+        )
+
         meta_row.append(deck_lbl)
         meta_row.append(self.deck_dropdown)
+        meta_row.append(self.lang_mode_btn)
 
         # Badges container (pitch, freq, duplicate warning)
         self.badges_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -607,6 +626,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.sentence_furigana_entry.set_placeholder_text("例句振假名 (SentenceFurigana)")
         self.sentence_furigana_entry.add_css_class("compact-entry")
         adv_box.append(self.sentence_furigana_entry)
+
+        self.sentence_translation_entry = Gtk.Entry()
+        self.sentence_translation_entry.set_placeholder_text("例句翻译 (SentenceTranslation)")
+        self.sentence_translation_entry.add_css_class("compact-entry")
+        self.sentence_translation_entry.set_visible(False)
+        adv_box.append(self.sentence_translation_entry)
 
         gloss_lbl = Gtk.Label(label="详细词典释义 (Glossary HTML)")
         gloss_lbl.add_css_class("section-label")
@@ -856,13 +881,71 @@ class MainWindow(Adw.ApplicationWindow):
     # Auto-Furigana & Debounced Duplicate Check
     # ------------------------------------------------------------------
 
+    def _active_model_name(self) -> str:
+        if self._language_mode == "en":
+            return (self.config.english_model or "Hiroba English").strip()
+        return (self.config.default_model or "Lapis").strip()
+
+    def get_language_mode(self) -> str:
+        return self._language_mode
+
+    def set_language_mode(self, lang: str, *, sync_deck: bool = True) -> None:
+        """Switch UI, placeholders, deck, and note model between Japanese ('ja') and English ('en')."""
+        target = "en" if lang == "en" else "ja"
+        changed = target != self._language_mode
+        self._language_mode = target
+        is_en = target == "en"
+
+        self.lang_mode_btn.set_label("英文" if is_en else "日语")
+        if is_en:
+            self.expression_entry.set_placeholder_text("输入英文单词、短语或句子，如 ephemeral")
+            self.reading_entry.set_placeholder_text("IPA 音标，如 /ɪˈfemərəl/")
+        else:
+            self.expression_entry.set_placeholder_text("输入日语单词、复合词或整句，如 中国人")
+            self.reading_entry.set_placeholder_text("读音 / 假名，如 ちゅうごくじん")
+
+        self.furigana_entry.set_visible(not is_en)
+        self.reset_furigana_btn.set_visible((not is_en) and self._furigana_manual)
+        self.pitch_entry.set_visible(not is_en)
+        self.sentence_furigana_entry.set_visible(not is_en)
+        self.pos_entry.set_visible(is_en)
+        self.sentence_translation_entry.set_visible(is_en)
+        if is_en:
+            self.pitch_badge.set_visible(False)
+
+        if sync_deck and changed:
+            target_deck = (
+                (self.config.english_deck or "english")
+                if is_en
+                else (self.config.default_deck or "japanese")
+            )
+            self.set_selected_deck(target_deck)
+
+        if changed:
+            self._sync_audio_source_button()
+            self._schedule_duplicate_check()
+
+    def _auto_switch_language(self, text: str) -> str:
+        """Automatically switch JA/EN mode based on ``text`` when auto_detect_language is enabled."""
+        if not getattr(self.config, "auto_detect_language", True):
+            return self._language_mode
+        from hiroba.language import detect_language
+
+        detected = detect_language(text, default="en" if self._language_mode == "en" else "ja")
+        if detected != self._language_mode:
+            self.set_language_mode(detected, sync_deck=True)
+        return self._language_mode
+
     def _on_expression_changed(self, _entry: Gtk.Entry) -> None:
         expr = self.expression_entry.get_text().strip()
         if not expr:
             self._furigana_manual = False
             self.reset_furigana_btn.set_visible(False)
             self.dup_badge.set_visible(False)
-        self._sync_auto_furigana()
+        else:
+            self._auto_switch_language(expr)
+        if self._language_mode == "ja":
+            self._sync_auto_furigana()
         self._schedule_duplicate_check()
 
     def _on_reading_changed(self, _entry: Gtk.Entry) -> None:
@@ -1011,7 +1094,7 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         deck = self.get_selected_deck()
-        model = self.config.default_model or "Lapis"
+        model = self._active_model_name()
 
         def _work() -> list[int]:
             return anki.find_duplicates(expr, deck_name=deck, model_name=model)
@@ -1313,6 +1396,9 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def _sync_sentence_furigana(self, sentence: str | None = None) -> None:
+        if self._language_mode == "en":
+            self.sentence_furigana_entry.set_text("")
+            return
         raw = (sentence if sentence is not None else _get_text(self.sentence_view)).strip()
         if not raw:
             self.sentence_furigana_entry.set_text("")
@@ -1532,6 +1618,7 @@ class MainWindow(Adw.ApplicationWindow):
         cleaned = (text or "").strip()
         if not cleaned:
             return
+        self._auto_switch_language(cleaned)
         if clear_expression:
             self._clear_word_fields()
         self._set_sentence_programmatic(cleaned)
@@ -1560,11 +1647,11 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def build_note_draft(self) -> LapisNoteDraft:
-        """Build a LapisNoteDraft from the current widget values."""
+        """Build a LapisNoteDraft (Japanese Lapis or Hiroba English) from current widget values."""
         expr = self.expression_entry.get_text().strip()
         reading = self.reading_entry.get_text().strip()
-        furigana = self.furigana_entry.get_text().strip()
-        if not furigana and expr:
+        furigana = "" if self._language_mode == "en" else self.furigana_entry.get_text().strip()
+        if self._language_mode == "ja" and not furigana and expr:
             furigana = safe_build_furigana(expr, reading)
 
         tags = [t for t in self.tags_entry.get_text().split() if t]
@@ -1576,22 +1663,29 @@ class MainWindow(Adw.ApplicationWindow):
 
         return LapisNoteDraft(
             deck_name=self.get_selected_deck(),
-            model_name=self.config.default_model or "Lapis",
+            model_name=self._active_model_name(),
             expression=expr,
             expression_furigana=furigana,
             expression_reading=reading,
             main_definition=_get_text(self.main_def_view).strip(),
             sentence=_get_text(self.sentence_view).strip(),
-            sentence_furigana=self.sentence_furigana_entry.get_text().strip(),
+            sentence_furigana="" if self._language_mode == "en" else self.sentence_furigana_entry.get_text().strip(),
             glossary=_get_text(self.glossary_view).strip(),
             hint=self.hint_entry.get_text().strip(),
             card_type=self.get_card_type(),
-            pitch_position=self._pitch_position_html,
-            pitch_categories=self._pitch_categories,
+            pitch_position="" if self._language_mode == "en" else self._pitch_position_html,
+            pitch_categories="" if self._language_mode == "en" else self._pitch_categories,
             frequency=self._frequency_html,
             freq_sort=self._freq_sort,
             misc_info=self.misc_info_entry.get_text().strip(),
             tags=tags,
+            language=self._language_mode,
+            part_of_speech=self.pos_entry.get_text().strip() if self._language_mode == "en" else "",
+            sentence_translation=(
+                self.sentence_translation_entry.get_text().strip()
+                if self._language_mode == "en"
+                else ""
+            ),
             expression_audio_path=self._audio_path,
             picture_path=picture_path,
         )
@@ -1601,6 +1695,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.expression_entry.set_text("")
         self.reading_entry.set_text("")
         self._set_furigana_programmatic("", manual=False)
+        self.pos_entry.set_text("")
         _set_text(self.main_def_view, "")
         _set_text(self.glossary_view, "")
         self.hint_entry.set_text("")
@@ -1632,6 +1727,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._clear_word_fields()
         self._set_sentence_programmatic("")
         self.sentence_furigana_entry.set_text("")
+        self.sentence_translation_entry.set_text("")
         self._clear_sentence_tokens()
         self.misc_info_entry.set_text("")
         self.set_picture_attachment(None)
@@ -1652,6 +1748,9 @@ class MainWindow(Adw.ApplicationWindow):
         misc_parts = [p for p in (payload.title.strip(), payload.url.strip()) if p]
         if misc_parts:
             self.misc_info_entry.set_text(" · ".join(misc_parts))
+
+        if expr or sent:
+            self._auto_switch_language(expr or sent)
 
         # Pure sentence capture (no separate target word) -> stage into Sentence + Token Chips
         if payload.is_sentence and (not expr or expr == sent):
@@ -1690,25 +1789,34 @@ class MainWindow(Adw.ApplicationWindow):
         """Render Yomitan lookup results (exact entries + compound breakdown) in the drawer."""
         self._last_lookup = result
 
-        # Update pitch & frequency metadata + badges
-        reading_for_pitch = result.suggested_reading or self.reading_entry.get_text().strip()
-        is_verb_or_adj = False
-        if result.exact_entries:
-            top_tags = [
-                t.lower()
-                for t in (result.exact_entries[0].rules + result.exact_entries[0].definition_tags)
-            ]
-            is_verb_or_adj = any(
-                t in ("v1", "v5", "vk", "vs", "vz", "adj-i", "v", "vt", "vi", "動詞", "形容詞")
-                or t.startswith(("v5", "v1", "vs", "adj-i"))
-                for t in top_tags
+        # Update pitch & frequency metadata + badges (or English POS in English mode)
+        if self._language_mode == "en":
+            self._set_pitch_entries([], "", update_entry=True)
+            if result.exact_entries and not self.pos_entry.get_text().strip():
+                from hiroba.language import extract_english_pos_from_entries
+
+                pos_val = extract_english_pos_from_entries(result.exact_entries)
+                if pos_val:
+                    self.pos_entry.set_text(pos_val)
+        else:
+            reading_for_pitch = result.suggested_reading or self.reading_entry.get_text().strip()
+            is_verb_or_adj = False
+            if result.exact_entries:
+                top_tags = [
+                    t.lower()
+                    for t in (result.exact_entries[0].rules + result.exact_entries[0].definition_tags)
+                ]
+                is_verb_or_adj = any(
+                    t in ("v1", "v5", "vk", "vs", "vz", "adj-i", "v", "vt", "vi", "動詞", "形容詞")
+                    or t.startswith(("v5", "v1", "vs", "adj-i"))
+                    for t in top_tags
+                )
+            self._set_pitch_entries(
+                result.pitches,
+                reading_for_pitch,
+                is_verb_or_adj=is_verb_or_adj,
+                update_entry=True,
             )
-        self._set_pitch_entries(
-            result.pitches,
-            reading_for_pitch,
-            is_verb_or_adj=is_verb_or_adj,
-            update_entry=True,
-        )
 
         self._frequency_html, self._freq_sort = safe_format_frequency_fields(result.frequencies)
         if result.frequencies:
@@ -1958,10 +2066,14 @@ class MainWindow(Adw.ApplicationWindow):
         """Apply structured output from LLMClient.analyze_expression."""
         if result.reading:
             self.reading_entry.set_text(result.reading.strip())
-        if result.furigana:
-            self._set_furigana_programmatic(result.furigana.strip(), manual=False)
-        elif result.reading:
-            self._sync_auto_furigana()
+        if self._language_mode == "en":
+            if getattr(result, "part_of_speech", ""):
+                self.pos_entry.set_text(result.part_of_speech.strip())
+        else:
+            if result.furigana:
+                self._set_furigana_programmatic(result.furigana.strip(), manual=False)
+            elif result.reading:
+                self._sync_auto_furigana()
 
         if result.main_definition:
             _set_text(self.main_def_view, result.main_definition.strip())
@@ -1969,19 +2081,22 @@ class MainWindow(Adw.ApplicationWindow):
         if result.glossary_html:
             _set_text(self.glossary_view, result.glossary_html.strip())
 
-        if result.sentence_furigana:
+        if self._language_mode == "ja" and result.sentence_furigana:
             self.sentence_furigana_entry.set_text(result.sentence_furigana.strip())
 
         if result.sentence_translation:
-            # Append sentence translation nicely into MainDefinition if not already included
-            cur_def = _get_text(self.main_def_view).strip()
-            if result.sentence_translation.strip() not in cur_def:
-                combined = (
-                    f"{cur_def}\n例句翻译：{result.sentence_translation.strip()}"
-                    if cur_def
-                    else result.sentence_translation.strip()
-                )
-                _set_text(self.main_def_view, combined)
+            if self._language_mode == "en":
+                self.sentence_translation_entry.set_text(result.sentence_translation.strip())
+            else:
+                # Append sentence translation nicely into MainDefinition if not already included
+                cur_def = _get_text(self.main_def_view).strip()
+                if result.sentence_translation.strip() not in cur_def:
+                    combined = (
+                        f"{cur_def}\n例句翻译：{result.sentence_translation.strip()}"
+                        if cur_def
+                        else result.sentence_translation.strip()
+                    )
+                    _set_text(self.main_def_view, combined)
 
         if result.pitch_hint and not self._pitch_position_html:
             llm_reading = result.reading.strip() or self.reading_entry.get_text().strip()
@@ -2124,12 +2239,21 @@ class MainWindow(Adw.ApplicationWindow):
         self._set_busy(True, "AI 正在分析...")
 
         def _work() -> LLMAnalysisResult:
-            return llm.analyze_expression(
-                expression=target_expr,
-                sentence=sentence,
-                reading_hint=reading_hint,
-                is_sentence=is_sentence,
-            )
+            try:
+                return llm.analyze_expression(
+                    expression=target_expr,
+                    sentence=sentence,
+                    reading_hint=reading_hint,
+                    is_sentence=is_sentence,
+                    language=self._language_mode,
+                )
+            except TypeError:
+                return llm.analyze_expression(
+                    expression=target_expr,
+                    sentence=sentence,
+                    reading_hint=reading_hint,
+                    is_sentence=is_sentence,
+                )
 
         def _ok(result: LLMAnalysisResult) -> None:
             self._set_busy(False)
@@ -2243,13 +2367,24 @@ class MainWindow(Adw.ApplicationWindow):
                     pass
 
             if hasattr(audio, "fetch_audio_with_source"):
-                p, actual = audio.fetch_audio_with_source(
-                    expr or eff_reading,
-                    reading=eff_reading,
-                    source=req_source,
-                )
+                try:
+                    p, actual = audio.fetch_audio_with_source(
+                        expr or eff_reading,
+                        reading=eff_reading,
+                        source=req_source,
+                        lang=self._language_mode,
+                    )
+                except TypeError:
+                    p, actual = audio.fetch_audio_with_source(
+                        expr or eff_reading,
+                        reading=eff_reading,
+                        source=req_source,
+                    )
                 return p, actual, eff_reading
-            p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
+            try:
+                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading, lang=self._language_mode)
+            except TypeError:
+                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
             actual = getattr(audio, "last_fetched_source", None) or (
                 req_source if req_source in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
             )
@@ -2262,7 +2397,10 @@ class MainWindow(Adw.ApplicationWindow):
             if actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
                 self._current_audio_source = actual_source
                 self._sync_audio_source_button()
-            self._audio_attached_source = self._current_audio_source
+            elif actual_source == "en_dict":
+                self.audio_source_btn.set_label("英音")
+                self.audio_source_btn.set_tooltip_text("当前音频来源：英文词典真人发音")
+            self._audio_attached_source = actual_source or self._current_audio_source
             self._audio_attached_expr = expr
             self._audio_attached_reading = eff_reading
             self._last_audio_key = (expr, eff_reading, self._current_audio_source)
@@ -2514,7 +2652,12 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_settings_saved(self, new_config: Any) -> None:
         self.config = new_config
-        self.set_selected_deck(self.config.default_deck)
+        target_deck = (
+            (self.config.english_deck or "english")
+            if self._language_mode == "en"
+            else (self.config.default_deck or "japanese")
+        )
+        self.set_selected_deck(target_deck)
         self.tags_entry.set_text(" ".join(self.config.default_tags or ["hiroba"]))
         self.picture_attach_check.set_active(bool(self.config.ocr_attach_screenshot))
         if not self._audio_source_overridden:

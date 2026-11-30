@@ -262,42 +262,67 @@ class LLMClient:
         sentence: str = "",
         reading_hint: str = "",
         is_sentence: bool = False,
+        language: str = "auto",
     ) -> LLMAnalysisResult:
-        """Analyze a Japanese word, compound, or sentence and return structured fields."""
+        """Analyze a Japanese or English word, phrase, or sentence and return structured fields."""
         expr = expression.strip()
         if not expr:
             raise LLMError("Cannot analyze an empty expression.")
 
+        from hiroba.language import detect_language
+
+        eff_lang = language if language in ("ja", "en") else detect_language(expr or sentence)
         target_lang = self.config.llm_target_lang.strip() or "简体中文"
 
-        system_prompt = (
-            "You are an expert Japanese linguistics assistant helping build Anki Lapis flashcards. "
-            "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
-            "containing these exact string keys:\n"
-            '- "reading": pure hiragana reading of the expression\n'
-            '- "furigana": Anki Japanese furigana syntax with brackets on kanji only, '
-            'e.g. "中国人[ちゅうごくじん]", "食[た]べる", "日本語[にほんご]を 勉強[べんきょう]する"\n'
-            f'- "main_definition": concise, natural meaning in {target_lang}\n'
-            f'- "glossary_html": clean HTML (using <div>, <ul>, <li>, <b>, <br>) giving '
-            f"a structured explanation in {target_lang} including compound word breakdown, "
-            "grammar/usage notes, and nuances\n"
-            f'- "sentence_translation": natural translation of the context sentence in {target_lang} '
-            '(empty string if no sentence provided)\n'
-            '- "sentence_furigana": Anki furigana bracket syntax for the context sentence '
-            '(empty string if no sentence provided)\n'
-            '- "pitch_hint": Japanese pitch accent downstep number and category if known '
-            '(e.g. "0 (平板)", "5 (中高)"), or empty string if uncertain. '
-            "When counting moras (拍) for the downstep position, strictly follow standard Japanese mora rules:\n"
-            "  * 促音 (っ / ッ) counts as 1 independent mora (do NOT exclude it).\n"
-            "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
-            "do NOT count as separate moras; they merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
-            "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
-            '  * Example: 十中八九 (じっちゅうはっく) has 7 moras [じ, っ, ちゅ, う, は, っ, く]; '
-            'downstep after は -> "5 (中高)".\n'
-            f'- "notes": brief memory tip or nuance in {target_lang} (may be empty)\n'
-        )
+        if eff_lang == "en":
+            system_prompt = (
+                "You are an expert English lexicographer and language tutor helping build Anki flashcards. "
+                "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
+                "containing these exact string keys:\n"
+                '- "reading": IPA phonetic transcription (e.g. "UK /ɪˈfem.ər.əl/ · US /ɪˈfem.ɚ.əl/"), '
+                "or empty string for full sentences\n"
+                '- "part_of_speech": concise part of speech (e.g. "adj.", "n.", "v.", "phrasal verb", "idiom")\n'
+                f'- "main_definition": concise, natural meaning in {target_lang} (with brief core English gloss if helpful)\n'
+                f'- "glossary_html": clean HTML (using <div>, <ul>, <li>, <b>, <br>) giving '
+                f"a structured explanation in {target_lang} including common collocations, synonyms/nuances, "
+                "and 1-2 short example sentences\n"
+                f'- "sentence_translation": natural translation of the context sentence in {target_lang} '
+                '(empty string if no sentence provided)\n'
+                '- "furigana": ""\n'
+                '- "sentence_furigana": ""\n'
+                '- "pitch_hint": ""\n'
+                f'- "notes": brief memory tip, register (formal/informal), or etymology in {target_lang} (may be empty)\n'
+            )
+            mode_desc = "English sentence" if is_sentence else "English word, phrasal verb, or idiom"
+        else:
+            system_prompt = (
+                "You are an expert Japanese linguistics assistant helping build Anki Lapis flashcards. "
+                "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
+                "containing these exact string keys:\n"
+                '- "reading": pure hiragana reading of the expression\n'
+                '- "furigana": Anki Japanese furigana syntax with brackets on kanji only, '
+                'e.g. "中国人[ちゅうごくじん]", "食[た]べる", "日本語[にほんご]を 勉強[べんきょう]する"\n'
+                f'- "main_definition": concise, natural meaning in {target_lang}\n'
+                f'- "glossary_html": clean HTML (using <div>, <ul>, <li>, <b>, <br>) giving '
+                f"a structured explanation in {target_lang} including compound word breakdown, "
+                "grammar/usage notes, and nuances\n"
+                f'- "sentence_translation": natural translation of the context sentence in {target_lang} '
+                '(empty string if no sentence provided)\n'
+                '- "sentence_furigana": Anki furigana bracket syntax for the context sentence '
+                '(empty string if no sentence provided)\n'
+                '- "pitch_hint": Japanese pitch accent downstep number and category if known '
+                '(e.g. "0 (平板)", "5 (中高)"), or empty string if uncertain. '
+                "When counting moras (拍) for the downstep position, strictly follow standard Japanese mora rules:\n"
+                "  * 促音 (っ / ッ) counts as 1 independent mora (do NOT exclude it).\n"
+                "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
+                "do NOT count as separate moras; they merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
+                "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
+                '  * Example: 十中八九 (じっちゅうはっく) has 7 moras [じ, っ, ちゅ, う, は, っ, く]; '
+                'downstep after は -> "5 (中高)".\n'
+                f'- "notes": brief memory tip or nuance in {target_lang} (may be empty)\n'
+            )
+            mode_desc = "full Japanese sentence" if is_sentence else "Japanese word or compound expression"
 
-        mode_desc = "full Japanese sentence" if is_sentence else "Japanese word or compound expression"
         user_lines = [
             f"Analyze the following {mode_desc}:",
             f"Expression: {expr}",
@@ -329,6 +354,8 @@ class LLMClient:
                 sentence_translation=cleaned if is_sentence else "",
                 sentence_furigana="",
                 pitch_hint="",
+                part_of_speech="",
+                language=eff_lang,
                 notes="",
                 raw_response=raw_response,
             )
@@ -336,26 +363,28 @@ class LLMClient:
         return LLMAnalysisResult(
             expression=expr,
             reading=_coerce_str(parsed.get("reading")) or reading_hint.strip(),
-            furigana=_coerce_str(parsed.get("furigana")),
+            furigana="" if eff_lang == "en" else _coerce_str(parsed.get("furigana")),
             main_definition=_coerce_str(parsed.get("main_definition")),
             glossary_html=_coerce_str(parsed.get("glossary_html")),
             sentence_translation=_coerce_str(parsed.get("sentence_translation")),
-            sentence_furigana=_coerce_str(parsed.get("sentence_furigana")),
-            pitch_hint=_coerce_str(parsed.get("pitch_hint")),
+            sentence_furigana="" if eff_lang == "en" else _coerce_str(parsed.get("sentence_furigana")),
+            pitch_hint="" if eff_lang == "en" else _coerce_str(parsed.get("pitch_hint")),
+            part_of_speech=_coerce_str(parsed.get("part_of_speech")),
+            language=eff_lang,
             notes=_coerce_str(parsed.get("notes")),
             raw_response=raw_response,
         )
 
     def ocr_image(self, image_path: Path | str) -> str:
-        """Extract Japanese text from an image using an OpenAI-compatible Vision model."""
+        """Extract Japanese or English text from an image using an OpenAI-compatible Vision model."""
         data_uri = _encode_image_to_data_uri(Path(image_path))
         vision_model = (
             self.config.llm_vision_model.strip() or self.config.llm_model.strip()
         )
 
         prompt = (
-            "Extract all Japanese text visible in this image verbatim. "
-            "Handle both horizontal and vertical (tategaki) layouts accurately in natural reading order. "
+            "Extract all Japanese or English text visible in this image verbatim. "
+            "Handle horizontal and vertical (tategaki) layouts accurately in natural reading order. "
             "Output ONLY the extracted text without explanations, translations, or markdown code fences."
         )
 

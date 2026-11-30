@@ -1,0 +1,301 @@
+"""Tests for automatic English/Japanese detection, English lookup/audio/LLM, and Hiroba English Anki template."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Gtk
+
+from hiroba.anki.client import AnkiConnectClient
+from hiroba.anki.templates import HIROBA_ENGLISH_FIELDS, HIROBA_ENGLISH_MODEL_NAME
+from hiroba.audio.service import AudioService
+from hiroba.config import AppConfig
+from hiroba.language import (
+    detect_language,
+    extract_english_ipa_from_text,
+    extract_english_pos_from_entries,
+    is_english_sentence,
+    lemmatize_english_candidates,
+    tokenize_english_sentence,
+)
+from hiroba.llm.client import LLMClient
+from hiroba.models import CardType, LapisNoteDraft, LookupResult, TermEntry
+from hiroba.ui.main_window import MainWindow, _get_text
+from hiroba.ui.services import UIServices, summarize_entry_text
+from hiroba.ui.settings_window import SettingsWindow
+
+
+def _mock_resp(status: int = 200, json_data: object = None, content: bytes = b"") -> mock.Mock:
+    resp = mock.Mock()
+    resp.status_code = status
+    resp.headers = {"Content-Type": "application/json" if json_data is not None else "audio/mpeg"}
+    resp.content = content
+    resp.text = ""
+    if json_data is not None:
+        resp.json.return_value = json_data
+    else:
+        resp.json.side_effect = ValueError("not json")
+    return resp
+
+
+class TestEnglishSupport(unittest.TestCase):
+    def test_language_detection_and_sentence_tokenization(self) -> None:
+        self.assertEqual(detect_language("中国人"), "ja")
+        self.assertEqual(detect_language("食べている"), "ja")
+        self.assertEqual(detect_language("ephemeral"), "en")
+        self.assertEqual(detect_language("There was their white wooden house."), "en")
+
+        self.assertFalse(is_english_sentence("ephemeral"))
+        self.assertFalse(is_english_sentence("take off"))
+        self.assertTrue(is_english_sentence("There was their white wooden house with the green porch."))
+        self.assertTrue(is_english_sentence("Run fast!"))
+
+        self.assertIn("run", lemmatize_english_candidates("running"))
+        self.assertIn("go", lemmatize_english_candidates("went"))
+        self.assertIn("study", lemmatize_english_candidates("studied"))
+
+        sent = "There was their white wooden house."
+        toks = tokenize_english_sentence(sent)
+        surfaces = [t.surface for t in toks]
+        self.assertEqual(surfaces, ["There", "was", "their", "white", "wooden", "house", "."])
+        wooden = toks[4]
+        self.assertTrue(wooden.is_content_word)
+        self.assertEqual(sent[wooden.start : wooden.end], "wooden")
+        self.assertFalse(toks[1].is_content_word)  # was
+        self.assertTrue(toks[-1].is_punctuation)
+
+    def test_english_ipa_pos_summary_and_draft_fields(self) -> None:
+        oald_entry = TermEntry(
+            expression="student",
+            reading="",
+            dictionary="OALDPE En-Cn",
+            glossary_text=[
+                "student",
+                "noun",
+                "OPAL S",
+                "/ˈstjuːdnt/",
+                "/ˈstuːdnt/",
+                "1",
+                "a person who is studying at a university or college大学生；研究生",
+                "a college/university student大学生",
+            ],
+        )
+        self.assertEqual(
+            extract_english_ipa_from_text(oald_entry.glossary_text),
+            "UK /ˈstjuːdnt/ · US /ˈstuːdnt/",
+        )
+        self.assertEqual(extract_english_pos_from_entries([oald_entry]), "noun")
+        summary = summarize_entry_text(oald_entry)
+        self.assertIn("大学生", summary)
+        self.assertNotIn("OPAL S", summary)
+
+        draft = LapisNoteDraft(
+            deck_name="english",
+            model_name=HIROBA_ENGLISH_MODEL_NAME,
+            expression="wooden",
+            expression_reading="/ˈwʊdn/",
+            part_of_speech="adjective",
+            main_definition="木制的；木头的\n呆板的",
+            sentence="There was their white <b>wooden</b> house.",
+            sentence_translation="那里是他们白色的木房子。",
+            card_type=CardType.CLICK,
+            language="en",
+        )
+        fields = draft.to_anki_fields()
+        self.assertEqual(list(fields.keys()), HIROBA_ENGLISH_FIELDS)
+        self.assertEqual(fields["Word"], "wooden")
+        self.assertEqual(fields["Phonetic"], "/ˈwʊdn/")
+        self.assertEqual(fields["PartOfSpeech"], "adjective")
+        self.assertEqual(fields["MainDefinition"], "木制的；木头的<br>呆板的")
+        self.assertEqual(fields["SentenceTranslation"], "那里是他们白色的木房子。")
+        self.assertEqual(fields["IsClickCard"], "x")
+        self.assertEqual(fields["IsWordAndSentenceCard"], "")
+
+    @mock.patch("hiroba.anki.client.requests.post")
+    def test_ankiconnect_ensure_english_model_and_word_duplicate_query(self, mock_post: mock.Mock) -> None:
+        actions: list[tuple[str, dict]] = []
+
+        def fake_post(url: str, json: dict, timeout: float) -> mock.Mock:
+            action = json["action"]
+            params = json.get("params", {})
+            actions.append((action, params))
+            if action == "modelNames":
+                return _mock_resp(json_data={"result": ["Basic", "Lapis"], "error": None})
+            if action == "createModel":
+                return _mock_resp(json_data={"result": {"id": 12345}, "error": None})
+            if action == "modelFieldNames":
+                return _mock_resp(json_data={"result": HIROBA_ENGLISH_FIELDS, "error": None})
+            if action == "findNotes":
+                return _mock_resp(json_data={"result": [42], "error": None})
+            raise AssertionError(f"Unexpected action: {action}")
+
+        mock_post.side_effect = fake_post
+        client = AnkiConnectClient()
+        created = client.ensure_english_model()
+        self.assertTrue(created)
+        self.assertEqual(actions[1][0], "createModel")
+        self.assertEqual(actions[1][1]["modelName"], HIROBA_ENGLISH_MODEL_NAME)
+        self.assertEqual(actions[1][1]["inOrderFields"], HIROBA_ENGLISH_FIELDS)
+
+        dups = client.find_duplicates("wooden", deck_name="english", model_name=HIROBA_ENGLISH_MODEL_NAME)
+        self.assertEqual(dups, [42])
+        find_params = actions[-1][1]
+        self.assertIn('Word:"wooden"', find_params["query"])
+        self.assertIn('deck:"english"', find_params["query"])
+
+    @mock.patch("hiroba.audio.service.requests.get")
+    def test_english_audio_uses_dict_api_and_google_en_fallback(self, mock_get: mock.Mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig()
+            svc = AudioService(cfg)
+
+            # 1) Free Dictionary API hit
+            def fake_get_dict(url: str, **kwargs: object) -> mock.Mock:
+                if "dictionaryapi.dev" in url:
+                    return _mock_resp(
+                        json_data=[
+                            {"phonetics": [{"audio": "https://audio.example.com/wooden-us.mp3"}]}
+                        ]
+                    )
+                return _mock_resp(content=b"ID3" + b"\x00" * 512)
+
+            mock_get.side_effect = fake_get_dict
+            path, src = svc.fetch_audio_with_source("wooden", output_dir=Path(tmp), lang="en")
+            self.assertEqual(src, "en_dict")
+            self.assertTrue(path.is_file())
+
+            # 2) Phrase skips single-word dict API and falls back to Google TTS tl=en
+            seen_params: list[dict] = []
+
+            def fake_get_tts(url: str, **kwargs: object) -> mock.Mock:
+                seen_params.append(kwargs.get("params") or {})
+                return _mock_resp(content=b"ID3" + b"\x11" * 512)
+
+            mock_get.side_effect = fake_get_tts
+            path2, src2 = svc.fetch_audio_with_source("take off", output_dir=Path(tmp), lang="en")
+            self.assertEqual(src2, "google_tts")
+            self.assertTrue(path2.is_file())
+            self.assertEqual(seen_params[-1].get("tl"), "en")
+
+    @mock.patch("hiroba.llm.client.requests.post")
+    def test_llm_english_mode_prompt_and_parsing(self, mock_post: mock.Mock) -> None:
+        cfg = AppConfig(llm_api_key="sk-test")
+        client = LLMClient(cfg)
+        mock_post.return_value = _mock_resp(
+            json_data={
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"reading":"UK /ɪˈfem.ər.əl/ · US /ɪˈfem.ɚ.əl/",'
+                                '"part_of_speech":"adj.",'
+                                '"main_definition":"短暂的；瞬息的",'
+                                '"glossary_html":"<div><b>ephemeral</b>: short-lived</div>",'
+                                '"sentence_translation":"时尚转瞬即逝。",'
+                                '"notes":"正式用语"}'
+                            )
+                        }
+                    }
+                ]
+            }
+        )
+        res = client.analyze_expression("ephemeral", sentence="Fashion is ephemeral.")
+        self.assertEqual(res.language, "en")
+        self.assertEqual(res.part_of_speech, "adj.")
+        self.assertEqual(res.reading, "UK /ɪˈfem.ər.əl/ · US /ɪˈfem.ɚ.əl/")
+        self.assertEqual(res.furigana, "")
+        self.assertEqual(res.pitch_hint, "")
+        sent_payload = mock_post.call_args.kwargs["json"]
+        self.assertIn("English lexicographer", sent_payload["messages"][0]["content"])
+
+    def test_mainwindow_auto_switches_ja_and_en_decks_and_fields(self) -> None:
+        class DummyLookup:
+            def is_sentence(self, text: str) -> bool:
+                return is_english_sentence(text) if detect_language(text) == "en" else ("。" in text)
+
+            def analyze_sentence_tokens(self, sentence: str):
+                return tokenize_english_sentence(sentence)
+
+            def lookup(self, query: str) -> LookupResult:
+                if detect_language(query) == "en":
+                    entry = TermEntry(
+                        expression=query,
+                        reading="/ˈwʊdn/",
+                        dictionary="OALDPE En-Cn",
+                        glossary_text=["wooden", "adjective", "/ˈwʊdn/", "made of wood 木制的"],
+                    )
+                    return LookupResult(query=query, exact_entries=[entry], suggested_reading="/ˈwʊdn/")
+                return LookupResult(query=query, suggested_reading="ちゅうごくじん")
+
+        cfg = AppConfig(default_deck="japanese", english_deck="english", english_model="Hiroba English")
+        services = UIServices(
+            config=cfg,
+            lookup_engine=DummyLookup(),
+            audio_detect_fn=lambda _c: {},
+            run_async=lambda fn, ok=None, err=None: ok(fn()) if ok else fn(),
+        )
+        win = MainWindow(services=services, auto_refresh_anki=False)
+        try:
+            win.update_decks(["japanese", "english"])
+            self.assertEqual(win.get_language_mode(), "ja")
+            self.assertEqual(win.get_selected_deck(), "japanese")
+
+            # Staging an English sentence auto-switches to EN mode + 'english' deck + Token Chips!
+            win.expression_entry.set_text("There was their white wooden house.")
+            win.trigger_lookup()
+            self.assertEqual(win.get_language_mode(), "en")
+            self.assertEqual(win.get_selected_deck(), "english")
+            self.assertEqual(win.lang_mode_btn.get_label(), "英文")
+            self.assertTrue(win.pos_entry.get_visible())
+            self.assertFalse(win.furigana_entry.get_visible())
+            self.assertFalse(win.pitch_entry.get_visible())
+            self.assertTrue(win.sentence_tokens_revealer.get_reveal_child())
+
+            # Click 'wooden' chip (index 4) -> populates Word, IPA, POS, bolds <b>wooden</b>
+            win.select_sentence_token(4)
+            self.assertEqual(win.expression_entry.get_text(), "wooden")
+            self.assertEqual(win.reading_entry.get_text(), "/ˈwʊdn/")
+            self.assertEqual(win.pos_entry.get_text(), "adjective")
+            self.assertEqual(_get_text(win.sentence_view), "There was their white <b>wooden</b> house.")
+
+            draft = win.build_note_draft()
+            self.assertEqual(draft.deck_name, "english")
+            self.assertEqual(draft.model_name, "Hiroba English")
+            self.assertEqual(draft.language, "en")
+            self.assertEqual(draft.to_anki_fields()["Word"], "wooden")
+            self.assertEqual(draft.to_anki_fields()["Phonetic"], "/ˈwʊdn/")
+
+            # Typing Japanese switches right back to JA mode + 'japanese' deck + Lapis!
+            win.clear_fields()
+            win.expression_entry.set_text("中国人")
+            self.assertEqual(win.get_language_mode(), "ja")
+            self.assertEqual(win.get_selected_deck(), "japanese")
+            self.assertTrue(win.furigana_entry.get_visible())
+            self.assertFalse(win.pos_entry.get_visible())
+            self.assertEqual(win.build_note_draft().model_name, "Lapis")
+
+            # SettingsWindow persists english_deck, english_model, auto_detect_language
+            sw = SettingsWindow(services=services, transient_for=win)
+            try:
+                sw.english_deck_row.set_text("english::vocab")
+                sw.english_model_row.set_text("Hiroba English")
+                sw.auto_detect_lang_row.set_active(True)
+                updated = sw.apply_to_config()
+                self.assertEqual(updated.english_deck, "english::vocab")
+                self.assertEqual(updated.english_model, "Hiroba English")
+                self.assertTrue(updated.auto_detect_language)
+            finally:
+                sw.destroy()
+        finally:
+            win.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

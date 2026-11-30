@@ -167,6 +167,26 @@ class AnkiConnectClient:
 
         return self.store_media_file(target_name, data)
 
+    def create_deck(self, deck_name: str) -> int:
+        """Ensure ``deck_name`` exists in Anki (creates it if missing)."""
+        result = self.invoke("createDeck", deck=deck_name)
+        return int(result) if result is not None else 0
+
+    def ensure_english_model(self, model_name: str = "Hiroba English") -> bool:
+        """Create the Hiroba English Anki note model if it does not already exist.
+
+        Returns True if a new model was created, False if it already existed.
+        """
+        from hiroba.anki.templates import build_hiroba_english_create_model_params
+
+        existing = self.model_names()
+        if model_name in existing:
+            return False
+        params = build_hiroba_english_create_model_params(model_name=model_name)
+        self.invoke("createModel", **params)
+        self._field_cache.pop(model_name, None)
+        return True
+
     def find_duplicates(
         self,
         expression: str,
@@ -178,7 +198,17 @@ class AnkiConnectClient:
         if not expr:
             return []
 
-        parts = [f'Expression:"{_escape_anki_query(expr)}"']
+        first_field = "Expression"
+        if model_name and model_name != "Lapis":
+            try:
+                fnames = self.model_field_names(model_name)
+                if fnames:
+                    first_field = fnames[0]
+            except AnkiConnectError:
+                if "english" in model_name.lower():
+                    first_field = "Word"
+
+        parts = [f'{first_field}:"{_escape_anki_query(expr)}"']
         if deck_name:
             parts.append(f'deck:"{_escape_anki_query(deck_name)}"')
         if model_name:
@@ -193,23 +223,24 @@ class AnkiConnectClient:
         draft: LapisNoteDraft,
         allow_duplicate: bool = False,
     ) -> int:
-        """Upload attached media and add a Lapis note to Anki.
+        """Upload attached media and add a Lapis or Hiroba English note to Anki.
 
-        Fields are filtered against ``model_field_names(draft.model_name)`` so both
-        standard 22-field Lapis and customized Lapis variants are supported cleanly.
+        Fields are filtered against ``model_field_names(draft.model_name)`` so standard
+        Lapis, Hiroba English, and customized variants are all supported cleanly.
         """
         fields = draft.to_anki_fields()
 
-        # Upload attached media files and populate Lapis media fields if not already set.
-        if draft.expression_audio_path and not fields["ExpressionAudio"].strip():
+        # Upload attached media files and populate audio/picture fields (supports Lapis + Hiroba English).
+        audio_field = "WordAudio" if "WordAudio" in fields else ("ExpressionAudio" if "ExpressionAudio" in fields else "")
+        if draft.expression_audio_path and audio_field and not fields[audio_field].strip():
             stored = self.store_media_file_from_path(draft.expression_audio_path)
-            fields["ExpressionAudio"] = f"[sound:{stored}]"
+            fields[audio_field] = f"[sound:{stored}]"
 
-        if draft.sentence_audio_path and not fields["SentenceAudio"].strip():
+        if draft.sentence_audio_path and "SentenceAudio" in fields and not fields["SentenceAudio"].strip():
             stored = self.store_media_file_from_path(draft.sentence_audio_path)
             fields["SentenceAudio"] = f"[sound:{stored}]"
 
-        if draft.picture_path and not fields["Picture"].strip():
+        if draft.picture_path and "Picture" in fields and not fields["Picture"].strip():
             stored = self.store_media_file_from_path(draft.picture_path)
             fields["Picture"] = f'<img src="{stored}">'
 

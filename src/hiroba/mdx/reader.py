@@ -206,7 +206,8 @@ def _decompress_block(block: bytes, decomp_size: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 _ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
-_STYLE_SCRIPT_RE = re.compile(r"<(script|style|iframe|object|embed)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_STYLE_SCRIPT_RE = re.compile(r"<(script|style|iframe|object|embed|head)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_DOC_WRAPPER_RE = re.compile(r"</?(?:html|body|!DOCTYPE[^>]*)\b[^>]*>", re.IGNORECASE)
 _ON_EVENT_RE = re.compile(r'\s+on[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
 _LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
 _BLOCK_BREAK_RE = re.compile(r"</?(?:br|p|div|li|tr|h[1-6]|dt|dd)\b[^>]*>", re.IGNORECASE)
@@ -253,6 +254,7 @@ def extract_mdx_reading(headword: str, raw_html: str, plain_text: str) -> str:
 def sanitize_mdx_html(raw_html: str) -> tuple[list[str], str]:
     """Convert raw MDX entry HTML into (plain_lines, safe_html) for Lapis Glossary."""
     cleaned = _STYLE_SCRIPT_RE.sub("", raw_html)
+    cleaned = _DOC_WRAPPER_RE.sub("", cleaned)
     cleaned = _LINK_TAG_RE.sub("", cleaned)
     cleaned = _ON_EVENT_RE.sub("", cleaned)
     cleaned = re.sub(r'(?i)(href|src)\s*=\s*["\']\s*javascript:[^"\']*["\']', "", cleaned)

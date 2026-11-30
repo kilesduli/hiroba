@@ -293,12 +293,57 @@ class YomitanLookupEngine:
         return self._tokenizer
 
     def lookup(self, text: str, max_results: int = 20) -> LookupResult:
-        """Look up a Japanese word, inflected form, compound word, or sentence."""
+        """Look up a Japanese or English word, inflected form, compound word, or sentence."""
         query = text.strip()
         if not query:
             return LookupResult(query=text)
 
+        from hiroba.language import (
+            detect_language,
+            extract_english_ipa_from_text,
+            lemmatize_english_candidates,
+        )
+
         logger.debug("[查词] 开始查询: %r", query)
+
+        # English lookup path: exact + lowercase + English lemmatization (skip Japanese MeCab/deinflector)
+        if detect_language(query) == "en":
+            en_cands = [DeinflectionCandidate(term=c) for c in lemmatize_english_candidates(query)]
+            expr_rows = self.db.find_terms_by_expressions([c.term for c in en_cands])
+            expr_index, kana_index = self._index_rows(expr_rows, [])
+            en_entries = self._resolve_candidates(
+                query, en_cands, expr_index, kana_index, max_results=max_results
+            )
+            if en_entries:
+                ipa = ""
+                for entry in en_entries:
+                    if entry.reading:
+                        ipa = entry.reading
+                        break
+                    ipa = extract_english_ipa_from_text(entry.glossary_text)
+                    if ipa:
+                        entry.reading = ipa
+                        break
+                logger.debug(
+                    "[查词:EN] 命中 %r: %d 条 (IPA=%r @ %s)",
+                    query,
+                    len(en_entries),
+                    ipa,
+                    en_entries[0].dictionary,
+                )
+                return LookupResult(
+                    query=query,
+                    exact_entries=en_entries,
+                    components=[],
+                    suggested_reading=ipa,
+                    suggested_furigana="",
+                    pitches=[],
+                    frequencies=[],
+                    is_compound_fallback=False,
+                )
+            logger.debug("[查词:EN] %r 未在本地词典命中", query)
+            return LookupResult(query=query)
+
         exact_entries = self._lookup_single(query, max_results=max_results)
         if exact_entries:
             res = self._build_exact_result(query, exact_entries)
@@ -329,6 +374,11 @@ class YomitanLookupEngine:
         cleaned = strip_bold_tags(text or "").strip()
         if not cleaned:
             return False
+
+        from hiroba.language import detect_language, is_english_sentence
+
+        if detect_language(cleaned) == "en":
+            return is_english_sentence(cleaned)
 
         # Explicit sentence-ending punctuation or multiline text is always a sentence
         if any(ch in _SENTENCE_END_PUNCT for ch in cleaned):
@@ -393,6 +443,11 @@ class YomitanLookupEngine:
         plain = strip_bold_tags(sentence or "")
         if not plain.strip():
             return []
+
+        from hiroba.language import detect_language, tokenize_english_sentence
+
+        if detect_language(plain) == "en":
+            return tokenize_english_sentence(plain)
 
         tok = self.tokenizer
         if tok is not None and tok.is_available:
