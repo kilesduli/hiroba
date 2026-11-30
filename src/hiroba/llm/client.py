@@ -335,6 +335,13 @@ class LLMClient:
         ]
         if reading_hint.strip():
             user_lines.append(f"Reading hint: {reading_hint.strip()}")
+            if eff_lang == "ja":
+                from hiroba.yomitan.furigana import split_kana_moras
+
+                moras = split_kana_moras(reading_hint.strip())
+                if moras:
+                    numbered = " ".join(f"{i}:{m}" for i, m in enumerate(moras, 1))
+                    user_lines.append(f"Moras ({len(moras)}拍): {numbered}")
         if sentence.strip():
             user_lines.append(f"Context sentence: {sentence.strip()}")
         elif is_sentence:
@@ -396,21 +403,29 @@ class LLMClient:
             raise LLMError("Cannot analyze pitch for an empty expression.")
 
         system_prompt = (
-            "You are a Tokyo standard Japanese pitch accent (アクセント) expert. "
+            "You are a Tokyo standard Japanese pitch accent (アクセント / NHK日本語発音アクセント新辞典) expert. "
             "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
             "containing these exact keys:\n"
-            '- "pitch_hint": downstep number and category (e.g. "0 (平板)", "1 (頭高)", "5 (中高)", "2 (尾高)", "2 (起伏)"), '
-            'or "" if genuinely uncertain. Strictly follow Japanese mora (拍) counting rules:\n'
-            "  * 促音 (っ / ッ) counts as 1 independent mora.\n"
-            "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
-            "merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
-            "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
-            '  * Example: 十中八九 (じっちゅうはっく) = 7 moras [じ, っ, ちゅ, う, は, っ, く] -> "5 (中高)".\n'
+            '- "pitch_hint": downstep number and category (e.g. "0 (平板)", "1 (頭高)", "4 (中高)", "2 (尾高)", "2 (起伏)"), '
+            'or "" if genuinely uncertain.\n'
+            "  * If a numbered Moras list is provided below (e.g. 1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん), "
+            "USE THOSE EXACT MORA NUMBERS to locate the downstep (下げ核) — do NOT recount raw characters!\n"
+            "  * Strictly follow Japanese mora (拍) rules: 促音 (っ / ッ), 長音 (ー), and 撥音 (ん / ン) each count as 1 mora; "
+            "拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ / ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) merge with the preceding kana into 1 mora.\n"
+            "  * Examples: 学生(1:が 2:く 3:せ 4:い) -> \"0 (平板)\"; "
+            "雨(1:あ 2:め) -> \"1 (頭高)\"; "
+            "中国人(1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん, drop after く) -> \"4 (中高)\".\n"
             '- "is_verb_or_adj": boolean, true if the word is a verb or i-adjective (起伏式 when downstep > 0), else false.\n'
         )
         user_lines = [f"Word: {expr}"]
         if reading.strip():
+            from hiroba.yomitan.furigana import split_kana_moras
+
             user_lines.append(f"Reading: {reading.strip()}")
+            moras = split_kana_moras(reading.strip())
+            if moras:
+                numbered = " ".join(f"{i}:{m}" for i, m in enumerate(moras, 1))
+                user_lines.append(f"Moras ({len(moras)}拍): {numbered}")
         if sentence.strip():
             user_lines.append(f"Context sentence: {sentence.strip()}")
 

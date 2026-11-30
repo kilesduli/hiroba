@@ -416,6 +416,11 @@ class TestLLMClient(unittest.TestCase):
         sent_json = mock_post.call_args.kwargs["json"]
         self.assertNotIn("max_tokens", sent_json)
         self.assertIn("促音 (っ / ッ)", sent_json["messages"][0]["content"])
+        self.assertIn("Moras (7拍): 1:じ 2:っ 3:ちゅ 4:う 5:は 6:っ 7:く", sent_json["messages"][1]["content"])
+
+        from hiroba.yomitan.furigana import split_kana_moras
+
+        self.assertEqual(split_kana_moras("ちゅうごくじん"), ["ちゅ", "う", "ご", "く", "じ", "ん"])
 
         with mock.patch("hiroba.anki.client.requests.post") as anki_post:
             captured: list[dict] = []
