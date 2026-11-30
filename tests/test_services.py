@@ -415,6 +415,8 @@ class TestLLMClient(unittest.TestCase):
         self.assertFalse(is_va)
         sent_json = mock_post.call_args.kwargs["json"]
         self.assertNotIn("max_tokens", sent_json)
+        # Non-DeepSeek providers must not receive DeepSeek's thinking field.
+        self.assertNotIn("thinking", sent_json)
         self.assertIn("促音 (っ / ッ)", sent_json["messages"][0]["content"])
         self.assertIn("Moras (7拍): 1:じ 2:っ 3:ちゅ 4:う 5:は 6:っ 7:く", sent_json["messages"][1]["content"])
 
@@ -444,6 +446,33 @@ class TestLLMClient(unittest.TestCase):
                 upd["params"]["note"]["fields"],
                 {"PitchPosition": "<span>[5]</span>", "PitchCategories": "nakadaka"},
             )
+
+    @mock.patch("hiroba.llm.client.requests.post")
+    def test_analyze_pitch_disables_thinking_on_deepseek(self, mock_post: mock.Mock) -> None:
+        config = AppConfig(
+            llm_base_url="https://api.deepseek.com/v1",
+            llm_api_key="sk-test",
+            llm_model="deepseek-flash",
+        )
+        mock_post.return_value = _mock_response(
+            json_data={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"pitch_hint": "1", "is_verb_or_adj": false}'
+                        }
+                    }
+                ]
+            }
+        )
+
+        hint, is_va = LLMClient(config).analyze_pitch("毎日", reading="まいにち")
+
+        self.assertEqual(hint, "1")
+        self.assertFalse(is_va)
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent_json["thinking"], {"type": "disabled"})
+        self.assertEqual(sent_json["temperature"], 0.0)
 
     @mock.patch("hiroba.llm.client.requests.post")
     def test_analyze_pitch_exponential_backoff_up_to_32s_and_batch_backfill(

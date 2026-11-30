@@ -72,6 +72,24 @@ def _is_local_url(url: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
 
+def _supports_thinking_toggle(base_url: str, model: str) -> bool:
+    """Return True when the endpoint accepts DeepSeek's ``thinking`` control field.
+
+    DeepSeek enables thinking mode by default and accepts
+    ``{"thinking": {"type": "disabled"}}``; other OpenAI-compatible providers
+    may reject that field, so it is only sent for DeepSeek hosts/models.
+    """
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    return (
+        host == "api.deepseek.com"
+        or host.endswith(".deepseek.com")
+        or model.strip().lower().startswith("deepseek")
+    )
+
+
 def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
     """Robustly extract a JSON object from LLM output (stripping think tags / fences)."""
     cleaned = _THINK_TAG_RE.sub("", raw_text).strip()
@@ -175,8 +193,14 @@ class LLMClient:
         model: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        thinking: bool | None = None,
     ) -> str:
-        """Send a chat completion request and return the assistant message content."""
+        """Send a chat completion request and return the assistant message content.
+
+        ``thinking`` is only sent when explicitly set: ``False`` disables the
+        provider's reasoning pass, ``True`` enables it. ``None`` leaves the
+        provider default untouched.
+        """
         target_model = (model or self.config.llm_model).strip()
         if not target_model:
             raise LLMError("LLM model name is not configured.")
@@ -190,6 +214,8 @@ class LLMClient:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if thinking is not None:
+            payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
 
         url = self.chat_completions_url
         log_payload = json.dumps(_sanitize_for_log(payload), ensure_ascii=False)
@@ -416,6 +442,10 @@ class LLMClient:
         Automatically retries transient failures with hardcoded exponential backoff
         (1s -> 2s -> 4s -> 8s -> 16s -> 32s).
 
+        Thinking mode is disabled on DeepSeek endpoints: it is enabled by
+        default there, ignores ``temperature``, and makes the pitch answer
+        non-deterministic and slow. Other providers keep their default.
+
         Returns ``(pitch_hint, is_verb_or_adj)`` such as ``("4", False)``.
         """
         expr = expression.strip()
@@ -455,6 +485,11 @@ class LLMClient:
             {"role": "user", "content": "\n".join(user_lines)},
         ]
         sleeper = sleep_fn if callable(sleep_fn) else time.sleep
+        thinking_setting = (
+            False
+            if _supports_thinking_toggle(self.config.llm_base_url, self.config.llm_model)
+            else None
+        )
 
         last_exc: Exception | None = None
         for attempt in range(len(_PITCH_RETRY_DELAYS) + 1):
@@ -462,6 +497,7 @@ class LLMClient:
                 raw = self._chat_completion(
                     messages=messages,
                     temperature=0.0,
+                    thinking=thinking_setting,
                 )
                 parsed = _extract_json_dict(raw)
                 if parsed is None:
