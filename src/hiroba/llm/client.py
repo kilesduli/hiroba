@@ -316,14 +316,13 @@ class LLMClient:
                 '(empty string if no sentence provided)\n'
                 '- "sentence_furigana": Anki furigana bracket syntax for the context sentence '
                 '(empty string if no sentence provided)\n'
-                '- "pitch_hint": Japanese pitch accent downstep number ONLY (e.g. "0", "1", "4", or "0, 2"), '
-                "without category words, or empty string if uncertain. "
-                "When counting moras (拍) for the downstep position, strictly follow standard Japanese mora rules:\n"
-                "  * 促音 (っ / ッ) counts as 1 independent mora (do NOT exclude it).\n"
-                "  * 拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ and katakana ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) "
-                "do NOT count as separate moras; they merge with the preceding kana into 1 mora (e.g. ちゅ = 1 mora).\n"
-                "  * 長音 (ー) and 撥音 (ん / ン) each count as 1 independent mora.\n"
-                '  * Example: 十中八九 (1:じ 2:っ 3:ちゅ 4:う 5:は 6:っ 7:く, drop after は) -> "5".\n'
+                '- "pitch_hint": Tokyo standard Japanese (共通語 / NHK日本語発音アクセント新辞典) pitch accent '
+                'downstep number ONLY (e.g. "0", "1", "4", or "0, 2"), without category words, or "" if uncertain.\n'
+                "  * N is the LAST HIGH mora right BEFORE the pitch drops (下がり目の直前の拍), NOT the first low mora (0 = no drop).\n"
+                "  * When counting moras (拍), strictly follow standard Japanese mora rules: "
+                "促音 (っ / ッ), 長音 (ー), and 撥音 (ん / ン) each count as 1 independent mora; "
+                "拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ / ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) merge with the preceding kana into 1 mora.\n"
+                '  * Example: 中国人 (1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん, L-H-H-H-L-L, last HIGH is 4:く) -> "4".\n'
                 f'- "notes": brief memory tip or nuance in {target_lang} (may be empty)\n'
             )
             mode_desc = "full Japanese sentence" if is_sentence else "Japanese word or compound expression"
@@ -402,18 +401,19 @@ class LLMClient:
             raise LLMError("Cannot analyze pitch for an empty expression.")
 
         system_prompt = (
-            "You are a Tokyo standard Japanese pitch accent (アクセント / NHK日本語発音アクセント新辞典) expert. "
+            "You are a Tokyo standard Japanese (共通語 / 東京標準語 / NHK日本語発音アクセント新辞典) pitch accent expert. "
             "Respond with ONLY a single valid JSON object (no markdown fences, no commentary) "
             "containing these exact keys:\n"
-            '- "pitch_hint": downstep number ONLY (e.g. "0", "1", "4", or "0, 2"), without any category names, '
+            '- "pitch_hint": Tokyo standard downstep number ONLY (e.g. "0", "1", "4", or "0, 2"), without any category names, '
             'or "" if genuinely uncertain.\n'
+            "  * N is the LAST HIGH mora right BEFORE the pitch drops (下がり目の直前の拍), NOT the first low mora (0 = no drop).\n"
             "  * If a numbered Moras list is provided below (e.g. 1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん), "
-            "USE THOSE EXACT MORA NUMBERS to locate the downstep (下げ核) — do NOT recount raw characters!\n"
+            "USE THOSE EXACT MORA NUMBERS to locate the last HIGH mora — do NOT recount raw characters!\n"
             "  * Strictly follow Japanese mora (拍) rules: 促音 (っ / ッ), 長音 (ー), and 撥音 (ん / ン) each count as 1 mora; "
             "拗音 / small kana (ゃ ゅ ょ ぁ ぃ ぅ ぇ ぉ ゎ / ャ ュ ョ ァ ィ ゥ ェ ォ ヮ) merge with the preceding kana into 1 mora.\n"
-            '  * Examples: 学生(1:が 2:く 3:せ 4:い) -> "0"; '
-            '雨(1:あ 2:め) -> "1"; '
-            '中国人(1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん, drop after く) -> "4".\n'
+            '  * Examples: 学生(1:が 2:く 3:せ 4:い, L-H-H-H) -> "0"; '
+            '雨(1:あ 2:め, H-L, last HIGH is 1:あ) -> "1"; '
+            '中国人(1:ちゅ 2:う 3:ご 4:く 5:じ 6:ん, L-H-H-H-L-L, last HIGH is 4:く, NOT 5) -> "4".\n'
             '- "is_verb_or_adj": boolean, true if the word is a verb or i-adjective, else false.\n'
         )
         user_lines = [f"Word: {expr}"]
