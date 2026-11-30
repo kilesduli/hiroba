@@ -348,6 +348,16 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.llm_auto_pitch_row.set_active(bool(self.config.llm_auto_pitch_after_add))
         auto_group.add(self.llm_auto_pitch_row)
 
+        self.backfill_pitch_row = Adw.ActionRow(
+            title="批量为 Hiroba 卡片补充声调",
+            subtitle="扫描 Anki 中所有带 hiroba 标签且无声调的日语单词卡并回写声调",
+        )
+        self.backfill_pitch_btn = Gtk.Button(label="开始补充")
+        self.backfill_pitch_btn.set_valign(Gtk.Align.CENTER)
+        self.backfill_pitch_btn.connect("clicked", lambda *_: self._run_backfill_pitch())
+        self.backfill_pitch_row.add_suffix(self.backfill_pitch_btn)
+        auto_group.add(self.backfill_pitch_row)
+
         page.add(auto_group)
         self.add(page)
 
@@ -1663,6 +1673,60 @@ class SettingsWindow(Adw.PreferencesWindow):
         def _err(exc: Exception) -> None:
             self.install_en_model_btn.set_sensitive(True)
             self._show_toast(f"创建英文模板失败: {exc}")
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _run_backfill_pitch(self) -> None:
+        from hiroba.llm import LLMClient
+        from hiroba.ui.services import backfill_hiroba_pitch_accents
+
+        anki = self.services.anki
+        if anki is None:
+            self._show_toast("AnkiConnect 客户端未初始化")
+            return
+
+        self.apply_to_config()
+        llm = self.services.llm if self.services.llm is not None else LLMClient(self.config)
+        model_name = self.config.default_model or "Lapis"
+
+        self.backfill_pitch_btn.set_sensitive(False)
+        self.backfill_pitch_row.set_subtitle("正在扫描 Anki 中缺少声调的 Hiroba 卡片...")
+
+        def _on_progress(done: int, total: int, expr: str) -> None:
+            GLib.idle_add(
+                lambda d=done, t=total, e=expr: (
+                    self.backfill_pitch_row.set_subtitle(f"正在补充声调 ({d}/{t})：{e}"),
+                    False,
+                )[1]
+            )
+
+        def _work() -> dict[str, int]:
+            return backfill_hiroba_pitch_accents(
+                anki=anki,
+                llm=llm,
+                lookup_engine=self.services.lookup_engine,
+                model_name=model_name,
+                tag="hiroba",
+                on_progress=_on_progress,
+            )
+
+        def _ok(stats: dict[str, int]) -> None:
+            self.backfill_pitch_btn.set_sensitive(True)
+            total = stats.get("total", 0)
+            updated = stats.get("updated", 0)
+            skipped = stats.get("skipped", 0)
+            failed = stats.get("failed", 0)
+            if total == 0:
+                msg = "所有 Hiroba 日语单词卡都已有声调（或暂无卡片）"
+            else:
+                msg = f"完成：成功补充 {updated} 张，跳过 {skipped} 张，失败 {failed} 张"
+            self.backfill_pitch_row.set_subtitle(msg)
+            self._show_toast(msg)
+
+        def _err(exc: Exception) -> None:
+            self.backfill_pitch_btn.set_sensitive(True)
+            self.backfill_pitch_row.set_subtitle(f"批量补充失败: {exc}")
+            self._show_toast(f"批量补充失败: {exc}")
 
         self.services.run_async(_work, _ok, _err)
 

@@ -270,6 +270,18 @@ class AnkiConnectClient:
             raise AnkiConnectError("AnkiConnect returned null note ID from addNote.")
         return int(note_id)
 
+    def find_notes(self, query: str) -> list[int]:
+        """Return note IDs matching an Anki search query."""
+        result = self.invoke("findNotes", query=query)
+        return [int(nid) for nid in (result or [])]
+
+    def notes_info(self, note_ids: list[int]) -> list[dict[str, Any]]:
+        """Return detailed note info dicts from AnkiConnect ``notesInfo``."""
+        if not note_ids:
+            return []
+        result = self.invoke("notesInfo", notes=[int(nid) for nid in note_ids])
+        return [dict(item) for item in (result or []) if isinstance(item, dict)]
+
     def update_note_fields(
         self,
         note_id: int,

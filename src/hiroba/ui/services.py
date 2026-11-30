@@ -232,6 +232,158 @@ def summarize_compound_result(result: LookupResult) -> str:
     return "\n".join(lines)
 
 
+def backfill_hiroba_pitch_accents(
+    *,
+    anki: Any,
+    llm: Any,
+    lookup_engine: Any | None = None,
+    model_name: str = "Lapis",
+    tag: str = "hiroba",
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, int]:
+    """Backfill missing PitchPosition/PitchCategories for all Hiroba-mined Japanese word cards.
+
+    Queries ``tag:<tag> note:"<model_name>"`` via AnkiConnect, skips cards that already have
+    pitch accent, are Sentence cards, or are non-Japanese, and fills missing pitch via local
+    pitch dictionaries first, then ``llm.analyze_pitch()`` (with exponential retry up to 32s).
+    """
+    import logging
+
+    from hiroba.language import detect_language
+    from hiroba.models import strip_bold_tags
+    from hiroba.yomitan.furigana import furigana_to_reading
+
+    log = logging.getLogger(__name__)
+    safe_model = (model_name or "Lapis").replace("\\", "\\\\").replace('"', '\\"')
+    query = f'tag:{tag} note:"{safe_model}"'
+    note_ids = anki.find_notes(query)
+    if not note_ids:
+        return {"total": 0, "updated": 0, "skipped": 0, "failed": 0}
+
+    infos = anki.notes_info(note_ids)
+
+    candidates: list[tuple[int, str, str, str]] = []
+    skipped = 0
+    for info in infos:
+        nid = int(info.get("noteId", 0))
+        fields = info.get("fields") or {}
+
+        def _fval(name: str) -> str:
+            obj = fields.get(name)
+            if isinstance(obj, dict):
+                return str(obj.get("value") or "").strip()
+            return str(obj or "").strip()
+
+        if "PitchPosition" not in fields:
+            skipped += 1
+            continue
+        if _fval("PitchPosition"):
+            skipped += 1
+            continue
+        if _fval("IsSentenceCard"):
+            skipped += 1
+            continue
+
+        expr = strip_bold_tags(_fval("Expression")).strip()
+        if not expr or detect_language(expr) != "ja":
+            skipped += 1
+            continue
+
+        is_sent = False
+        if lookup_engine is not None and hasattr(lookup_engine, "is_sentence"):
+            try:
+                is_sent = bool(lookup_engine.is_sentence(expr))
+            except Exception:
+                is_sent = any(ch in expr for ch in ("。", "！", "？", "\n"))
+        else:
+            is_sent = any(ch in expr for ch in ("。", "！", "？", "\n"))
+        if is_sent:
+            skipped += 1
+            continue
+
+        reading = _fval("ExpressionReading")
+        if not reading:
+            furi = _fval("ExpressionFurigana")
+            if furi:
+                reading = furigana_to_reading(furi).strip()
+        sentence = strip_bold_tags(_fval("Sentence")).strip()
+        candidates.append((nid, expr, reading, sentence))
+
+    total = len(candidates)
+    updated = 0
+    failed = 0
+
+    for idx, (nid, expr, reading, sentence) in enumerate(candidates, 1):
+        if on_progress is not None:
+            try:
+                on_progress(idx, total, expr)
+            except Exception:
+                pass
+        try:
+            eff_reading = reading
+            pitches = []
+            is_va = False
+
+            # 1) Try local pitch accent dictionary & reading resolution first (0ms)
+            if lookup_engine is not None:
+                try:
+                    lres = lookup_engine.lookup(expr)
+                    if not eff_reading and lres.suggested_reading:
+                        eff_reading = lres.suggested_reading.strip()
+                    if lres.pitches:
+                        pitches = list(lres.pitches)
+                except Exception:
+                    pass
+
+            # 2) Fall back to LLM pitch analysis (with built-in 1..32s exponential retry)
+            if not pitches:
+                hint, is_va = llm.analyze_pitch(
+                    expr,
+                    reading=eff_reading,
+                    sentence=sentence,
+                )
+                pitches = safe_parse_pitch_hint(
+                    hint,
+                    reading=eff_reading,
+                    source="AI",
+                    is_verb_or_adj=is_va,
+                )
+
+            if not pitches:
+                skipped += 1
+                continue
+
+            pitch_html, pitch_cat = safe_format_pitch_fields(
+                pitches,
+                eff_reading,
+                is_verb_or_adj=is_va,
+            )
+            if not pitch_html:
+                skipped += 1
+                continue
+
+            anki.update_note_fields(
+                nid,
+                {"PitchPosition": pitch_html, "PitchCategories": pitch_cat},
+                model_name=model_name,
+            )
+            updated += 1
+            log.info(
+                "[批量补声调] (%d/%d) #%d %s -> %s (%s)",
+                idx,
+                total,
+                nid,
+                expr,
+                pitch_html,
+                pitch_cat,
+            )
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            log.warning("[批量补声调] (%d/%d) #%d %s 失败: %s", idx, total, nid, expr, exc)
+
+    return {"total": total, "updated": updated, "skipped": skipped, "failed": failed}
+
+
 def default_run_async(
     fn: Callable[[], Any],
     on_success: Callable[[Any], None] | None = None,

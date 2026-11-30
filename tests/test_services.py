@@ -446,6 +446,120 @@ class TestLLMClient(unittest.TestCase):
             )
 
     @mock.patch("hiroba.llm.client.requests.post")
+    def test_analyze_pitch_exponential_backoff_up_to_32s_and_batch_backfill(
+        self, mock_post: mock.Mock
+    ) -> None:
+        from hiroba.ui.services import backfill_hiroba_pitch_accents
+
+        # 1) Transient failures retry with 1, 2, 4 -> succeeds on 4th attempt
+        sleeps: list[float] = []
+        calls = {"n": 0}
+
+        def fail_three_then_ok(*_a: object, **_kw: object) -> mock.Mock:
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                return _mock_response(status_code=503, text="Service Unavailable")
+            return _mock_response(
+                json_data={
+                    "choices": [{"message": {"content": '{"pitch_hint": "4", "is_verb_or_adj": false}'}}]
+                }
+            )
+
+        mock_post.side_effect = fail_three_then_ok
+        hint, _ = self.client.analyze_pitch("中国人", reading="ちゅうごくじん", sleep_fn=sleeps.append)
+        self.assertEqual(hint, "4")
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+
+        # 2) Persistent failure exhausts hardcoded backoff 1 -> 2 -> 4 -> 8 -> 16 -> 32s then raises
+        sleeps_full: list[float] = []
+        mock_post.side_effect = lambda *_a, **_kw: _mock_response(status_code=429, text="Rate limited")
+        with self.assertRaises(LLMError):
+            self.client.analyze_pitch("学生", reading="がくせい", sleep_fn=sleeps_full.append)
+        self.assertEqual(sleeps_full, [1.0, 2.0, 4.0, 8.0, 16.0, 32.0])
+
+        # 3) Batch backfill updates ONLY hiroba Japanese word cards missing PitchPosition
+        class FakeAnki:
+            def __init__(self) -> None:
+                self.queries: list[str] = []
+                self.updated: list[tuple[int, dict[str, str]]] = []
+
+            def find_notes(self, query: str) -> list[int]:
+                self.queries.append(query)
+                return [1, 2, 3, 4]
+
+            def notes_info(self, ids: list[int]) -> list[dict]:
+                return [
+                    # Eligible Japanese word missing pitch
+                    {
+                        "noteId": 1,
+                        "fields": {
+                            "Expression": {"value": "中国人"},
+                            "ExpressionReading": {"value": "ちゅうごくじん"},
+                            "ExpressionFurigana": {"value": "中国人[ちゅうごくじん]"},
+                            "Sentence": {"value": "私は<b>中国人</b>です。"},
+                            "IsSentenceCard": {"value": ""},
+                            "PitchPosition": {"value": ""},
+                        },
+                    },
+                    # Already has pitch -> skip
+                    {
+                        "noteId": 2,
+                        "fields": {
+                            "Expression": {"value": "学生"},
+                            "ExpressionReading": {"value": "がくせい"},
+                            "IsSentenceCard": {"value": ""},
+                            "PitchPosition": {"value": "<span>[0]</span>"},
+                        },
+                    },
+                    # Sentence card -> skip
+                    {
+                        "noteId": 3,
+                        "fields": {
+                            "Expression": {"value": "雨が降っている。"},
+                            "ExpressionReading": {"value": ""},
+                            "IsSentenceCard": {"value": "x"},
+                            "PitchPosition": {"value": ""},
+                        },
+                    },
+                    # English word -> skip
+                    {
+                        "noteId": 4,
+                        "fields": {
+                            "Expression": {"value": "wooden"},
+                            "ExpressionReading": {"value": "/ˈwʊdn/"},
+                            "IsSentenceCard": {"value": ""},
+                            "PitchPosition": {"value": ""},
+                        },
+                    },
+                ]
+
+            def update_note_fields(
+                self, note_id: int, fields: dict[str, str], model_name: str | None = None
+            ) -> None:
+                self.updated.append((note_id, dict(fields)))
+
+        class FakeLLM:
+            def analyze_pitch(self, expression: str, reading: str = "", sentence: str = "") -> tuple[str, bool]:
+                return "4", False
+
+        fake_anki = FakeAnki()
+        progress_events: list[tuple[int, int, str]] = []
+        stats = backfill_hiroba_pitch_accents(
+            anki=fake_anki,
+            llm=FakeLLM(),
+            model_name="Lapis",
+            tag="hiroba",
+            on_progress=lambda d, t, e: progress_events.append((d, t, e)),
+        )
+        self.assertEqual(fake_anki.queries, ['tag:hiroba note:"Lapis"'])
+        self.assertEqual(stats, {"total": 1, "updated": 1, "skipped": 3, "failed": 0})
+        self.assertEqual(progress_events, [(1, 1, "中国人")])
+        self.assertEqual(
+            fake_anki.updated,
+            [(1, {"PitchPosition": "<span>[4]</span>", "PitchCategories": "nakadaka"})],
+        )
+
+    @mock.patch("hiroba.llm.client.requests.post")
     def test_analyze_expression_graceful_fallback_on_non_json(self, mock_post: mock.Mock) -> None:
         mock_post.return_value = _mock_response(
             json_data={"choices": [{"message": {"content": "意思是：吃（动词）"}}]}

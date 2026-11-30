@@ -44,6 +44,23 @@ _CODE_FENCE_RE = re.compile(r"```(?:json|text|markdown)?\s*(.*?)\s*```", re.DOTA
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 _MAX_IMAGE_EDGE = 2048
+_PITCH_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
+
+
+def _is_non_retryable_llm_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        kw in msg
+        for kw in (
+            "api key is required",
+            "base url is not configured",
+            "model name is not configured",
+            "empty expression",
+            "http 401",
+            "http 403",
+            "http 404",
+        )
+    )
 
 
 def _is_local_url(url: str) -> bool:
@@ -391,8 +408,13 @@ class LLMClient:
         expression: str,
         reading: str = "",
         sentence: str = "",
+        *,
+        sleep_fn: Any = None,
     ) -> tuple[str, bool]:
         """Lightweight LLM call dedicated to Japanese pitch accent analysis.
+
+        Automatically retries transient failures with hardcoded exponential backoff
+        (1s -> 2s -> 4s -> 8s -> 16s -> 32s).
 
         Returns ``(pitch_hint, is_verb_or_adj)`` such as ``("4", False)``.
         """
@@ -428,20 +450,42 @@ class LLMClient:
         if sentence.strip():
             user_lines.append(f"Context sentence: {sentence.strip()}")
 
-        raw = self._chat_completion(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "\n".join(user_lines)},
-            ],
-            temperature=0.0,
-        )
-        parsed = _extract_json_dict(raw)
-        if parsed is None:
-            cleaned = _THINK_TAG_RE.sub("", raw).strip()
-            return cleaned, False
-        hint = _coerce_str(parsed.get("pitch_hint"))
-        is_va = bool(parsed.get("is_verb_or_adj", False))
-        return hint, is_va
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n".join(user_lines)},
+        ]
+        sleeper = sleep_fn if callable(sleep_fn) else time.sleep
+
+        last_exc: Exception | None = None
+        for attempt in range(len(_PITCH_RETRY_DELAYS) + 1):
+            try:
+                raw = self._chat_completion(
+                    messages=messages,
+                    temperature=0.0,
+                )
+                parsed = _extract_json_dict(raw)
+                if parsed is None:
+                    cleaned = _THINK_TAG_RE.sub("", raw).strip()
+                    return cleaned, False
+                hint = _coerce_str(parsed.get("pitch_hint"))
+                is_va = bool(parsed.get("is_verb_or_adj", False))
+                return hint, is_va
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_non_retryable_llm_error(exc) or attempt >= len(_PITCH_RETRY_DELAYS):
+                    raise
+                delay = _PITCH_RETRY_DELAYS[attempt]
+                logger.warning(
+                    "[声调重试] %r 第 %d 次请求失败 (%s)，%.0fs 后重试 (最多 32s)",
+                    expr,
+                    attempt + 1,
+                    exc,
+                    delay,
+                )
+                sleeper(delay)
+
+        assert last_exc is not None
+        raise last_exc
 
     def ocr_image(self, image_path: Path | str) -> str:
         """Extract Japanese or English text from an image using an OpenAI-compatible Vision model."""
