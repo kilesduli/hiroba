@@ -400,17 +400,22 @@ class DictionaryDatabase:
 
             with self._lock:
                 reader = self._mdx_readers.get(dict_id)
-                if reader is None:
-                    p = Path(source_path)
-                    if not p.is_file():
-                        continue
-                    try:
-                        reader = MDXReader(p)
-                        self._mdx_readers[dict_id] = reader
-                    except Exception:
-                        continue
+            if reader is None:
+                p = Path(source_path)
+                if not p.is_file():
+                    continue
+                try:
+                    new_reader = MDXReader(p)
+                except Exception:
+                    continue
+                with self._lock:
+                    reader = self._mdx_readers.setdefault(dict_id, new_reader)
             sources.append((dict_id, title, priority, reader))
         return sources
+
+    def preload_mdx_readers(self) -> int:
+        """Eagerly load keyword indexes for all enabled MDX dictionaries (safe for background thread)."""
+        return len(self._get_enabled_mdx_sources())
 
     @staticmethod
     def _mdx_hit_to_row(

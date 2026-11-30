@@ -173,6 +173,30 @@ class TestJavaScriptSyntax(unittest.TestCase):
 class TestTextScannerPureLogic(unittest.TestCase):
     """Test pure scanning, sentence extraction, and lookup summarization via Node."""
 
+    def test_english_hover_word_and_sentence_extraction(self) -> None:
+        result = _run_node_json(
+            """
+            const S = require('./browser-extension/text_scanner.js');
+            const text = 'Mr. Smith visited. There was their white wooden house with pi=3.14 inside. Next line.';
+            const woodenMid = text.indexOf('wooden') + 3; // pointer on 'd'
+            const snippet = S.extractHoverSnippet(text, woodenMid, 24);
+            const sentence = S.extractSentence(text, woodenMid, woodenMid + 1);
+            console.log(JSON.stringify({
+              scannableEn: S.containsScannableText(snippet),
+              langEn: S.detectTextLanguage(snippet),
+              snippet,
+              sentence,
+            }));
+            """
+        )
+        self.assertTrue(result["scannableEn"])
+        self.assertEqual(result["langEn"], "en")
+        self.assertTrue(result["snippet"].startswith("wooden"))
+        self.assertEqual(
+            result["sentence"],
+            "There was their white wooden house with pi=3.14 inside.",
+        )
+
     def test_japanese_detection_and_modifiers(self) -> None:
         result = _run_node_json(
             """

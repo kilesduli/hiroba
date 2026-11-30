@@ -137,7 +137,38 @@ class HirobaApplication(Adw.Application):
             on_config_changed=self._on_config_changed,
         )
         self._start_or_update_bridge()
+        self._start_background_warmup()
         return self.services
+
+    def _start_background_warmup(self) -> None:
+        """Warm up enabled MDX keyword indexes & MeCab in the background so first lookup is instant."""
+        if self.services is None:
+            return
+        db = self.services.db
+        engine = self.services.lookup_engine
+        if db is None and engine is None:
+            return
+
+        import threading
+        import time
+
+        def _warmup() -> None:
+            t0 = time.monotonic()
+            loaded = 0
+            try:
+                if db is not None and hasattr(db, "preload_mdx_readers"):
+                    loaded = int(db.preload_mdx_readers())
+                if engine is not None and hasattr(engine, "tokenizer"):
+                    _ = engine.tokenizer
+                logger.debug(
+                    "[预热] 后台词典预加载完成 (MDX=%d, 耗时=%dms)",
+                    loaded,
+                    int((time.monotonic() - t0) * 1000),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[预热] 后台预加载跳过: %s", exc)
+
+        threading.Thread(target=_warmup, name="hiroba-warmup", daemon=True).start()
 
     def _build_anki_client(self) -> Any | None:
         try:

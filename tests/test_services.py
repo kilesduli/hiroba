@@ -414,7 +414,7 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual(hint, "5 (中高)")
         self.assertFalse(is_va)
         sent_json = mock_post.call_args.kwargs["json"]
-        self.assertEqual(sent_json["max_tokens"], 96)
+        self.assertNotIn("max_tokens", sent_json)
         self.assertIn("促音 (っ / ッ)", sent_json["messages"][0]["content"])
 
         with mock.patch("hiroba.anki.client.requests.post") as anki_post:

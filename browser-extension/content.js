@@ -1042,7 +1042,11 @@
 
           const glossList = document.createElement("ol");
           glossList.className = "lm-gloss-list";
-          const texts = Array.isArray(entry.glossary_text) ? entry.glossary_text : [];
+          const rawTexts = Array.isArray(entry.glossary_text) ? entry.glossary_text : [];
+          const texts =
+            typeof Scanner.filterCleanGlossaryLines === "function"
+              ? Scanner.filterCleanGlossaryLines(rawTexts, entry.expression || summary.expression)
+              : rawTexts;
           for (const g of texts.slice(0, 4)) {
             const li = document.createElement("li");
             li.textContent = g;
@@ -1079,7 +1083,7 @@
       } else {
         const empty = document.createElement("div");
         empty.className = "lm-status-msg";
-        empty.textContent = "词典中未找到精确词条 — 仍可发送到 Lapis 桌面端用 LLM 分析制卡。";
+        empty.textContent = "词典中未找到精确词条 — 仍可发送到 Hiroba 桌面端用 AI 分析制卡。";
         body.appendChild(empty);
       }
     }
@@ -1159,7 +1163,7 @@
     if (isPopupHovered) return;
     const hit = getTextAtPoint(x, y);
     if (!hit || !hit.snippet) return;
-    if (!Scanner.containsJapanese(hit.snippet)) return;
+    if (!Scanner.containsScannableText(hit.snippet)) return;
 
     const hoverKey = `${hit.snippet}::${hit.sentence}`;
     if (hoverKey === lastHoverKey && popupEl && popupEl.classList.contains("lm-visible")) {

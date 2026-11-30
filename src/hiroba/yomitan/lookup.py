@@ -579,9 +579,63 @@ class YomitanLookupEngine:
         return "".join(parts)
 
     def lookup_sentence_prefix(self, sentence: str, offset: int = 0) -> LookupResult:
-        """Look up the longest matching word or compound starting at sentence[offset:]."""
+        """Look up the longest matching Japanese or English word/phrase starting at sentence[offset:]."""
         if not sentence or offset < 0 or offset >= len(sentence):
             return LookupResult(query="")
+
+        from hiroba.language import detect_language, extract_english_ipa_from_text, lemmatize_english_candidates
+
+        raw_tail = sentence[offset : offset + max(_MAX_SCAN_LEN, 48)]
+        if detect_language(raw_tail) == "en":
+            # Extract up to 3 leading English words (e.g. "take off", "in terms of", "wooden")
+            word_matches = list(re.finditer(r"[A-Za-z]+(?:['’-][A-Za-z]+)*", raw_tail))
+            if not word_matches:
+                return LookupResult(query="")
+            # Build phrase candidates from 3 words -> 2 words -> 1 word (preserving exact text)
+            first_start = word_matches[0].start()
+            phrase_spans: list[str] = []
+            max_words = min(3, len(word_matches))
+            for wc in range(max_words, 0, -1):
+                span_txt = raw_tail[first_start : word_matches[wc - 1].end()].strip()
+                if span_txt and not any(ch in ".!?;,\n" for ch in span_txt):
+                    phrase_spans.append(span_txt)
+            if not phrase_spans:
+                phrase_spans = [word_matches[0].group(0)]
+
+            all_exprs: list[str] = []
+            span_cands: dict[str, list[DeinflectionCandidate]] = {}
+            for sp in phrase_spans:
+                cands = [DeinflectionCandidate(term=c) for c in lemmatize_english_candidates(sp)]
+                span_cands[sp] = cands
+                all_exprs.extend(c.term for c in cands)
+
+            expr_rows = self.db.find_terms_by_expressions(all_exprs)
+            expr_index, kana_index = self._index_rows(expr_rows, [])
+            for sp in phrase_spans:
+                entries = self._resolve_candidates(
+                    sp, span_cands[sp], expr_index, kana_index, max_results=20
+                )
+                if entries:
+                    ipa = ""
+                    for entry in entries:
+                        if entry.reading:
+                            ipa = entry.reading
+                            break
+                        ipa = extract_english_ipa_from_text(entry.glossary_text)
+                        if ipa:
+                            entry.reading = ipa
+                            break
+                    return LookupResult(
+                        query=sp,
+                        exact_entries=entries,
+                        components=[],
+                        suggested_reading=ipa,
+                        suggested_furigana="",
+                        pitches=[],
+                        frequencies=[],
+                        is_compound_fallback=False,
+                    )
+            return LookupResult(query=phrase_spans[-1])
 
         raw_tail = sentence[offset : offset + _MAX_SCAN_LEN]
         # Stop at sentence-ending punctuation after the first character

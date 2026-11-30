@@ -241,18 +241,24 @@ class LLMClient:
             content = "\n".join(parts)
 
         text = str(content or "").strip()
+        finish_reason = choices[0].get("finish_reason") if isinstance(choices[0], dict) else None
+        reasoning = str(message.get("reasoning_content") or "").strip() if isinstance(message, dict) else ""
         usage = body.get("usage") if isinstance(body, dict) else None
         usage_str = ""
         if isinstance(usage, dict) and usage.get("total_tokens") is not None:
             usage_str = f", tokens={usage['total_tokens']}"
+        reason_str = f", finish={finish_reason}" if finish_reason and finish_reason != "stop" else ""
         logger.info(
-            "[LLM返回] HTTP %d (%dms%s) | content=%s",
+            "[LLM返回] HTTP %d (%dms%s%s) | content=%s",
             response.status_code,
             elapsed_ms,
             usage_str,
-            text,
+            reason_str,
+            text if text else (f"<empty; reasoning_len={len(reasoning)}>" if reasoning else "<empty>"),
         )
         if not text:
+            if finish_reason == "length" and reasoning:
+                raise LLMError("LLM API hit max_tokens during reasoning before producing final content.")
             raise LLMError("LLM API returned an empty response.")
         return text
 
@@ -414,7 +420,6 @@ class LLMClient:
                 {"role": "user", "content": "\n".join(user_lines)},
             ],
             temperature=0.0,
-            max_tokens=96,
         )
         parsed = _extract_json_dict(raw)
         if parsed is None:

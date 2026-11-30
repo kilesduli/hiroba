@@ -122,8 +122,72 @@
   }
 
   /**
+   * Returns true if a single character is an ASCII English letter.
+   */
+  function isEnglishLetter(ch) {
+    if (!ch || typeof ch !== "string") return false;
+    const code = ch.charCodeAt(0);
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  /**
+   * Returns true if a character can appear inside an English word (letter, apostrophe, hyphen).
+   */
+  function isEnglishWordChar(ch) {
+    return isEnglishLetter(ch) || ch === "'" || ch === "’" || ch === "-";
+  }
+
+  /**
+   * Returns true if text contains at least one ASCII English letter.
+   */
+  function containsEnglish(text) {
+    if (!text || typeof text !== "string") return false;
+    return /[A-Za-z]/.test(text);
+  }
+
+  /**
+   * Returns true if text contains scannable Japanese or English content.
+   */
+  function containsScannableText(text) {
+    return containsJapanese(text) || containsEnglish(text);
+  }
+
+  /**
+   * Detects whether text is primarily Japanese ("ja") or English ("en").
+   */
+  function detectTextLanguage(text) {
+    if (!text || typeof text !== "string") return "ja";
+    if (/[\u3040-\u309f\u30a0-\u30ff]/.test(text)) return "ja";
+    const cjk = (text.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g) || []).length;
+    const latin = (text.match(/[A-Za-z]/g) || []).length;
+    if (cjk > 0) {
+      return latin >= Math.max(8, cjk * 4) ? "en" : "ja";
+    }
+    return latin > 0 ? "en" : "ja";
+  }
+
+  const EN_ABBREVIATIONS = new Set([
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "u.s", "u.k", "no", "fig",
+  ]);
+
+  function isEnglishSentencePeriod(fullText, dotIdx) {
+    if (fullText[dotIdx] !== ".") return false;
+    const prev = dotIdx > 0 ? fullText[dotIdx - 1] : "";
+    const next = dotIdx + 1 < fullText.length ? fullText[dotIdx + 1] : "";
+    // Skip decimals like 3.14 or domains like example.com
+    if (/[0-9]/.test(prev) && /[0-9]/.test(next)) return false;
+    if (next && !/[\s"'”’)\]]/.test(next)) return false;
+    // Skip common abbreviations like Mr. / Dr. / e.g.
+    const before = fullText.slice(Math.max(0, dotIdx - 6), dotIdx).toLowerCase();
+    const m = before.match(/([a-z]+(?:\.[a-z]+)?)$/);
+    if (m && EN_ABBREVIATIONS.has(m[1])) return false;
+    return true;
+  }
+
+  /**
    * Extracts a lookup snippet starting at `offset` in `fullText`.
-   * Stops at sentence/clause boundaries so prefix lookup stays crisp.
+   * - For Japanese text: scans forward up to `maxLen` characters.
+   * - For English text: expands backwards to the word start and captures up to 3 words (for phrasal verbs).
    */
   function extractHoverSnippet(fullText, offset, maxLen) {
     if (!fullText || typeof fullText !== "string") return "";
@@ -136,6 +200,37 @@
     }
     if (start >= fullText.length) return "";
     if (SNIPPET_STOPS.has(fullText[start])) return "";
+
+    // English hover: expand back to start of the hovered English word
+    if (isEnglishLetter(fullText[start])) {
+      while (start > 0 && isEnglishWordChar(fullText[start - 1])) {
+        start -= 1;
+      }
+      // Trim leading apostrophe/hyphen
+      while (start < fullText.length && !isEnglishLetter(fullText[start])) {
+        start += 1;
+      }
+      let end = start;
+      let words = 0;
+      const enLimit = Math.max(limit, 36);
+      const maxEnd = Math.min(fullText.length, start + enLimit);
+      while (end < maxEnd) {
+        const ch = fullText[end];
+        if (isEnglishWordChar(ch)) {
+          if (end === start || !isEnglishWordChar(fullText[end - 1])) {
+            words += 1;
+            if (words > 3) break;
+          }
+          end += 1;
+        } else if (ch === " " || ch === "\t") {
+          if (words >= 3) break;
+          end += 1;
+        } else {
+          break;
+        }
+      }
+      return fullText.slice(start, end).replace(/['’\-]+$/, "").trim();
+    }
 
     let end = start;
     const maxEnd = Math.min(fullText.length, start + limit);
@@ -167,7 +262,7 @@
     let openedQuote = null;
     while (left > 0) {
       const prev = fullText[left - 1];
-      if (SENTENCE_TERMINATORS.has(prev)) {
+      if (SENTENCE_TERMINATORS.has(prev) || isEnglishSentencePeriod(fullText, left - 1)) {
         break;
       }
       if (CLOSING_QUOTES.has(prev)) {
@@ -196,10 +291,14 @@
       if (openedQuote && ch === openedQuote) {
         break;
       }
-      if (SENTENCE_TERMINATORS.has(ch)) {
-        right += 1; // Include punctuation like 。！？
-        // Consume repeated punctuation like ！？ or ？！
-        while (right < len && SENTENCE_TERMINATORS.has(fullText[right]) && !HARD_BREAKS.has(fullText[right])) {
+      if (SENTENCE_TERMINATORS.has(ch) || isEnglishSentencePeriod(fullText, right)) {
+        right += 1; // Include punctuation like 。！？.
+        // Consume repeated punctuation like ！？ or ...
+        while (
+          right < len &&
+          (SENTENCE_TERMINATORS.has(fullText[right]) || fullText[right] === ".") &&
+          !HARD_BREAKS.has(fullText[right])
+        ) {
           right += 1;
         }
         break;
@@ -236,6 +335,24 @@
     return `[${position}] 中高`;
   }
 
+  function filterCleanGlossaryLines(lines, expr) {
+    if (!Array.isArray(lines)) return [];
+    const cleaned = lines.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean);
+    if (detectTextLanguage(expr) !== "en" || cleaned.length <= 3) {
+      return cleaned;
+    }
+    const exprLow = String(expr || "").trim().toLowerCase();
+    const filtered = cleaned.filter((p) => {
+      const pl = p.toLowerCase();
+      if (pl === exprLow) return false;
+      if (["noun", "verb", "adjective", "adverb", "preposition", "conjunction", "pronoun", "interjection"].includes(pl)) return false;
+      if (p.startsWith("/") && p.endsWith("/") && p.length <= 48) return false;
+      if (pl.startsWith("word family") || pl.startsWith("related topics:") || pl.startsWith("opal ") || /^\d+$/.test(p)) return false;
+      return true;
+    });
+    return filtered.length > 0 ? filtered : cleaned;
+  }
+
   /**
    * Summarizes a `/api/lookup` response (`LookupResult.to_dict()`) into a clean display model
    * for the hover popup, toolbar popup, and capture payload builder.
@@ -263,8 +380,9 @@
       }
       const glossParts = [];
       for (const entry of exactEntries.slice(0, 3)) {
-        if (Array.isArray(entry.glossary_text) && entry.glossary_text.length > 0) {
-          glossParts.push(entry.glossary_text.slice(0, 3).join("; "));
+        const cleanLines = filterCleanGlossaryLines(entry.glossary_text, entry.expression || expression);
+        if (cleanLines.length > 0) {
+          glossParts.push(cleanLines.slice(0, 3).join("; "));
         }
       }
       definition = glossParts.join(" | ");
@@ -332,6 +450,12 @@
     DEFAULT_SETTINGS,
     isJapaneseChar,
     containsJapanese,
+    isEnglishLetter,
+    isEnglishWordChar,
+    containsEnglish,
+    containsScannableText,
+    detectTextLanguage,
+    filterCleanGlossaryLines,
     normalizeBridgeUrl,
     matchesModifier,
     extractHoverSnippet,
