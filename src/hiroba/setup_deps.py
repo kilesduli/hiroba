@@ -225,15 +225,26 @@ def ensure_nltk_tagger_data() -> bool:
     try:
         import nltk
 
+        ps_mod: Any = None
+        prev_enforce: Any = None
         try:
             import nltk.pathsec as ps  # type: ignore[import-not-found]
 
+            ps_mod = ps
+            prev_enforce = getattr(ps, "ENFORCE", None)
             ps.ENFORCE = False
         except Exception:
             pass
 
-        print("[hiroba-setup] 正在下载 NLTK averaged_perceptron_tagger_eng 模型数据...")
-        ok = bool(nltk.download("averaged_perceptron_tagger_eng", quiet=False))
+        try:
+            print("[hiroba-setup] 正在下载 NLTK averaged_perceptron_tagger_eng 模型数据...")
+            ok = bool(nltk.download("averaged_perceptron_tagger_eng", quiet=False))
+        finally:
+            if ps_mod is not None and prev_enforce is not None:
+                try:
+                    ps_mod.ENFORCE = prev_enforce
+                except Exception:
+                    pass
         if ok or _check_nltk_tagger():
             print("[hiroba-setup] ✓ NLTK 词性模型下载完成")
             return True
@@ -402,9 +413,9 @@ def main(argv: list[str] | None = None) -> int:
         ok = ensure_nltk_tagger_data() and ok
 
     # Clear cached sidecar module probe so the final status report reflects newly installed OCR packages
-    import hiroba.ocr.backends as _ocr_backends
+    from hiroba.ocr.backends import invalidate_sidecar_cache
 
-    _ocr_backends._SIDECAR_MODULES_CACHE = None
+    invalidate_sidecar_cache()
 
     print("")
     print_status_report()

@@ -7,6 +7,7 @@ import logging
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -139,6 +140,16 @@ class RecordingSession:
     def is_recording(self) -> bool:
         return not self._stopped and self.process.poll() is None
 
+    def __enter__(self) -> "RecordingSession":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if not self._stopped:
+            try:
+                self.stop()
+            except AudioError:
+                pass
+
     def stop(self, timeout: float = 5.0) -> Path:
         """Stop recording gracefully so audio headers finalize, then return the file path."""
         if not self._stopped:
@@ -154,6 +165,11 @@ class RecordingSession:
                     except subprocess.TimeoutExpired:
                         self.process.kill()
                         self.process.wait(timeout=2.0)
+                except OSError:
+                    pass
+            if self.process.stderr is not None:
+                try:
+                    self.process.stderr.close()
                 except OSError:
                     pass
 
@@ -279,6 +295,8 @@ class AudioService:
         self.config = config
         self.timeout = timeout
         self.last_fetched_source: str | None = None
+        self._play_lock = threading.Lock()
+        self._active_player: subprocess.Popen[bytes] | None = None
 
     def _get_audio_dir(self, output_dir: Path | None) -> Path:
         target_dir = Path(output_dir) if output_dir is not None else (get_cache_dir() / "audio")
@@ -567,35 +585,76 @@ class AudioService:
         )
         return path
 
+    def stop_playback(self) -> None:
+        """Stop any currently playing audio subprocess cleanly."""
+        with self._play_lock:
+            proc = self._active_player
+            self._active_player = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+            except OSError:
+                pass
+
+    def _reap_player(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            with self._play_lock:
+                if self._active_player is proc:
+                    self._active_player = None
+
     def play_audio(self, path: Path | str) -> None:
         """Start non-blocking audio playback via mpv, pw-play, paplay, or ffplay."""
         audio_path = Path(path)
         if not audio_path.is_file():
             raise AudioError(f"Audio file not found: {audio_path}")
 
+        self.stop_playback()
+
         candidates: list[list[str]] = [
-            ["mpv", "--no-video", "--really-quiet", str(audio_path)],
+            ["mpv", "--no-video", "--really-quiet", "--", str(audio_path)],
             ["pw-play", str(audio_path)],
             ["paplay", str(audio_path)],
             ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(audio_path)],
         ]
 
+        last_err: OSError | None = None
         for cmd in candidates:
             executable = shutil.which(cmd[0])
             if executable:
                 full_cmd = [executable, *cmd[1:]]
                 try:
-                    subprocess.Popen(
+                    proc = subprocess.Popen(
                         full_cmd,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
+                    with self._play_lock:
+                        self._active_player = proc
+                    threading.Thread(
+                        target=self._reap_player,
+                        args=(proc,),
+                        name="hiroba-audio-reap",
+                        daemon=True,
+                    ).start()
                     return
                 except OSError as exc:
-                    raise AudioError(f"Failed to launch {cmd[0]}: {exc}") from exc
+                    last_err = exc
+                    logger.debug("Audio player %s failed to launch: %s", cmd[0], exc)
+                    continue
 
+        if last_err is not None:
+            raise AudioError(f"Failed to launch audio player: {last_err}") from last_err
         raise AudioError(
             "No supported audio player found (tried mpv, pw-play, paplay, ffplay)."
         )
@@ -638,7 +697,7 @@ class AudioService:
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
         except OSError as exc:
             raise AudioError(f"Failed to start {tool}: {exc}") from exc

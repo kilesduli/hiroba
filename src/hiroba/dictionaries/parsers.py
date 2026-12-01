@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import html
 import re
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -484,21 +485,27 @@ class DictionaryParserRegistry:
     """Ordered registry of dictionary entry parsers (extensible at runtime)."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._parsers: list[DictionaryEntryParser] = []
 
     def register(self, parser: DictionaryEntryParser) -> None:
-        self._parsers = [p for p in self._parsers if p.name != parser.name]
-        self._parsers.append(parser)
-        self._parsers.sort(key=lambda p: p.priority)
+        with self._lock:
+            self._parsers = [p for p in self._parsers if p.name != parser.name]
+            self._parsers.append(parser)
+            self._parsers.sort(key=lambda p: p.priority)
 
     def unregister(self, name: str) -> None:
-        self._parsers = [p for p in self._parsers if p.name != name]
+        with self._lock:
+            self._parsers = [p for p in self._parsers if p.name != name]
 
     def list_parsers(self) -> list[DictionaryEntryParser]:
-        return list(self._parsers)
+        with self._lock:
+            return list(self._parsers)
 
     def parse_entry(self, entry: TermEntry) -> ParsedEntry:
-        for parser in self._parsers:
+        with self._lock:
+            parsers = list(self._parsers)
+        for parser in parsers:
             try:
                 if parser.matches(entry):
                     return parser.parse(entry)

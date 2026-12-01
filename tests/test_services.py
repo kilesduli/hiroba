@@ -869,7 +869,8 @@ class TestAudioService(unittest.TestCase):
             service.play_audio(clip)
             cmd = mock_popen.call_args.args[0]
             self.assertEqual(cmd[:3], ["/usr/bin/mpv", "--no-video", "--really-quiet"])
-            self.assertEqual(cmd[3], str(clip))
+            self.assertIn("--", cmd)
+            self.assertEqual(cmd[-1], str(clip))
 
     @mock.patch("hiroba.audio.service.subprocess.Popen")
     @mock.patch("hiroba.audio.service.shutil.which")

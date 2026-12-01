@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from typing import Any
 
 from hiroba.models import (
@@ -322,16 +323,19 @@ class YomitanLookupEngine:
         self.use_morphological = bool(use_morphological)
         self._tokenizer: MorphTokenizer | None = tokenizer
         self._tokenizer_checked: bool = tokenizer is not None
+        self._tokenizer_lock = threading.Lock()
 
     @property
     def tokenizer(self) -> MorphTokenizer | None:
         if not self.use_morphological:
             return None
         if not self._tokenizer_checked:
-            self._tokenizer_checked = True
-            self._tokenizer = MorphTokenizer()
-            if self._tokenizer.is_available:
-                logger.debug("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
+            with self._tokenizer_lock:
+                if not self._tokenizer_checked:
+                    self._tokenizer = MorphTokenizer()
+                    self._tokenizer_checked = True
+                    if self._tokenizer.is_available:
+                        logger.debug("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
         return self._tokenizer
 
     def lookup(self, text: str, max_results: int = 20) -> LookupResult:

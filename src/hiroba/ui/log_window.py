@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from collections import deque
 from typing import Any
 
 import gi
@@ -24,6 +26,11 @@ class LogWindow(Adw.Window):
         self.set_size_request(420, 280)
 
         self._buffer_handler = get_log_buffer()
+        self._closed = False
+        self._max_lines = 800
+        self._pending_lock = threading.Lock()
+        self._pending_lines: deque[str] = deque(maxlen=self._max_lines)
+        self._flush_source_id: int | None = None
         self._toast_overlay = Adw.ToastOverlay()
         toolbar_view = Adw.ToolbarView()
 
@@ -73,16 +80,38 @@ class LogWindow(Adw.Window):
         self.connect("close-request", self._on_close)
 
     def _on_new_log_line(self, line: str) -> None:
-        GLib.idle_add(self._append_line_main_thread, line)
+        if self._closed:
+            return
+        with self._pending_lock:
+            self._pending_lines.append(line)
+            if self._flush_source_id is None:
+                self._flush_source_id = GLib.timeout_add(50, self._flush_pending_lines)
 
-    def _append_line_main_thread(self, line: str) -> bool:
+    def _flush_pending_lines(self) -> bool:
+        with self._pending_lock:
+            self._flush_source_id = None
+            if self._closed or not self._pending_lines:
+                self._pending_lines.clear()
+                return False
+            batch = list(self._pending_lines)
+            self._pending_lines.clear()
+
+        if self._closed:
+            return False
         buf = self.text_view.get_buffer()
         end_iter = buf.get_end_iter()
-        buf.insert(end_iter, line + "\n")
+        buf.insert(end_iter, "\n".join(batch) + "\n")
+        excess = buf.get_line_count() - self._max_lines
+        if excess > 0:
+            ok, trim_iter = buf.get_iter_at_line(excess)
+            if ok:
+                buf.delete(buf.get_start_iter(), trim_iter)
         self._scroll_to_bottom()
         return False
 
     def _scroll_to_bottom(self) -> bool:
+        if self._closed:
+            return False
         vadj = self.scrolled.get_vadjustment()
         vadj.set_value(vadj.get_upper())
         return False
@@ -101,5 +130,15 @@ class LogWindow(Adw.Window):
         self._toast_overlay.add_toast(Adw.Toast.new("日志已清空"))
 
     def _on_close(self, *_args: Any) -> bool:
+        self._closed = True
         self._buffer_handler.remove_listener(self._on_new_log_line)
+        with self._pending_lock:
+            sid = self._flush_source_id
+            self._flush_source_id = None
+            self._pending_lines.clear()
+        if sid is not None:
+            try:
+                GLib.source_remove(sid)
+            except Exception:
+                pass
         return False

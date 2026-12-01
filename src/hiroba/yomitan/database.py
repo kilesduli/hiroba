@@ -88,6 +88,7 @@ class DictionaryDatabase:
     def _init_schema(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
+            cur.execute("PRAGMA busy_timeout=5000;")
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA synchronous=NORMAL;")
             cur.execute("PRAGMA foreign_keys=ON;")
@@ -241,7 +242,19 @@ class DictionaryDatabase:
             self._conn.commit()
 
     def delete_dictionary(self, dict_id: int) -> None:
+        mdd_to_close: list[Any] = []
         with self._lock:
+            src_row = self._conn.execute(
+                "SELECT source_path FROM dictionaries WHERE id = ?",
+                (dict_id,),
+            ).fetchone()
+            src_path = str(src_row["source_path"] or "") if src_row else ""
+            if src_path:
+                try:
+                    mdd_key = str(Path(src_path).resolve())
+                except OSError:
+                    mdd_key = src_path
+                mdd_to_close = self._mdd_readers.pop(mdd_key, [])
             reader = self._mdx_readers.pop(dict_id, None)
             if reader is not None:
                 try:
@@ -253,6 +266,11 @@ class DictionaryDatabase:
                 self._conn.execute("DELETE FROM term_meta WHERE dict_id = ?", (dict_id,))
                 self._conn.execute("DELETE FROM tags WHERE dict_id = ?", (dict_id,))
                 self._conn.execute("DELETE FROM dictionaries WHERE id = ?", (dict_id,))
+        for mdd in mdd_to_close:
+            try:
+                mdd.close()
+            except Exception:
+                pass
 
     def add_mdx(
         self,
@@ -417,7 +435,17 @@ class DictionaryDatabase:
                 except Exception:
                     continue
                 with self._lock:
-                    reader = self._mdx_readers.setdefault(dict_id, new_reader)
+                    existing = self._mdx_readers.get(dict_id)
+                    if existing is None:
+                        self._mdx_readers[dict_id] = new_reader
+                        reader = new_reader
+                    else:
+                        reader = existing
+                if reader is not new_reader:
+                    try:
+                        new_reader.close()
+                    except Exception:
+                        pass
             sources.append((dict_id, title, priority, reader))
         return sources
 
@@ -442,7 +470,19 @@ class DictionaryDatabase:
             except Exception:
                 continue
         with self._lock:
-            return self._mdd_readers.setdefault(key, readers)
+            existing = self._mdd_readers.get(key)
+            if existing is None:
+                self._mdd_readers[key] = readers
+                chosen = readers
+            else:
+                chosen = existing
+        if chosen is not readers:
+            for r in readers:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+        return chosen
 
     def extract_mdx_resource(
         self,
@@ -585,6 +625,7 @@ class DictionaryDatabase:
             total_steps = max(1, len(tag_banks) + len(term_banks) + len(meta_banks))
             done_steps = 0
 
+            # Create dictionary entry disabled during import so concurrent lookups do not see partial rows.
             with self._lock:
                 with self._conn:
                     row = self._conn.execute(
@@ -596,182 +637,190 @@ class DictionaryDatabase:
                         """
                         INSERT INTO dictionaries
                             (title, revision, format_version, author, description, enabled, priority)
-                        VALUES (?, ?, ?, ?, ?, 1, ?)
+                        VALUES (?, ?, ?, ?, ?, 0, ?)
                         """,
                         (title, revision, format_version, author, description, next_priority),
                     )
                     dict_id = int(cur.lastrowid)
 
-                    # Legacy tagMeta inside index.json
-                    tag_rows: list[tuple[Any, ...]] = []
-                    legacy_tags = index_data.get("tagMeta")
-                    if isinstance(legacy_tags, dict):
-                        for t_name, t_meta in legacy_tags.items():
-                            if isinstance(t_meta, dict):
+            try:
+                # Legacy tagMeta inside index.json + tag_bank files (parsed outside DB lock)
+                tag_rows: list[tuple[Any, ...]] = []
+                legacy_tags = index_data.get("tagMeta")
+                if isinstance(legacy_tags, dict):
+                    for t_name, t_meta in legacy_tags.items():
+                        if isinstance(t_meta, dict):
+                            tag_rows.append(
+                                (
+                                    dict_id,
+                                    str(t_name),
+                                    str(t_meta.get("category", "") or ""),
+                                    int(t_meta.get("order", 0) or 0),
+                                    str(t_meta.get("notes", "") or ""),
+                                    int(t_meta.get("score", 0) or 0),
+                                )
+                            )
+
+                for tb in tag_banks:
+                    raw_tags = json.loads(zf.read(tb).decode("utf-8"))
+                    if isinstance(raw_tags, list):
+                        for item in raw_tags:
+                            if isinstance(item, list) and len(item) >= 5:
                                 tag_rows.append(
                                     (
                                         dict_id,
-                                        str(t_name),
-                                        str(t_meta.get("category", "") or ""),
-                                        int(t_meta.get("order", 0) or 0),
-                                        str(t_meta.get("notes", "") or ""),
-                                        int(t_meta.get("score", 0) or 0),
+                                        str(item[0]),
+                                        str(item[1] or ""),
+                                        int(item[2] or 0),
+                                        str(item[3] or ""),
+                                        int(item[4] or 0),
                                     )
                                 )
+                    done_steps += 1
+                    report(done_steps / total_steps, f"Imported {tb.rsplit('/', 1)[-1]}")
 
-                    for tb in tag_banks:
-                        raw_tags = json.loads(zf.read(tb).decode("utf-8"))
-                        if isinstance(raw_tags, list):
-                            for item in raw_tags:
-                                if isinstance(item, list) and len(item) >= 5:
-                                    tag_rows.append(
-                                        (
-                                            dict_id,
-                                            str(item[0]),
-                                            str(item[1] or ""),
-                                            int(item[2] or 0),
-                                            str(item[3] or ""),
-                                            int(item[4] or 0),
-                                        )
-                                    )
-                        done_steps += 1
-                        report(done_steps / total_steps, f"Imported {tb.rsplit('/', 1)[-1]}")
-
-                    if tag_rows:
-                        self._conn.executemany(
-                            """
-                            INSERT INTO tags (dict_id, name, category, sort_order, notes, score)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                            tag_rows,
-                        )
-
-                    # Term banks (v1, v2, v3)
-                    term_count = 0
-                    for tb in term_banks:
-                        raw_terms = json.loads(zf.read(tb).decode("utf-8"))
-                        batch: list[tuple[Any, ...]] = []
-                        if isinstance(raw_terms, list):
-                            for item in raw_terms:
-                                if not isinstance(item, list) or len(item) < 5:
-                                    continue
-                                expr = str(item[0])
-                                reading = str(item[1] or "")
-                                def_tags = str(item[2] or "")
-                                rules = str(item[3] or "")
-                                score = int(item[4] or 0)
-
-                                if format_version == 1 or (
-                                    len(item) >= 6 and not isinstance(item[5], list)
-                                ):
-                                    glossaries = list(item[5:])
-                                    sequence = 0
-                                    term_tags = ""
-                                else:
-                                    glossaries = (
-                                        item[5]
-                                        if len(item) > 5 and isinstance(item[5], list)
-                                        else []
-                                    )
-                                    sequence = (
-                                        int(item[6] or 0)
-                                        if len(item) > 6 and isinstance(item[6], (int, float))
-                                        else 0
-                                    )
-                                    term_tags = (
-                                        str(item[7] or "") if len(item) > 7 else ""
-                                    )
-
-                                expr_hira = katakana_to_hiragana(expr, keep_prolonged=False)
-                                read_src = reading if reading else expr
-                                read_hira = katakana_to_hiragana(read_src, keep_prolonged=False)
-
-                                batch.append(
-                                    (
-                                        dict_id,
-                                        expr,
-                                        reading,
-                                        expr_hira,
-                                        read_hira,
-                                        def_tags,
-                                        rules,
-                                        score,
-                                        json.dumps(glossaries, ensure_ascii=False),
-                                        sequence,
-                                        term_tags,
-                                    )
-                                )
-
-                        if batch:
+                if tag_rows:
+                    with self._lock:
+                        with self._conn:
                             self._conn.executemany(
                                 """
-                                INSERT INTO terms (
-                                    dict_id, expression, reading, expression_hira, reading_hira,
-                                    definition_tags, rules, score, glossary_json, sequence, term_tags
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                INSERT INTO tags (dict_id, name, category, sort_order, notes, score)
+                                VALUES (?, ?, ?, ?, ?, ?)
                                 """,
-                                batch,
+                                tag_rows,
                             )
-                            term_count += len(batch)
 
-                        done_steps += 1
-                        report(
-                            done_steps / total_steps,
-                            f"Imported {tb.rsplit('/', 1)[-1]} ({term_count} terms)",
-                        )
+                # Term banks (v1, v2, v3): decompress/parse outside lock, insert per-bank under brief lock
+                term_count = 0
+                for tb in term_banks:
+                    raw_terms = json.loads(zf.read(tb).decode("utf-8"))
+                    batch: list[tuple[Any, ...]] = []
+                    if isinstance(raw_terms, list):
+                        for item in raw_terms:
+                            if not isinstance(item, list) or len(item) < 5:
+                                continue
+                            expr = str(item[0])
+                            reading = str(item[1] or "")
+                            def_tags = str(item[2] or "")
+                            rules = str(item[3] or "")
+                            score = int(item[4] or 0)
 
-                    # Term meta banks (pitch, freq, ipa)
-                    meta_count = 0
-                    for mb in meta_banks:
-                        raw_meta = json.loads(zf.read(mb).decode("utf-8"))
-                        meta_batch: list[tuple[Any, ...]] = []
-                        if isinstance(raw_meta, list):
-                            for item in raw_meta:
-                                if not isinstance(item, list) or len(item) < 3:
-                                    continue
-                                expr = str(item[0])
-                                mode = str(item[1])
-                                payload = item[2]
-                                reading = ""
-                                if isinstance(payload, dict):
-                                    r = payload.get("reading")
-                                    if isinstance(r, str):
-                                        reading = r
-                                meta_batch.append(
-                                    (
-                                        dict_id,
-                                        expr,
-                                        mode,
-                                        reading,
-                                        json.dumps(payload, ensure_ascii=False),
-                                    )
+                            if format_version == 1 or (
+                                len(item) >= 6 and not isinstance(item[5], list)
+                            ):
+                                glossaries = list(item[5:])
+                                sequence = 0
+                                term_tags = ""
+                            else:
+                                glossaries = (
+                                    item[5]
+                                    if len(item) > 5 and isinstance(item[5], list)
+                                    else []
+                                )
+                                sequence = (
+                                    int(item[6] or 0)
+                                    if len(item) > 6 and isinstance(item[6], (int, float))
+                                    else 0
+                                )
+                                term_tags = (
+                                    str(item[7] or "") if len(item) > 7 else ""
                                 )
 
-                        if meta_batch:
-                            self._conn.executemany(
-                                """
-                                INSERT INTO term_meta (dict_id, expression, mode, reading, data_json)
-                                VALUES (?, ?, ?, ?, ?)
-                                """,
-                                meta_batch,
+                            expr_hira = katakana_to_hiragana(expr, keep_prolonged=False)
+                            read_src = reading if reading else expr
+                            read_hira = katakana_to_hiragana(read_src, keep_prolonged=False)
+
+                            batch.append(
+                                (
+                                    dict_id,
+                                    expr,
+                                    reading,
+                                    expr_hira,
+                                    read_hira,
+                                    def_tags,
+                                    rules,
+                                    score,
+                                    json.dumps(glossaries, ensure_ascii=False),
+                                    sequence,
+                                    term_tags,
+                                )
                             )
-                            meta_count += len(meta_batch)
 
-                        done_steps += 1
-                        report(
-                            done_steps / total_steps,
-                            f"Imported {mb.rsplit('/', 1)[-1]} ({meta_count} meta)",
-                        )
+                    if batch:
+                        with self._lock:
+                            with self._conn:
+                                self._conn.executemany(
+                                    """
+                                    INSERT INTO terms (
+                                        dict_id, expression, reading, expression_hira, reading_hira,
+                                        definition_tags, rules, score, glossary_json, sequence, term_tags
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    batch,
+                                )
+                        term_count += len(batch)
 
-                    self._conn.execute(
-                        """
-                        UPDATE dictionaries
-                        SET term_count = ?, meta_count = ?
-                        WHERE id = ?
-                        """,
-                        (term_count, meta_count, dict_id),
+                    done_steps += 1
+                    report(
+                        done_steps / total_steps,
+                        f"Imported {tb.rsplit('/', 1)[-1]} ({term_count} terms)",
                     )
 
+                # Term meta banks (pitch, freq, ipa)
+                meta_count = 0
+                for mb in meta_banks:
+                    raw_meta = json.loads(zf.read(mb).decode("utf-8"))
+                    meta_batch: list[tuple[Any, ...]] = []
+                    if isinstance(raw_meta, list):
+                        for item in raw_meta:
+                            if not isinstance(item, list) or len(item) < 3:
+                                continue
+                            expr = str(item[0])
+                            mode = str(item[1])
+                            payload = item[2]
+                            reading = ""
+                            if isinstance(payload, dict):
+                                r = payload.get("reading")
+                                if isinstance(r, str):
+                                    reading = r
+                            meta_batch.append(
+                                (
+                                    dict_id,
+                                    expr,
+                                    mode,
+                                    reading,
+                                    json.dumps(payload, ensure_ascii=False),
+                                )
+                            )
+
+                    if meta_batch:
+                        with self._lock:
+                            with self._conn:
+                                self._conn.executemany(
+                                    """
+                                    INSERT INTO term_meta (dict_id, expression, mode, reading, data_json)
+                                    VALUES (?, ?, ?, ?, ?)
+                                    """,
+                                    meta_batch,
+                                )
+                        meta_count += len(meta_batch)
+
+                    done_steps += 1
+                    report(
+                        done_steps / total_steps,
+                        f"Imported {mb.rsplit('/', 1)[-1]} ({meta_count} meta)",
+                    )
+
+                with self._lock:
+                    with self._conn:
+                        self._conn.execute(
+                            """
+                            UPDATE dictionaries
+                            SET enabled = 1, term_count = ?, meta_count = ?
+                            WHERE id = ?
+                            """,
+                            (term_count, meta_count, dict_id),
+                        )
                     row_out = self._conn.execute(
                         """
                         SELECT id, title, revision, format_version, author, description,
@@ -782,6 +831,9 @@ class DictionaryDatabase:
                         """,
                         (dict_id,),
                     ).fetchone()
+            except Exception:
+                self.delete_dictionary(dict_id)
+                raise
 
         report(1.0, f"Imported {title} ({term_count} terms, {meta_count} meta)")
         return self._row_to_dict_info(row_out)

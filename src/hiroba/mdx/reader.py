@@ -132,38 +132,52 @@ def _fast_decrypt(data: bytes, key: bytes) -> bytes:
 # LZO decompression via system liblzo2.so.2 (ctypes) or python-lzo fallback
 # ---------------------------------------------------------------------------
 
+_PYTHON_LZO: Any = None
+_PYTHON_LZO_CHECKED = False
 _LIBLZO2: Any = None
 _LIBLZO2_CHECKED = False
+_LZO_INIT_LOCK = threading.Lock()
 
 
 def _decompress_lzo(comp_data: bytes, decomp_size: int) -> bytes:
     """Decompress MDict LZO1X block using python-lzo or system liblzo2.so.2."""
-    global _LIBLZO2, _LIBLZO2_CHECKED
+    global _PYTHON_LZO, _PYTHON_LZO_CHECKED, _LIBLZO2, _LIBLZO2_CHECKED
 
-    try:
-        import lzo  # type: ignore[import-not-found]
+    if not _PYTHON_LZO_CHECKED:
+        with _LZO_INIT_LOCK:
+            if not _PYTHON_LZO_CHECKED:
+                try:
+                    import lzo  # type: ignore[import-not-found]
 
-        return lzo.decompress(b"\xf0" + struct.pack(">I", decomp_size) + comp_data)
-    except ImportError:
-        pass
+                    _PYTHON_LZO = lzo
+                except ImportError:
+                    _PYTHON_LZO = None
+                _PYTHON_LZO_CHECKED = True
+
+    if _PYTHON_LZO is not None:
+        return _PYTHON_LZO.decompress(b"\xf0" + struct.pack(">I", decomp_size) + comp_data)
 
     if not _LIBLZO2_CHECKED:
-        _LIBLZO2_CHECKED = True
-        for name in ("liblzo2.so.2", "liblzo2.so", "libminilzo.so.0"):
-            try:
-                lib = ctypes.CDLL(name)
-                lib.lzo1x_decompress_safe.argtypes = [
-                    ctypes.c_char_p,
-                    ctypes.c_size_t,
-                    ctypes.c_char_p,
-                    ctypes.POINTER(ctypes.c_size_t),
-                    ctypes.c_void_p,
-                ]
-                lib.lzo1x_decompress_safe.restype = ctypes.c_int
-                _LIBLZO2 = lib
-                break
-            except OSError:
-                continue
+        with _LZO_INIT_LOCK:
+            if not _LIBLZO2_CHECKED:
+                found_lib: Any = None
+                for name in ("liblzo2.so.2", "liblzo2.so", "libminilzo.so.0"):
+                    try:
+                        lib = ctypes.CDLL(name)
+                        lib.lzo1x_decompress_safe.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.c_size_t,
+                            ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_size_t),
+                            ctypes.c_void_p,
+                        ]
+                        lib.lzo1x_decompress_safe.restype = ctypes.c_int
+                        found_lib = lib
+                        break
+                    except OSError:
+                        continue
+                _LIBLZO2 = found_lib
+                _LIBLZO2_CHECKED = True
 
     if _LIBLZO2 is None:
         raise MDXError("此 MDX 词典使用 LZO 压缩，但未找到 liblzo2 或 python-lzo 库。")

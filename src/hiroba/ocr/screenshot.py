@@ -184,7 +184,10 @@ def _capture_via_grim_slurp(target_path: Path) -> Path:
     if not grim or not slurp:
         raise ScreenshotError("grim/slurp not installed.")
 
-    sel = subprocess.run([slurp], capture_output=True, text=True, check=False)
+    try:
+        sel = subprocess.run([slurp], capture_output=True, text=True, check=False, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise ScreenshotError("slurp timed out waiting for region selection.") from exc
     if sel.returncode != 0:
         stderr = (sel.stderr or "").strip()
         if "cancelled" in stderr.lower() or sel.returncode == 1 and not stderr:
@@ -196,12 +199,16 @@ def _capture_via_grim_slurp(target_path: Path) -> Path:
         raise _UserCancelledError("Screenshot cancelled by user.")
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
-        [grim, "-g", geometry, str(target_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [grim, "-g", geometry, str(target_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ScreenshotError("grim timed out capturing screenshot.") from exc
     if res.returncode != 0 or not target_path.is_file():
         raise ScreenshotError(f"grim failed: {(res.stderr or '').strip()}")
     return target_path
@@ -209,7 +216,10 @@ def _capture_via_grim_slurp(target_path: Path) -> Path:
 
 def _capture_via_cli_tool(cmd: list[str], target_path: Path, name: str) -> Path:
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise ScreenshotError(f"{name} timed out waiting for screenshot.") from exc
     if res.returncode != 0:
         stderr = (res.stderr or "").strip()
         raise ScreenshotError(f"{name} failed (exit {res.returncode}): {stderr}")
@@ -306,14 +316,37 @@ def _read_wayland_clipboard_image() -> bytes | None:
     if not wl_paste:
         return None
 
-    for mime in ("image/png", "image/jpeg", "image/webp", "image/bmp"):
-        res = subprocess.run(
-            [wl_paste, "--no-newline", "--type", mime],
+    preferred = ("image/png", "image/jpeg", "image/webp", "image/bmp")
+    mimes = list(preferred)
+    try:
+        listed = subprocess.run(
+            [wl_paste, "--list-types"],
             capture_output=True,
+            text=True,
             check=False,
+            timeout=2,
         )
-        if res.returncode == 0 and res.stdout:
-            return res.stdout
+        if listed.returncode == 0 and isinstance(listed.stdout, str) and listed.stdout:
+            avail = {ln.strip().lower() for ln in listed.stdout.splitlines() if ln.strip()}
+            matched = [m for m in preferred if m in avail]
+            if not matched:
+                return None
+            mimes = matched
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    for mime in mimes:
+        try:
+            res = subprocess.run(
+                [wl_paste, "--no-newline", "--type", mime],
+                capture_output=True,
+                check=False,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout:
+                return res.stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
     return None
 
 
@@ -322,14 +355,37 @@ def _read_x11_clipboard_image() -> bytes | None:
     if not xclip:
         return None
 
-    for mime in ("image/png", "image/jpeg", "image/bmp"):
-        res = subprocess.run(
-            [xclip, "-selection", "clipboard", "-t", mime, "-o"],
+    preferred = ("image/png", "image/jpeg", "image/bmp")
+    mimes = list(preferred)
+    try:
+        listed = subprocess.run(
+            [xclip, "-selection", "clipboard", "-t", "TARGETS", "-o"],
             capture_output=True,
+            text=True,
             check=False,
+            timeout=2,
         )
-        if res.returncode == 0 and res.stdout:
-            return res.stdout
+        if listed.returncode == 0 and isinstance(listed.stdout, str) and listed.stdout:
+            avail = {ln.strip().lower() for ln in listed.stdout.splitlines() if ln.strip()}
+            matched = [m for m in preferred if m in avail]
+            if not matched:
+                return None
+            mimes = matched
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    for mime in mimes:
+        try:
+            res = subprocess.run(
+                [xclip, "-selection", "clipboard", "-t", mime, "-o"],
+                capture_output=True,
+                check=False,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout:
+                return res.stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
     return None
 
 
