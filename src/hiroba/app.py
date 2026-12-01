@@ -432,6 +432,7 @@ class HirobaApplication(Adw.Application):
                         definition = summarize_entry_text(
                             res.exact_entries[0],
                             sentence=(payload.sentence or "").strip(),
+                            use_external_tagger=bool(self.config.use_english_pos_tagger),
                         )
                     elif res.components:
                         definition = summarize_compound_result(res)
@@ -442,6 +443,7 @@ class HirobaApplication(Adw.Application):
                             res.exact_entries,
                             word=expr,
                             sentence=(payload.sentence or "").strip(),
+                            use_external_tagger=bool(self.config.use_english_pos_tagger),
                         )
                 if lang == "ja":
                     pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)

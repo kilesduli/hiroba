@@ -392,7 +392,10 @@ class TestEnglishSupport(unittest.TestCase):
             "adjective",
         )
 
-        # 4) MainWindow end-to-end: click [pretend] in "Annie loved pretend thing." -> adjective first!
+        # 4) MainWindow end-to-end: click [pretend] in "Annie loved pretend thing." -> adjective first,
+        #    and verify ZERO dictionary queries for neighboring words ("thing", "loved", etc.)!
+        lookup_calls: list[str] = []
+
         class PretendLookup:
             def is_sentence(self, text: str) -> bool:
                 return is_english_sentence(text)
@@ -401,18 +404,12 @@ class TestEnglishSupport(unittest.TestCase):
                 return tokenize_english_sentence(sentence)
 
             def lookup(self, query: str) -> LookupResult:
+                lookup_calls.append(query.lower())
                 if query.lower() == "pretend":
                     return LookupResult(
                         query="pretend",
                         exact_entries=[oald_entry],
                         suggested_reading="/prɪˈtend/",
-                    )
-                if query.lower() == "thing":
-                    return LookupResult(
-                        query="thing",
-                        exact_entries=[
-                            TermEntry(expression="thing", reading="", dictionary="OALDPE", glossary_text=["noun"])
-                        ],
                     )
                 return LookupResult(query=query)
 
@@ -430,8 +427,151 @@ class TestEnglishSupport(unittest.TestCase):
             win.select_sentence_token(2)
             self.assertEqual(win.pos_entry.get_text(), "adjective · verb")
             self.assertTrue(_get_text(win.main_def_view).startswith("[adjective]"))
+            # Must NEVER query dictionary for neighboring words like "thing" or "loved"
+            self.assertEqual(lookup_calls, ["pretend"])
         finally:
             win.destroy()
+
+    def test_english_pos_tagger_dictionary_free_backends_and_settings(self) -> None:
+        from types import SimpleNamespace
+
+        from hiroba.english_pos import (
+            EnglishPOSTagger,
+            detect_english_pos_status,
+            map_tag_to_canonical_pos,
+        )
+        from hiroba.language import infer_english_pos_in_sentence
+
+        # 1) Tag mapping sanity
+        self.assertEqual(map_tag_to_canonical_pos("JJ"), "adjective")
+        self.assertEqual(map_tag_to_canonical_pos("VBD"), "verb")
+        self.assertEqual(map_tag_to_canonical_pos("NNS"), "noun")
+        self.assertEqual(map_tag_to_canonical_pos("RB"), "adverb")
+        self.assertEqual(map_tag_to_canonical_pos("ADJ"), "adjective")
+
+        # 2) Mocked NLTK Averaged Perceptron backend
+        nltk_calls: list[list[str]] = []
+
+        def fake_nltk(words: list[str]) -> list[tuple[str, str]]:
+            nltk_calls.append(list(words))
+            mapping = {
+                "Annie": "NNP",
+                "loved": "VBD",
+                "pretend": "JJ",
+                "thing": "NN",
+                ".": ".",
+                "will": "MD",
+                "book": "VB",
+                "a": "DT",
+                "room": "NN",
+            }
+            return [(w, mapping.get(w, "NN")) for w in words]
+
+        nltk_tagger = EnglishPOSTagger(backend_override="nltk", nltk_tagger_fn=fake_nltk)
+        self.assertEqual(nltk_tagger.backend_name, "nltk")
+        self.assertTrue(nltk_tagger.has_external_backend)
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "pretend",
+                "Annie loved pretend thing.",
+                ["verb", "adjective"],
+                tagger=nltk_tagger,
+            ),
+            "adjective",
+        )
+        self.assertEqual(len(nltk_calls), 1)
+
+        # Disabling external tagger skips NLTK and still works via builtin rules
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "pretend",
+                "Annie loved pretend thing.",
+                ["verb", "adjective"],
+                use_external_tagger=False,
+                tagger=nltk_tagger,
+            ),
+            "adjective",
+        )
+        self.assertEqual(len(nltk_calls), 1)
+
+        # 3) Mocked spaCy backend
+        def fake_spacy(text: str):
+            words = text.split()
+            tags = {"Annie": "PROPN", "loved": "VERB", "pretend": "ADJ", "thing": "NOUN", ".": "PUNCT"}
+            return [SimpleNamespace(pos_=tags.get(w, "NOUN"), tag_="") for w in words]
+
+        spacy_tagger = EnglishPOSTagger(backend_override="spacy", spacy_nlp=fake_spacy)
+        self.assertEqual(spacy_tagger.backend_name, "spacy")
+        self.assertTrue(spacy_tagger.has_external_backend)
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "pretend",
+                "Annie loved pretend thing.",
+                ["verb", "adjective"],
+                tagger=spacy_tagger,
+            ),
+            "adjective",
+        )
+
+        # 4) Builtin zero-dependency fallback (explicitly forced)
+        builtin_tagger = EnglishPOSTagger(backend_override="builtin")
+        self.assertEqual(builtin_tagger.backend_name, "builtin")
+        self.assertFalse(builtin_tagger.has_external_backend)
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "pretend", "Annie loved pretend thing.", ["verb", "adjective"], tagger=builtin_tagger
+            ),
+            "adjective",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "pretend", "She pretended to sleep.", ["verb", "adjective"], tagger=builtin_tagger
+            ),
+            "verb",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "book", "I will book a room.", ["noun", "verb"], tagger=builtin_tagger
+            ),
+            "verb",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "book", "She read a book.", ["noun", "verb"], tagger=builtin_tagger
+            ),
+            "noun",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "fast", "She runs fast.", ["adjective", "adverb", "noun"], tagger=builtin_tagger
+            ),
+            "adverb",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence(
+                "fast", "The car is fast.", ["adjective", "adverb", "noun"], tagger=builtin_tagger
+            ),
+            "adjective",
+        )
+
+        # 5) Status detection structure
+        status = detect_english_pos_status()
+        self.assertIn("available", status)
+        self.assertIn("backend", status)
+        self.assertIn("name", status)
+        self.assertIn("detail", status)
+
+        # 6) SettingsWindow persists use_english_pos_tagger
+        cfg = AppConfig(use_english_pos_tagger=True)
+        services = UIServices(config=cfg, audio_detect_fn=lambda _c: {})
+        sw = SettingsWindow(services=services)
+        try:
+            self.assertTrue(sw.use_en_pos_row.get_active())
+            sw.use_en_pos_row.set_active(False)
+            updated = sw.apply_to_config()
+            self.assertFalse(updated.use_english_pos_tagger)
+        finally:
+            sw.destroy()
 
 
 if __name__ == "__main__":

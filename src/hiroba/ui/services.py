@@ -185,7 +185,7 @@ def summarize_entry_text(
     max_items: int = 3,
     *,
     sentence: str = "",
-    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
+    use_external_tagger: bool = True,
 ) -> str:
     """Build a readable plain-text definition summary for MainDefinition.
 
@@ -206,7 +206,7 @@ def summarize_entry_text(
                 sections,
                 word=entry.expression,
                 sentence=sentence,
-                neighbor_pos_fn=neighbor_pos_fn,
+                use_external_tagger=use_external_tagger,
             )
             per_pos = 1 if len(ranked) > 1 else max_items
             summary = format_english_sections_summary(ranked, max_defs_per_pos=per_pos)

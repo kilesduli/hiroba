@@ -56,6 +56,19 @@ pip install sudachipy sudachidict_core
 pip install fugashi unidic-lite
 ```
 
+### 2.5 英文上下文词性标注引擎（可选，强烈推荐用于英文制卡）
+
+当英文查词带有原句时（如 `Annie loved pretend thing.`），Hiroba 会完全独立于本地词典推断目标词在原句中的词性，并将对应词性的释义排在首位。自动按 **`spaCy` → `NLTK` 平均感知机 → 内置零依赖句法规则** 顺序探测（可在 **设置 → 词典** 查看状态与开关）：
+
+```bash
+# 推荐：NLTK 平均感知机（纯 Python，兼容 Python 3.15，离线 ~96.5% 准确率）
+pip install nltk
+python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng')"
+
+# 或（如当前 Python 版本有预编译 wheel）：spaCy 英文小模型
+pip install spacy && python3 -m spacy download en_core_web_sm
+```
+
 ### 3. 可选功能依赖（MDX / 音频 / 截图 / 本地 OCR）
 
 | 功能 | 依赖项 | Fedora 安装命令 | Ubuntu / Debian 安装命令 |

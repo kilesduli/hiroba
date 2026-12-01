@@ -82,9 +82,10 @@ class AppConfig:
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 18765
 
-    # Dictionary scan directories (path-mounted MDX folders) & tokenizer
+    # Dictionary scan directories (path-mounted MDX folders) & tokenizer / POS engines
     mdx_folders: list[str] = field(default_factory=list)
     use_morphological_tokenizer: bool = True
+    use_english_pos_tagger: bool = True
 
     # In-window keyboard shortcuts (GTK accelerator format)
     shortcut_clear: str = "<Alt>r"

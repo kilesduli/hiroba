@@ -482,6 +482,33 @@ class SettingsWindow(Adw.PreferencesWindow):
         tok_group.add(self.use_morph_tok_row)
         page.add(tok_group)
 
+        # English Contextual POS Tagger (spaCy / NLTK -> builtin rules) group
+        from hiroba.english_pos import detect_english_pos_status
+
+        en_pos_info = detect_english_pos_status()
+        en_pos_group = Adw.PreferencesGroup(
+            title="英文上下文词性标注引擎（NLTK / spaCy）",
+            description="完全独立于本地词典，在含原句时推断目标词词性并将匹配释义排在首位",
+        )
+        en_pos_status_row = Adw.ActionRow()
+        en_pos_status_row.set_use_markup(False)
+        en_pos_status_row.set_title(str(en_pos_info["name"]))
+        en_pos_status_row.set_subtitle(str(en_pos_info["detail"]))
+        en_pos_dot = Gtk.Box()
+        en_pos_dot.set_valign(Gtk.Align.CENTER)
+        en_pos_dot.add_css_class("status-dot")
+        en_pos_dot.add_css_class("status-dot-ok" if en_pos_info["available"] else "status-dot-err")
+        en_pos_status_row.add_prefix(en_pos_dot)
+        en_pos_group.add(en_pos_status_row)
+
+        self.use_en_pos_row = Adw.SwitchRow(
+            title="启用英文词性标注引擎（NLTK / spaCy）",
+            subtitle="开启后优先使用 spaCy / NLTK 离线标注；关闭或未安装时自动回退内置零依赖句法规则",
+        )
+        self.use_en_pos_row.set_active(bool(self.config.use_english_pos_tagger))
+        en_pos_group.add(self.use_en_pos_row)
+        page.add(en_pos_group)
+
         self.mdx_folders_group = Adw.PreferencesGroup(
             title="MDX 扫描目录",
             description="已记住的本地词典目录，可随时一键重新扫描新增 .mdx 文件",
@@ -1632,8 +1659,9 @@ class SettingsWindow(Adw.PreferencesWindow):
         )
         self.config.voicevox_speaker = int(self._voicevox_speaker_value)
 
-        # Dictionary tokenizer
+        # Dictionary tokenizer & English POS engine
         self.config.use_morphological_tokenizer = bool(self.use_morph_tok_row.get_active())
+        self.config.use_english_pos_tagger = bool(self.use_en_pos_row.get_active())
 
         # Bridge
         self.config.bridge_enabled = bool(self.bridge_enable_row.get_active())

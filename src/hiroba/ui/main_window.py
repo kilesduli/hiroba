@@ -138,7 +138,6 @@ class MainWindow(Adw.ApplicationWindow):
         self._updating_sentence: bool = False
         self._sentence_token_timeout_id: int | None = None
         self._language_mode: str = "ja"  # "ja" | "en"
-        self._en_neighbor_pos_cache: dict[str, set[str]] = {}
         self._settings_window: Any | None = None
 
         # Window geometry & styling
@@ -1386,29 +1385,6 @@ class MainWindow(Adw.ApplicationWindow):
             or ("、" in cleaned and len(cleaned) >= 6)
         )
 
-    def _lookup_english_neighbor_pos(self, word: str) -> set[str]:
-        """Fast cached dictionary lookup of POS tags for a neighboring English word."""
-        key = (word or "").strip().lower()
-        if not key:
-            return set()
-        if key in self._en_neighbor_pos_cache:
-            return self._en_neighbor_pos_cache[key]
-        engine = self.services.lookup_engine
-        poses: set[str] = set()
-        if engine is not None:
-            try:
-                from hiroba.language import extract_english_pos_sections
-
-                res = engine.lookup(key)
-                if res.exact_entries:
-                    poses = {s.pos for s in extract_english_pos_sections(res.exact_entries[:2])}
-            except Exception:
-                poses = set()
-        if len(self._en_neighbor_pos_cache) > 256:
-            self._en_neighbor_pos_cache.clear()
-        self._en_neighbor_pos_cache[key] = poses
-        return poses
-
     def _rerank_english_pos_for_current_sentence(self) -> None:
         """Re-rank POS display in English mode when sentence context changes after a lookup."""
         if self._language_mode != "en":
@@ -1425,7 +1401,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._last_lookup.exact_entries,
             word=expr,
             sentence=sent,
-            neighbor_pos_fn=self._lookup_english_neighbor_pos,
+            use_external_tagger=bool(self.config.use_english_pos_tagger),
         )
         if pos_val:
             self.pos_entry.set_text(pos_val)
@@ -1836,7 +1812,7 @@ class MainWindow(Adw.ApplicationWindow):
                     result.exact_entries,
                     word=result.query or self.expression_entry.get_text().strip(),
                     sentence=cur_sent,
-                    neighbor_pos_fn=self._lookup_english_neighbor_pos,
+                    use_external_tagger=bool(self.config.use_english_pos_tagger),
                 )
                 if pos_val:
                     self.pos_entry.set_text(pos_val)
@@ -2018,7 +1994,7 @@ class MainWindow(Adw.ApplicationWindow):
                 [entry],
                 word=entry.expression,
                 sentence=cur_sent,
-                neighbor_pos_fn=self._lookup_english_neighbor_pos,
+                use_external_tagger=bool(self.config.use_english_pos_tagger),
             )
             if pos_label:
                 pos_pill = Gtk.Label(label=pos_label)
@@ -2030,7 +2006,7 @@ class MainWindow(Adw.ApplicationWindow):
         summary = summarize_entry_text(
             entry,
             sentence=cur_sent,
-            neighbor_pos_fn=self._lookup_english_neighbor_pos if self._language_mode == "en" else None,
+            use_external_tagger=bool(self.config.use_english_pos_tagger),
         )
         if summary:
             gloss_lbl = Gtk.Label(label=summary)
@@ -2076,7 +2052,7 @@ class MainWindow(Adw.ApplicationWindow):
                 [entry],
                 word=entry.expression,
                 sentence=cur_sent,
-                neighbor_pos_fn=self._lookup_english_neighbor_pos,
+                use_external_tagger=bool(self.config.use_english_pos_tagger),
             )
             if pos_val:
                 self.pos_entry.set_text(pos_val)
@@ -2084,7 +2060,7 @@ class MainWindow(Adw.ApplicationWindow):
         summary = summarize_entry_text(
             entry,
             sentence=cur_sent,
-            neighbor_pos_fn=self._lookup_english_neighbor_pos if self._language_mode == "en" else None,
+            use_external_tagger=bool(self.config.use_english_pos_tagger),
         )
         if summary:
             _set_text(self.main_def_view, summary)

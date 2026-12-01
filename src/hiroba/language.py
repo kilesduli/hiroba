@@ -5,8 +5,9 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass, field
-from typing import Callable, Literal
+from typing import Literal
 
+from hiroba.english_pos import EnglishPOSTagger, get_english_pos_tagger
 from hiroba.models import SentenceToken, TermEntry, strip_bold_tags
 
 LanguageCode = Literal["ja", "en"]
@@ -103,65 +104,6 @@ _EN_POS_CANONICAL_MAP: dict[str, str] = {
     "auxiliary verb": "auxiliary verb",
     "modal verb": "modal verb",
 }
-
-_EN_DETERMINERS = frozenset(
-    {
-        "a", "an", "the", "this", "that", "these", "those",
-        "my", "your", "his", "her", "its", "our", "their",
-        "some", "any", "no", "every", "each", "either", "neither",
-        "much", "many", "few", "little", "several", "another", "other", "such",
-    }
-)
-_EN_MODALS_AUX = frozenset(
-    {
-        "will", "would", "shall", "should", "can", "could", "may", "might", "must",
-        "do", "does", "did", "don't", "doesn't", "didn't", "won't", "wouldn't",
-        "can't", "cannot", "couldn't", "shouldn't", "mustn't",
-        "have", "has", "had", "haven't", "hasn't", "hadn't",
-    }
-)
-_EN_LINKING_VERBS = frozenset(
-    {
-        "be", "am", "is", "are", "was", "were", "been", "being",
-        "seem", "seems", "seemed", "appear", "appears", "appeared",
-        "become", "becomes", "became", "look", "looks", "looked",
-        "feel", "feels", "felt", "sound", "sounds", "sounded",
-        "taste", "tastes", "tasted", "smell", "smells", "smelled",
-        "remain", "remains", "remained", "stay", "stays", "stayed",
-    }
-)
-_EN_DEGREE_ADVERBS = frozenset(
-    {
-        "very", "so", "too", "quite", "rather", "really", "extremely",
-        "fairly", "pretty", "almost", "more", "most", "less", "least",
-        "totally", "completely", "absolutely", "somewhat",
-    }
-)
-_EN_SUBJECT_PRONOUNS = frozenset({"i", "you", "he", "she", "it", "we", "they", "who"})
-_EN_PREPOSITIONS = frozenset(
-    {
-        "in", "on", "at", "of", "for", "with", "by", "from", "about",
-        "into", "through", "over", "under", "after", "before", "between",
-        "against", "during", "without", "around", "among", "upon", "toward", "towards",
-    }
-)
-_EN_CONJUNCTIONS = frozenset({"and", "or", "but", "nor", "yet", "so", "if", "when", "while", "because", "although", "though", "that", "which"})
-_EN_COMMON_FINITE_VERBS = frozenset(
-    {
-        "love", "loved", "loves", "like", "liked", "likes", "hate", "hated", "hates",
-        "want", "wanted", "wants", "need", "needed", "needs", "make", "made", "makes",
-        "have", "had", "has", "get", "got", "gets", "give", "gave", "gives",
-        "take", "took", "takes", "see", "saw", "sees", "find", "found", "finds",
-        "buy", "bought", "buys", "eat", "ate", "eats", "play", "played", "plays",
-        "read", "write", "wrote", "writes", "build", "built", "builds",
-        "use", "used", "uses", "wear", "wore", "wears", "hold", "held", "holds",
-        "bring", "brought", "brings", "keep", "kept", "keeps", "tell", "told", "tells",
-        "show", "showed", "shows", "create", "created", "creates",
-        "enjoy", "enjoyed", "enjoys", "prefer", "preferred", "prefers",
-        "run", "ran", "runs", "walk", "walked", "walks", "speak", "spoke", "speaks",
-        "talk", "talked", "talks", "work", "worked", "works", "move", "moved", "moves",
-    }
-)
 
 _OALD_ENTRY_SPLIT_RE = re.compile(r'(?=<div\s+class="entry")', re.IGNORECASE)
 _OALD_POS_RE = re.compile(r'<span\s+class="pos"[^>]*>\s*([^<]+?)\s*</span>', re.IGNORECASE)
@@ -323,249 +265,34 @@ def extract_english_pos_sections(entries: list[TermEntry]) -> list[EnglishPOSSec
     return [sections_by_pos[p] for p in order]
 
 
-def _find_target_token_index(
-    tokens: list[SentenceToken],
-    word: str,
-    raw_sentence: str,
-) -> int | None:
-    """Locate the target word's index inside tokenized sentence (preferring <b>bold</b> span)."""
-    if not tokens:
-        return None
-
-    # 1) Prefer explicitly bolded <b>...</b> span in raw_sentence
-    low_raw = (raw_sentence or "").lower()
-    b_start = low_raw.find("<b>")
-    b_end = low_raw.find("</b>", b_start + 3) if b_start != -1 else -1
-    if b_start != -1 and b_end != -1:
-        plain_start = len(strip_bold_tags(raw_sentence[:b_start]))
-        plain_end = plain_start + len(strip_bold_tags(raw_sentence[b_start + 3 : b_end]))
-        for i, t in enumerate(tokens):
-            if not t.is_punctuation and t.start >= plain_start and t.end <= plain_end:
-                return i
-
-    target_low = (word or "").strip().lower()
-    if not target_low:
-        return None
-
-    # 2) Exact surface match
-    for i, t in enumerate(tokens):
-        if not t.is_punctuation and t.surface.lower() == target_low:
-            return i
-
-    # 3) Lemma match (e.g. target="pretend", sentence has "pretended")
-    for i, t in enumerate(tokens):
-        if not t.is_punctuation and t.base_form.lower() == target_low:
-            return i
-
-    return None
-
-
-def _looks_like_english_noun(
-    tok: SentenceToken | None,
-    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
-) -> bool:
-    if tok is None or tok.is_punctuation:
-        return False
-    low = tok.surface.lower()
-    if (
-        low in _EN_DETERMINERS
-        or low in _EN_MODALS_AUX
-        or low in _EN_PREPOSITIONS
-        or low in _EN_CONJUNCTIONS
-        or low in _EN_SUBJECT_PRONOUNS
-        or low in _EN_LINKING_VERBS
-        or low in ("to", "not", "there", "here")
-    ):
-        return False
-    if neighbor_pos_fn is not None:
-        try:
-            poses = neighbor_pos_fn(low)
-            if "noun" in poses:
-                return True
-            if poses and poses.issubset({"verb", "adverb", "preposition", "conjunction", "pronoun", "determiner"}):
-                return False
-        except Exception:
-            pass
-    # Fallback: non-function word that isn't a clear -ly adverb or -ing/-ed verb
-    if low.endswith("ly") and len(low) > 4:
-        return False
-    return True
-
-
-def _looks_like_finite_verb(
-    tok: SentenceToken | None,
-    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
-) -> bool:
-    if tok is None or tok.is_punctuation:
-        return False
-    low = tok.surface.lower()
-    if low in _EN_COMMON_FINITE_VERBS or low in _EN_LINKING_VERBS:
-        return True
-    if low.endswith(("ed", "ing")) and len(low) > 4:
-        return True
-    if neighbor_pos_fn is not None:
-        try:
-            poses = neighbor_pos_fn(low)
-            if "verb" in poses and "determiner" not in poses and "preposition" not in poses:
-                return True
-        except Exception:
-            pass
-    return False
-
-
 def infer_english_pos_in_sentence(
     word: str,
     sentence: str,
     candidate_poses: list[str],
     *,
-    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
+    use_external_tagger: bool = True,
+    tagger: EnglishPOSTagger | None = None,
 ) -> str | None:
-    """Infer the most likely POS of ``word`` in ``sentence`` among ``candidate_poses``."""
+    """Infer the most likely POS of ``word`` in ``sentence`` among ``candidate_poses``.
+
+    Completely dictionary-independent: delegates to ``EnglishPOSTagger``
+    (spaCy -> NLTK Averaged Perceptron -> builtin morphological & syntactic rules).
+    """
     cands = [normalize_english_pos(p) for p in candidate_poses]
     cands = [p for i, p in enumerate(cands) if p and p not in cands[:i]]
     if len(cands) <= 1 or not (sentence or "").strip():
         return cands[0] if cands else None
 
     tokens = tokenize_english_sentence(sentence)
-    idx = _find_target_token_index(tokens, word, sentence)
-    if idx is None:
-        return None
-
-    target = tokens[idx]
-    surf = target.surface
-    surf_low = surf.lower()
-    word_low = (word or "").strip().lower()
-
-    left = tokens[idx - 1] if idx > 0 else None
-    left2 = tokens[idx - 2] if idx > 1 else None
-    right = tokens[idx + 1] if idx + 1 < len(tokens) else None
-
-    left_low = left.surface.lower() if (left and not left.is_punctuation) else ""
-    left2_low = left2.surface.lower() if (left2 and not left2.is_punctuation) else ""
-    right_low = right.surface.lower() if (right and not right.is_punctuation) else ""
-
-    right_is_end = (right is None) or right.is_punctuation or right_low in _EN_PREPOSITIONS or right_low in _EN_CONJUNCTIONS
-    right_is_noun = _looks_like_english_noun(right, neighbor_pos_fn=neighbor_pos_fn)
-    left_is_det = left_low in _EN_DETERMINERS
-    left_is_modal_aux = left_low in _EN_MODALS_AUX
-    left_is_linking = left_low in _EN_LINKING_VERBS
-    left_is_deg_adv = left_low in _EN_DEGREE_ADVERBS
-    left_is_prep = left_low in _EN_PREPOSITIONS
-    left_is_finite_verb = _looks_like_finite_verb(left, neighbor_pos_fn=neighbor_pos_fn)
-
-    scores: dict[str, float] = {p: 0.0 for p in cands}
-
-    # --- 1) Infinitive "to + VERB" ---
-    if left_low == "to":
-        if "verb" in scores:
-            scores["verb"] += 4.5
-        if right_is_noun and not right_is_end and "adjective" in scores:
-            # e.g. "belongs to pretend worlds" vs "wants to pretend"
-            scores["adjective"] += 1.0
-
-    # --- 2) Modal / Auxiliary + VERB (e.g. "will book", "don't pretend", "can run") ---
-    if left_is_modal_aux:
-        if "verb" in scores:
-            scores["verb"] += 5.0
-        if "adjective" in scores and left_low in ("have", "has", "had") and right_is_noun:
-            # e.g. "She has pretend friends." -> adjective before noun!
-            scores["adjective"] += 6.0
-            if "verb" in scores:
-                scores["verb"] -= 3.0
-
-    # --- 3) Determiner / Possessive + TARGET ---
-    if left_is_det:
-        if right_is_noun and not right_is_end:
-            # e.g. "a pretend cake", "the wooden house", "their fast car"
-            if "adjective" in scores:
-                scores["adjective"] += 5.5
-            if "noun" in scores:
-                scores["noun"] += 1.5
-            if "verb" in scores:
-                scores["verb"] -= 4.0
-        else:
-            # e.g. "a book.", "the run was long", "his light in the dark"
-            if "noun" in scores:
-                scores["noun"] += 5.5
-            if "verb" in scores:
-                scores["verb"] -= 4.0
-
-    # --- 4) Degree adverb + TARGET (e.g. "very fast", "so real", "quite pretend") ---
-    if left_is_deg_adv:
-        if "adjective" in scores:
-            scores["adjective"] += 4.0
-        if "adverb" in scores:
-            scores["adverb"] += 3.5 if (right_is_end and left2_low not in _EN_LINKING_VERBS) else 1.5
-        if "verb" in scores:
-            scores["verb"] -= 3.0
-
-    # --- 5) Linking verb + TARGET (e.g. "is fast", "looks pretend", "was wooden") ---
-    if left_is_linking:
-        if right_is_noun and not right_is_end:
-            if "adjective" in scores:
-                scores["adjective"] += 4.5
-        else:
-            if "adjective" in scores:
-                scores["adjective"] += 4.0
-        if "verb" in scores and not surf_low.endswith(("ed", "ing")):
-            scores["verb"] -= 3.0
-
-    # --- 6) Finite / Transitive verb + TARGET (e.g. "Annie loved pretend thing." vs "She runs fast.") ---
-    if left_is_finite_verb and not left_is_linking and not left_is_modal_aux:
-        if right_is_noun and not right_is_end:
-            # Directly modifying a following noun object after a finite verb (Annie loved [pretend] thing.)
-            if "adjective" in scores:
-                scores["adjective"] += 5.5
-            if "noun" in scores:
-                scores["noun"] += 2.0
-            if "verb" in scores:
-                scores["verb"] -= 4.5
-        elif right_is_end:
-            # Action verb + TARGET at clause end (e.g. "She runs fast." / "He reads books.")
-            if "adverb" in scores:
-                scores["adverb"] += 4.5
-            if "noun" in scores:
-                scores["noun"] += 3.0
-            if "verb" in scores:
-                scores["verb"] -= 3.5
-
-    # --- 7) Preposition + TARGET (e.g. "of pretend", "with pretend friends", "in light") ---
-    if left_is_prep:
-        if right_is_noun and not right_is_end:
-            if "adjective" in scores:
-                scores["adjective"] += 4.0
-        elif right_is_end:
-            if "noun" in scores:
-                scores["noun"] += 4.0
-        if "verb" in scores and not surf_low.endswith("ing"):
-            scores["verb"] -= 3.5
-
-    # --- 8) Subject pronoun + TARGET (e.g. "They pretend to sleep", "I book a flight") ---
-    if left_low in _EN_SUBJECT_PRONOUNS:
-        if "verb" in scores:
-            scores["verb"] += 4.5
-
-    # --- 9) Right neighbor clues ---
-    if right_low == "to" and "verb" in scores and not left_is_det:
-        # e.g. "pretend to be"
-        scores["verb"] += 2.5
-    if right_low in _EN_DETERMINERS and "verb" in scores and not left_is_det:
-        # e.g. "book a room", "love the dog"
-        scores["verb"] += 3.0
-    if right_low in ("that", "what", "how") and "verb" in scores and not left_is_det:
-        scores["verb"] += 2.0
-
-    # --- 10) Surface inflection clues (e.g. "pretended" / "pretending" / "pretends") ---
-    if word_low and surf_low != word_low:
-        if surf_low.endswith(("ed", "ing")) and "verb" in scores and not left_is_det:
-            scores["verb"] += 3.0
-        elif surf_low.endswith("s") and left_low in ("he", "she", "it") and "verb" in scores:
-            scores["verb"] += 3.0
-
-    best_pos = max(cands, key=lambda p: scores[p])
-    if scores[best_pos] <= 0.0:
-        return None
-    return best_pos
+    active_tagger = tagger if tagger is not None else get_english_pos_tagger()
+    pos, _backend = active_tagger.infer_pos(
+        word,
+        sentence,
+        cands,
+        tokens=tokens,
+        use_external=use_external_tagger,
+    )
+    return pos
 
 
 def rank_english_pos_sections(
@@ -573,7 +300,8 @@ def rank_english_pos_sections(
     *,
     word: str = "",
     sentence: str = "",
-    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
+    use_external_tagger: bool = True,
+    tagger: EnglishPOSTagger | None = None,
 ) -> list[EnglishPOSSection]:
     """Reorder English POS sections so the contextual POS matching ``sentence`` appears first."""
     if len(sections) <= 1 or not (sentence or "").strip():
@@ -582,7 +310,8 @@ def rank_english_pos_sections(
         word,
         sentence,
         [s.pos for s in sections],
-        neighbor_pos_fn=neighbor_pos_fn,
+        use_external_tagger=use_external_tagger,
+        tagger=tagger,
     )
     if not best:
         return list(sections)
@@ -621,7 +350,8 @@ def extract_english_pos_from_entries(
     *,
     word: str = "",
     sentence: str = "",
-    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
+    use_external_tagger: bool = True,
+    tagger: EnglishPOSTagger | None = None,
 ) -> str:
     """Extract ALL parts of speech from English entries, ranking sentence-matched POS first."""
     sections = extract_english_pos_sections(entries)
@@ -631,7 +361,8 @@ def extract_english_pos_from_entries(
         sections,
         word=word or (entries[0].expression if entries else ""),
         sentence=sentence,
-        neighbor_pos_fn=neighbor_pos_fn,
+        use_external_tagger=use_external_tagger,
+        tagger=tagger,
     )
     return format_english_pos_display(ranked)
 

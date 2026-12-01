@@ -1,0 +1,583 @@
+"""Dictionary-independent English POS tagger (spaCy -> NLTK Averaged Perceptron -> builtin rules).
+
+Mirrors ``hiroba.yomitan.tokenizer`` (MeCab/Sudachi) for English: runs completely
+independently of any imported Yomitan/MDX dictionaries so contextual POS ranking
+works with zero dictionary lookups.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any, Callable
+
+from hiroba.models import SentenceToken, strip_bold_tags
+
+logger = logging.getLogger(__name__)
+
+# Penn Treebank & Universal Dependencies POS tags -> canonical Hiroba English POS
+_PENN_AND_UD_POS_MAP: dict[str, str] = {
+    # Adjectives
+    "JJ": "adjective",
+    "JJR": "adjective",
+    "JJS": "adjective",
+    "ADJ": "adjective",
+    # Verbs
+    "VB": "verb",
+    "VBD": "verb",
+    "VBG": "verb",
+    "VBN": "verb",
+    "VBP": "verb",
+    "VBZ": "verb",
+    "MD": "verb",
+    "VERB": "verb",
+    "AUX": "verb",
+    # Nouns
+    "NN": "noun",
+    "NNS": "noun",
+    "NNP": "noun",
+    "NNPS": "noun",
+    "NOUN": "noun",
+    "PROPN": "noun",
+    # Adverbs
+    "RB": "adverb",
+    "RBR": "adverb",
+    "RBS": "adverb",
+    "WRB": "adverb",
+    "RP": "adverb",
+    "ADV": "adverb",
+    # Prepositions / Conjunctions / Pronouns / Determiners / Interjections
+    "IN": "preposition",
+    "ADP": "preposition",
+    "CC": "conjunction",
+    "CCONJ": "conjunction",
+    "SCONJ": "conjunction",
+    "PRP": "pronoun",
+    "PRP$": "pronoun",
+    "WP": "pronoun",
+    "WP$": "pronoun",
+    "PRON": "pronoun",
+    "DT": "determiner",
+    "PDT": "determiner",
+    "WDT": "determiner",
+    "DET": "determiner",
+    "UH": "interjection",
+    "INTJ": "interjection",
+}
+
+_SPACY_MODEL_CANDIDATES = (
+    "en_core_web_sm",
+    "en_core_web_md",
+    "en_core_web_lg",
+    "en_core_web_trf",
+)
+
+# Pure dictionary-free lexical & morphological sets for the builtin rule fallback
+_EN_DETERMINERS = frozenset(
+    {
+        "a", "an", "the", "this", "that", "these", "those",
+        "my", "your", "his", "her", "its", "our", "their",
+        "some", "any", "no", "every", "each", "either", "neither",
+        "much", "many", "few", "little", "several", "another", "other", "such",
+    }
+)
+_EN_MODALS_AUX = frozenset(
+    {
+        "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+        "do", "does", "did", "don't", "doesn't", "didn't", "won't", "wouldn't",
+        "can't", "cannot", "couldn't", "shouldn't", "mustn't",
+        "have", "has", "had", "haven't", "hasn't", "hadn't",
+    }
+)
+_EN_LINKING_VERBS = frozenset(
+    {
+        "be", "am", "is", "are", "was", "were", "been", "being",
+        "seem", "seems", "seemed", "appear", "appears", "appeared",
+        "become", "becomes", "became", "look", "looks", "looked",
+        "feel", "feels", "felt", "sound", "sounds", "sounded",
+        "taste", "tastes", "tasted", "smell", "smells", "smelled",
+        "remain", "remains", "remained", "stay", "stays", "stayed",
+    }
+)
+_EN_DEGREE_ADVERBS = frozenset(
+    {
+        "very", "so", "too", "quite", "rather", "really", "extremely",
+        "fairly", "pretty", "almost", "more", "most", "less", "least",
+        "totally", "completely", "absolutely", "somewhat",
+    }
+)
+_EN_SUBJECT_PRONOUNS = frozenset({"i", "you", "he", "she", "it", "we", "they", "who"})
+_EN_PREPOSITIONS = frozenset(
+    {
+        "in", "on", "at", "of", "for", "with", "by", "from", "about",
+        "into", "through", "over", "under", "after", "before", "between",
+        "against", "during", "without", "around", "among", "upon", "toward", "towards",
+    }
+)
+_EN_CONJUNCTIONS = frozenset(
+    {
+        "and", "or", "but", "nor", "yet", "so", "if", "when", "while",
+        "because", "although", "though", "that", "which",
+    }
+)
+_EN_COMMON_FINITE_VERBS = frozenset(
+    {
+        "love", "loved", "loves", "like", "liked", "likes", "hate", "hated", "hates",
+        "want", "wanted", "wants", "need", "needed", "needs", "make", "made", "makes",
+        "have", "had", "has", "get", "got", "gets", "give", "gave", "gives",
+        "take", "took", "takes", "see", "saw", "sees", "find", "found", "finds",
+        "buy", "bought", "buys", "eat", "ate", "eats", "play", "played", "plays",
+        "read", "write", "wrote", "writes", "build", "built", "builds",
+        "use", "used", "uses", "wear", "wore", "wears", "hold", "held", "holds",
+        "bring", "brought", "brings", "keep", "kept", "keeps", "tell", "told", "tells",
+        "show", "showed", "shows", "create", "created", "creates",
+        "enjoy", "enjoyed", "enjoys", "prefer", "preferred", "prefers",
+        "run", "ran", "runs", "walk", "walked", "walks", "speak", "spoke", "speaks",
+        "talk", "talked", "talks", "work", "worked", "works", "move", "moved", "moves",
+        "saw", "heard", "watched", "noticed", "remembered", "forgot", "chose", "sent",
+    }
+)
+_NOUN_SUFFIXES = (
+    "tion", "sion", "ment", "ness", "ity", "ship", "ance", "ence", "ism", "ist",
+    "hood", "dom", "age", "ure", "ings", "things", "thing",
+)
+_ADJ_SUFFIXES = ("ous", "ful", "less", "ive", "able", "ible", "ish", "ary", "ory")
+_VERB_SUFFIXES = ("ize", "ise", "ify")
+
+
+def map_tag_to_canonical_pos(tag: str) -> str:
+    """Map a Penn Treebank or Universal Dependencies tag to Hiroba's canonical POS."""
+    if not tag:
+        return ""
+    return _PENN_AND_UD_POS_MAP.get(tag.strip().upper(), "")
+
+
+def _looks_like_noun_dictionary_free(tok: SentenceToken | None) -> bool:
+    """Pure morphological/closed-class check for whether a neighbor token can be a noun."""
+    if tok is None or tok.is_punctuation:
+        return False
+    low = tok.surface.lower()
+    if (
+        low in _EN_DETERMINERS
+        or low in _EN_MODALS_AUX
+        or low in _EN_PREPOSITIONS
+        or low in _EN_CONJUNCTIONS
+        or low in _EN_SUBJECT_PRONOUNS
+        or low in _EN_LINKING_VERBS
+        or low in _EN_DEGREE_ADVERBS
+        or low in ("to", "not", "there", "here")
+    ):
+        return False
+    if low.endswith("ly") and len(low) > 4:
+        return False
+    if low.endswith(_NOUN_SUFFIXES):
+        return True
+    return True
+
+
+def _looks_like_finite_verb_dictionary_free(tok: SentenceToken | None) -> bool:
+    """Pure morphological/closed-class check for whether a left neighbor is a finite verb."""
+    if tok is None or tok.is_punctuation:
+        return False
+    low = tok.surface.lower()
+    if low in _EN_COMMON_FINITE_VERBS or low in _EN_LINKING_VERBS:
+        return True
+    if low.endswith(("ed", "ing")) and len(low) > 4:
+        return True
+    if low.endswith(_VERB_SUFFIXES) and len(low) > 4:
+        return True
+    return False
+
+
+def _find_target_token_index(
+    tokens: list[SentenceToken],
+    word: str,
+    raw_sentence: str,
+) -> int | None:
+    """Locate target word index inside tokenized sentence (preferring <b>bold</b> span)."""
+    if not tokens:
+        return None
+
+    low_raw = (raw_sentence or "").lower()
+    b_start = low_raw.find("<b>")
+    b_end = low_raw.find("</b>", b_start + 3) if b_start != -1 else -1
+    if b_start != -1 and b_end != -1:
+        plain_start = len(strip_bold_tags(raw_sentence[:b_start]))
+        plain_end = plain_start + len(strip_bold_tags(raw_sentence[b_start + 3 : b_end]))
+        for i, t in enumerate(tokens):
+            if not t.is_punctuation and t.start >= plain_start and t.end <= plain_end:
+                return i
+
+    target_low = (word or "").strip().lower()
+    if not target_low:
+        return None
+
+    for i, t in enumerate(tokens):
+        if not t.is_punctuation and t.surface.lower() == target_low:
+            return i
+    for i, t in enumerate(tokens):
+        if not t.is_punctuation and t.base_form.lower() == target_low:
+            return i
+    return None
+
+
+def infer_pos_builtin_rules(
+    tokens: list[SentenceToken],
+    target_idx: int,
+    word: str,
+    candidate_poses: list[str],
+) -> str | None:
+    """Zero-dependency syntactic + morphological POS ranker (never queries any dictionary)."""
+    if len(candidate_poses) <= 1 or not (0 <= target_idx < len(tokens)):
+        return candidate_poses[0] if candidate_poses else None
+
+    target = tokens[target_idx]
+    surf_low = target.surface.lower()
+    word_low = (word or "").strip().lower()
+
+    left = tokens[target_idx - 1] if target_idx > 0 else None
+    left2 = tokens[target_idx - 2] if target_idx > 1 else None
+    right = tokens[target_idx + 1] if target_idx + 1 < len(tokens) else None
+
+    left_low = left.surface.lower() if (left and not left.is_punctuation) else ""
+    left2_low = left2.surface.lower() if (left2 and not left2.is_punctuation) else ""
+    right_low = right.surface.lower() if (right and not right.is_punctuation) else ""
+
+    right_is_end = (
+        (right is None)
+        or right.is_punctuation
+        or right_low in _EN_PREPOSITIONS
+        or right_low in _EN_CONJUNCTIONS
+    )
+    right_is_noun = _looks_like_noun_dictionary_free(right)
+    left_is_det = left_low in _EN_DETERMINERS
+    left_is_modal_aux = left_low in _EN_MODALS_AUX
+    left_is_linking = left_low in _EN_LINKING_VERBS
+    left_is_deg_adv = left_low in _EN_DEGREE_ADVERBS
+    left_is_prep = left_low in _EN_PREPOSITIONS
+    left_is_finite_verb = _looks_like_finite_verb_dictionary_free(left)
+
+    scores: dict[str, float] = {p: 0.0 for p in candidate_poses}
+
+    # Morphological suffix priors
+    if surf_low.endswith("ly") and len(surf_low) > 4 and "adverb" in scores:
+        scores["adverb"] += 2.0
+    if surf_low.endswith(_ADJ_SUFFIXES) and len(surf_low) > 4 and "adjective" in scores:
+        scores["adjective"] += 1.5
+    if surf_low.endswith(_NOUN_SUFFIXES) and len(surf_low) > 4 and "noun" in scores:
+        scores["noun"] += 1.5
+
+    # 1) Infinitive "to + VERB"
+    if left_low == "to":
+        if "verb" in scores:
+            scores["verb"] += 4.5
+        if right_is_noun and not right_is_end and "adjective" in scores:
+            scores["adjective"] += 1.0
+
+    # 2) Modal / Auxiliary + VERB
+    if left_is_modal_aux:
+        if "verb" in scores:
+            scores["verb"] += 5.0
+        if "adjective" in scores and left_low in ("have", "has", "had") and right_is_noun:
+            scores["adjective"] += 6.0
+            if "verb" in scores:
+                scores["verb"] -= 3.0
+
+    # 3) Determiner / Possessive + TARGET
+    if left_is_det:
+        if right_is_noun and not right_is_end:
+            if "adjective" in scores:
+                scores["adjective"] += 5.5
+            if "noun" in scores:
+                scores["noun"] += 1.5
+            if "verb" in scores:
+                scores["verb"] -= 4.0
+        else:
+            if "noun" in scores:
+                scores["noun"] += 5.5
+            if "verb" in scores:
+                scores["verb"] -= 4.0
+
+    # 4) Degree adverb + TARGET
+    if left_is_deg_adv:
+        if "adjective" in scores:
+            scores["adjective"] += 4.0
+        if "adverb" in scores:
+            scores["adverb"] += 3.5 if (right_is_end and left2_low not in _EN_LINKING_VERBS) else 1.5
+        if "verb" in scores:
+            scores["verb"] -= 3.0
+
+    # 5) Linking verb + TARGET
+    if left_is_linking:
+        if right_is_noun and not right_is_end:
+            if "adjective" in scores:
+                scores["adjective"] += 4.5
+        else:
+            if "adjective" in scores:
+                scores["adjective"] += 4.0
+        if "verb" in scores and not surf_low.endswith(("ed", "ing")):
+            scores["verb"] -= 3.0
+
+    # 6) Finite / Transitive verb + TARGET
+    if left_is_finite_verb and not left_is_linking and not left_is_modal_aux:
+        if right_is_noun and not right_is_end:
+            if "adjective" in scores:
+                scores["adjective"] += 5.5
+            if "noun" in scores:
+                scores["noun"] += 2.0
+            if "verb" in scores:
+                scores["verb"] -= 4.5
+        elif right_is_end:
+            if "adverb" in scores:
+                scores["adverb"] += 4.5
+            if "noun" in scores:
+                scores["noun"] += 3.0
+            if "verb" in scores:
+                scores["verb"] -= 3.5
+
+    # 7) Preposition + TARGET
+    if left_is_prep:
+        if right_is_noun and not right_is_end:
+            if "adjective" in scores:
+                scores["adjective"] += 4.0
+        elif right_is_end:
+            if "noun" in scores:
+                scores["noun"] += 4.0
+        if "verb" in scores and not surf_low.endswith("ing"):
+            scores["verb"] -= 3.5
+
+    # 8) Subject pronoun + TARGET
+    if left_low in _EN_SUBJECT_PRONOUNS and "verb" in scores:
+        scores["verb"] += 4.5
+
+    # 9) Right neighbor clues
+    if right_low == "to" and "verb" in scores and not left_is_det:
+        scores["verb"] += 2.5
+    if right_low in _EN_DETERMINERS and "verb" in scores and not left_is_det:
+        scores["verb"] += 3.0
+    if right_low in ("that", "what", "how") and "verb" in scores and not left_is_det:
+        scores["verb"] += 2.0
+
+    # 10) Surface inflection clues
+    if word_low and surf_low != word_low:
+        if surf_low.endswith(("ed", "ing")) and "verb" in scores and not left_is_det:
+            scores["verb"] += 3.0
+        elif surf_low.endswith("s") and left_low in ("he", "she", "it") and "verb" in scores:
+            scores["verb"] += 3.0
+
+    best_pos = max(candidate_poses, key=lambda p: scores[p])
+    if scores[best_pos] <= 0.0:
+        return None
+    return best_pos
+
+
+class EnglishPOSTagger:
+    """Dictionary-free English contextual POS tagger (spaCy -> NLTK -> builtin rules)."""
+
+    def __init__(
+        self,
+        *,
+        backend_override: str | None = None,
+        nltk_tagger_fn: Callable[[list[str]], list[tuple[str, str]]] | None = None,
+        spacy_nlp: Any | None = None,
+    ) -> None:
+        self._backend: str = "builtin"
+        self._detail: str = ""
+        self._nltk_tagger_fn = nltk_tagger_fn
+        self._spacy_nlp = spacy_nlp
+        self._detect_backend(backend_override=backend_override)
+
+    @property
+    def backend_name(self) -> str:
+        return self._backend
+
+    @property
+    def has_external_backend(self) -> bool:
+        return self._backend in ("spacy", "nltk")
+
+    @property
+    def detail(self) -> str:
+        return self._detail
+
+    def _detect_backend(self, backend_override: str | None = None) -> None:
+        wanted = (backend_override or "").strip().lower()
+
+        if wanted in ("", "spacy"):
+            if self._spacy_nlp is not None:
+                self._backend = "spacy"
+                self._detail = "spaCy 已就绪（自定义实例）"
+                return
+            try:
+                import spacy  # type: ignore[import-not-found]
+
+                for model_name in _SPACY_MODEL_CANDIDATES:
+                    try:
+                        self._spacy_nlp = spacy.load(model_name, disable=["ner", "lemmatizer"])
+                        self._backend = "spacy"
+                        self._detail = f"spaCy 已就绪 ({model_name})"
+                        return
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            if wanted == "spacy":
+                self._backend = "builtin"
+                self._detail = "未安装 spaCy 英文模型"
+                return
+
+        if wanted in ("", "nltk"):
+            if self._nltk_tagger_fn is not None:
+                self._backend = "nltk"
+                self._detail = "NLTK 平均感知机已就绪（离线统计标注）"
+                return
+            try:
+                import nltk  # type: ignore[import-not-found]
+
+                # Verify tagger data is downloaded locally (never auto-download silently at lookup time)
+                has_data = False
+                for res in (
+                    "taggers/averaged_perceptron_tagger_eng",
+                    "taggers/averaged_perceptron_tagger",
+                ):
+                    try:
+                        nltk.data.find(res)
+                        has_data = True
+                        break
+                    except LookupError:
+                        continue
+                if has_data:
+                    self._nltk_tagger_fn = nltk.pos_tag
+                    self._backend = "nltk"
+                    self._detail = "NLTK 平均感知机已就绪（离线统计标注，~96.5% 准确率）"
+                    return
+                self._backend = "builtin"
+                self._detail = (
+                    "已安装 nltk，但缺少词性数据包；请运行："
+                    "python3 -c \"import nltk; nltk.download('averaged_perceptron_tagger_eng')\""
+                )
+                return
+            except Exception:
+                pass
+            if wanted == "nltk":
+                self._backend = "builtin"
+                self._detail = (
+                    "未安装 NLTK。推荐安装（纯 Python，兼容 Python 3.15）："
+                    "pip install nltk && python3 -c \"import nltk; nltk.download('averaged_perceptron_tagger_eng')\""
+                )
+                return
+
+        self._backend = "builtin"
+        self._detail = (
+            "未安装 NLTK / spaCy，当前使用内置零依赖句法规则。"
+            "安装推荐：pip install nltk && python3 -c \"import nltk; nltk.download('averaged_perceptron_tagger_eng')\""
+        )
+
+    def tag_tokens(self, tokens: list[SentenceToken]) -> list[str]:
+        """Return canonical English POS per token using spaCy or NLTK (empty list on builtin)."""
+        if not tokens:
+            return []
+
+        surfaces = [t.surface for t in tokens]
+
+        if self._backend == "spacy" and self._spacy_nlp is not None:
+            try:
+                from spacy.tokens import Doc  # type: ignore[import-not-found]
+
+                doc = Doc(self._spacy_nlp.vocab, words=surfaces)
+                for _name, proc in self._spacy_nlp.pipeline:
+                    doc = proc(doc)
+                return [map_tag_to_canonical_pos(tok.tag_ or tok.pos_) for tok in doc]
+            except Exception:
+                try:
+                    # Fallback for duck-typed mock spaCy callables in tests
+                    doc = self._spacy_nlp(" ".join(surfaces))
+                    out = [map_tag_to_canonical_pos(getattr(tok, "tag_", "") or getattr(tok, "pos_", "")) for tok in doc]
+                    if len(out) == len(surfaces):
+                        return out
+                except Exception as exc:
+                    logger.debug("[英文词性:spacy] 标注异常，回退内置规则: %s", exc)
+
+        if self._backend == "nltk" and self._nltk_tagger_fn is not None:
+            try:
+                tagged = self._nltk_tagger_fn(surfaces)
+                return [map_tag_to_canonical_pos(tag) for _w, tag in tagged]
+            except Exception as exc:
+                logger.debug("[英文词性:nltk] 标注异常，回退内置规则: %s", exc)
+
+        return []
+
+    def infer_pos(
+        self,
+        word: str,
+        sentence: str,
+        candidate_poses: list[str],
+        *,
+        tokens: list[SentenceToken],
+        use_external: bool = True,
+    ) -> tuple[str | None, str]:
+        """Infer the contextual POS of ``word`` in ``sentence`` among ``candidate_poses``.
+
+        Returns ``(canonical_pos_or_None, backend_used)`` without touching any dictionary.
+        """
+        if len(candidate_poses) <= 1 or not (sentence or "").strip():
+            return (candidate_poses[0] if candidate_poses else None), "single"
+
+        idx = _find_target_token_index(tokens, word, sentence)
+        if idx is None:
+            return None, "none"
+
+        # Stage 1: External statistical/neural tagger (spaCy / NLTK)
+        if use_external and self.has_external_backend:
+            tagged_poses = self.tag_tokens(tokens)
+            if idx < len(tagged_poses):
+                predicted = tagged_poses[idx]
+                if predicted and predicted in candidate_poses:
+                    logger.debug(
+                        "[英文词性:%s] %r in %r -> %s (候选=%s)",
+                        self._backend,
+                        word,
+                        sentence[:80],
+                        predicted,
+                        candidate_poses,
+                    )
+                    return predicted, self._backend
+
+        # Stage 2: Pure dictionary-free builtin syntactic + morphological rules
+        rule_pos = infer_pos_builtin_rules(tokens, idx, word, candidate_poses)
+        if rule_pos:
+            logger.debug(
+                "[英文词性:builtin] %r in %r -> %s (候选=%s)",
+                word,
+                sentence[:80],
+                rule_pos,
+                candidate_poses,
+            )
+        return rule_pos, "builtin"
+
+
+_DEFAULT_TAGGER: EnglishPOSTagger | None = None
+
+
+def get_english_pos_tagger() -> EnglishPOSTagger:
+    """Return process-wide singleton EnglishPOSTagger (lazy initialized)."""
+    global _DEFAULT_TAGGER
+    if _DEFAULT_TAGGER is None:
+        _DEFAULT_TAGGER = EnglishPOSTagger()
+    return _DEFAULT_TAGGER
+
+
+def detect_english_pos_status() -> dict[str, Any]:
+    """Return status metadata for Settings UI (matching detect_tokenizer_status())."""
+    tagger = EnglishPOSTagger()
+    if tagger.backend_name == "spacy":
+        name = "spaCy 英文词性标注引擎"
+    elif tagger.backend_name == "nltk":
+        name = "NLTK 平均感知机词性标注引擎"
+    else:
+        name = "内置零依赖句法规则（未安装 NLTK / spaCy）"
+    return {
+        "available": tagger.has_external_backend,
+        "backend": tagger.backend_name if tagger.has_external_backend else "none",
+        "name": name,
+        "detail": tagger.detail,
+    }
