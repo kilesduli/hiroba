@@ -51,7 +51,16 @@ class HirobaApplication(Adw.Application):
         self._initial_action = (initial_action or "").strip() or None
         self._initial_activate_done = False
         self._unix_signal_ids: list[int] = []
+        self._holding = False
+        self._force_quit = False
+        self._bridge_host: str = self.config.bridge_host
+        self._bridge_port: int = self.config.bridge_port
+        self._bridge_enabled: bool = self.config.bridge_enabled
+
+        self._register_app_actions()
         self._install_unix_signal_handlers()
+        self.connect("activate", self._on_activate)
+        self.connect("shutdown", self._on_shutdown)
 
     def _install_unix_signal_handlers(self) -> None:
         """Handle SIGINT (Ctrl-C) and SIGTERM cleanly inside the GLib main loop."""
@@ -72,15 +81,6 @@ class HirobaApplication(Adw.Application):
         logger.info("收到终止信号，正在退出 Hiroba")
         self.quit_app()
         return False
-        self._holding = False
-        self._force_quit = False
-        self._bridge_host: str = self.config.bridge_host
-        self._bridge_port: int = self.config.bridge_port
-        self._bridge_enabled: bool = self.config.bridge_enabled
-
-        self._register_app_actions()
-        self.connect("activate", self._on_activate)
-        self.connect("shutdown", self._on_shutdown)
 
     def _register_app_actions(self) -> None:
         """Register Gio.SimpleActions callable remotely via D-Bus or global hotkeys."""
