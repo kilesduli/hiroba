@@ -5,12 +5,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
 import requests
 
 from hiroba.models import LapisNoteDraft
+from hiroba.net import create_http_session
+
+_ORIG_REQUESTS_POST = requests.post
 
 
 class AnkiConnectError(Exception):
@@ -200,7 +204,14 @@ class AnkiConnectClient:
         self.url = url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self._cache_lock = threading.Lock()
         self._field_cache: dict[str, list[str]] = {}
+        self._session = create_http_session(pool_maxsize=4)
+
+    def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, **kwargs)
+        return self._session.post(url, **kwargs)
 
     def invoke(
         self,
@@ -220,7 +231,7 @@ class AnkiConnectClient:
             payload["key"] = self.api_key
 
         try:
-            response = requests.post(
+            response = self._http_post(
                 self.url,
                 json=payload,
                 timeout=self.timeout if request_timeout is None else request_timeout,
@@ -276,16 +287,21 @@ class AnkiConnectClient:
 
     def model_field_names(self, model_name: str, *, use_cache: bool = True) -> list[str]:
         """Return the ordered field names for ``model_name`` (cached)."""
-        if use_cache and model_name in self._field_cache:
-            return list(self._field_cache[model_name])
+        if use_cache:
+            with self._cache_lock:
+                cached = self._field_cache.get(model_name)
+                if cached is not None:
+                    return list(cached)
         result = self.invoke("modelFieldNames", modelName=model_name)
         fields = [str(f) for f in (result or [])]
-        self._field_cache[model_name] = fields
+        with self._cache_lock:
+            self._field_cache[model_name] = fields
         return list(fields)
 
     def clear_field_cache(self) -> None:
         """Clear cached model field name lists."""
-        self._field_cache.clear()
+        with self._cache_lock:
+            self._field_cache.clear()
 
     def store_media_file(self, filename: str, data: bytes) -> str:
         """Upload raw bytes to Anki's media collection via ``storeMediaFile``."""

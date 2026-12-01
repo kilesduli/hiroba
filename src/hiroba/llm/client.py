@@ -7,10 +7,12 @@ import html
 import io
 import json
 import logging
+import random
 import re
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import requests
@@ -18,8 +20,10 @@ from PIL import Image
 
 from hiroba.config import AppConfig
 from hiroba.models import LLMAnalysisResult
+from hiroba.net import create_http_session, is_local_url as _is_local_url
 
 logger = logging.getLogger(__name__)
+_ORIG_REQUESTS_POST = requests.post
 
 
 def _sanitize_for_log(obj: Any) -> Any:
@@ -71,15 +75,6 @@ def _is_non_retryable_llm_error(exc: Exception) -> bool:
             "http 422",
         )
     )
-
-
-def _is_local_url(url: str) -> bool:
-    """Return True if ``url`` points to a local loopback host."""
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except ValueError:
-        return False
-    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
 
 def _supports_thinking_toggle(base_url: str, model: str) -> bool:
@@ -171,6 +166,56 @@ class LLMClient:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        self._session = create_http_session(pool_maxsize=4)
+
+    def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, **kwargs)
+        return self._session.post(url, **kwargs)
+
+    def _retry_call(
+        self,
+        tag: str,
+        subject: str,
+        fn: Callable[[], Any],
+        *,
+        sleep_fn: Any = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Any:
+        sleeper = sleep_fn if callable(sleep_fn) else None
+        last_exc: Exception | None = None
+        for attempt in range(len(_PITCH_RETRY_DELAYS) + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise LLMError("LLM request cancelled.")
+            try:
+                return fn()
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_non_retryable_llm_error(exc) or attempt >= len(_PITCH_RETRY_DELAYS):
+                    raise
+                base_delay = _PITCH_RETRY_DELAYS[attempt]
+                retry_after = getattr(exc, "retry_after", None)
+                if isinstance(retry_after, (int, float)) and retry_after > 0:
+                    delay = min(float(retry_after), 60.0)
+                else:
+                    delay = base_delay if sleeper is not None else base_delay * random.uniform(0.85, 1.15)
+                logger.warning(
+                    "[%s] %r 第 %d 次请求失败 (%s)，%.0fs 后重试 (最多 32s)",
+                    tag,
+                    subject,
+                    attempt + 1,
+                    exc,
+                    base_delay,
+                )
+                if sleeper is not None:
+                    sleeper(base_delay)
+                elif cancel_event is not None:
+                    if cancel_event.wait(timeout=delay):
+                        raise LLMError("LLM request cancelled.") from exc
+                else:
+                    time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
 
     @property
     def chat_completions_url(self) -> str:
@@ -229,12 +274,14 @@ class LLMClient:
         logger.info("[LLM请求] POST %s | payload=%s", url, log_payload)
 
         t0 = time.monotonic()
+        read_timeout = max(1.0, float(self.config.llm_timeout))
+        connect_timeout = min(10.0, read_timeout)
         try:
-            response = requests.post(
+            response = self._http_post(
                 url,
                 headers=self._build_headers(),
                 json=payload,
-                timeout=self.config.llm_timeout,
+                timeout=(connect_timeout, read_timeout),
             )
         except requests.RequestException as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -494,44 +541,27 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": "\n".join(user_lines)},
         ]
-        sleeper = sleep_fn if callable(sleep_fn) else time.sleep
         thinking_setting = (
             False
             if _supports_thinking_toggle(self.config.llm_base_url, self.config.llm_model)
             else None
         )
 
-        last_exc: Exception | None = None
-        for attempt in range(len(_PITCH_RETRY_DELAYS) + 1):
-            try:
-                raw = self._chat_completion(
-                    messages=messages,
-                    temperature=0.0,
-                    thinking=thinking_setting,
-                )
-                parsed = _extract_json_dict(raw)
-                if parsed is None:
-                    cleaned = _THINK_TAG_RE.sub("", raw).strip()
-                    return cleaned, False
-                hint = _coerce_str(parsed.get("pitch_hint"))
-                is_va = bool(parsed.get("is_verb_or_adj", False))
-                return hint, is_va
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if _is_non_retryable_llm_error(exc) or attempt >= len(_PITCH_RETRY_DELAYS):
-                    raise
-                delay = _PITCH_RETRY_DELAYS[attempt]
-                logger.warning(
-                    "[声调重试] %r 第 %d 次请求失败 (%s)，%.0fs 后重试 (最多 32s)",
-                    expr,
-                    attempt + 1,
-                    exc,
-                    delay,
-                )
-                sleeper(delay)
+        def _once() -> tuple[str, bool]:
+            raw = self._chat_completion(
+                messages=messages,
+                temperature=0.0,
+                thinking=thinking_setting,
+            )
+            parsed = _extract_json_dict(raw)
+            if parsed is None:
+                cleaned = _THINK_TAG_RE.sub("", raw).strip()
+                return cleaned, False
+            hint = _coerce_str(parsed.get("pitch_hint"))
+            is_va = bool(parsed.get("is_verb_or_adj", False))
+            return hint, is_va
 
-        assert last_exc is not None
-        raise last_exc
+        return self._retry_call("声调重试", expr, _once, sleep_fn=sleep_fn)
 
     def translate_sentence(
         self,
@@ -540,10 +570,11 @@ class LLMClient:
         language: str | None = None,
         target_lang: str | None = None,
         sleep_fn: Any = None,
+        cancel_event: threading.Event | None = None,
     ) -> str:
         """Translate a full Japanese or English sentence into ``target_lang``.
 
-        Automatically retries transient failures with hardcoded exponential backoff
+        Automatically retries transient failures with exponential backoff
         (1s -> 2s -> 4s -> 8s -> 16s -> 32s).
         """
         plain = sentence.strip()
@@ -565,47 +596,36 @@ class LLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": plain},
         ]
-        sleeper = sleep_fn if callable(sleep_fn) else time.sleep
         thinking_setting = (
             False
             if _supports_thinking_toggle(self.config.llm_base_url, self.config.llm_model)
             else None
         )
 
-        last_exc: Exception | None = None
-        for attempt in range(len(_PITCH_RETRY_DELAYS) + 1):
-            try:
-                raw = self._chat_completion(
-                    messages=messages,
-                    temperature=0.2,
-                    thinking=thinking_setting,
-                )
-                cleaned = _THINK_TAG_RE.sub("", raw).strip()
-                fence_m = _CODE_FENCE_RE.search(cleaned)
-                if fence_m:
-                    cleaned = fence_m.group(1).strip()
-                if cleaned.startswith(('"', "「")) and cleaned.endswith(('"', "」")) and len(cleaned) >= 2:
-                    if not (plain.startswith(('"', "「")) and plain.endswith(('"', "」"))):
-                        cleaned = cleaned[1:-1].strip()
-                if not cleaned:
-                    raise LLMError("LLM API returned an empty translation.")
-                return cleaned
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if _is_non_retryable_llm_error(exc) or attempt >= len(_PITCH_RETRY_DELAYS):
-                    raise
-                delay = _PITCH_RETRY_DELAYS[attempt]
-                logger.warning(
-                    "[整句翻译重试] %r 第 %d 次请求失败 (%s)，%.0fs 后重试 (最多 32s)",
-                    plain[:40],
-                    attempt + 1,
-                    exc,
-                    delay,
-                )
-                sleeper(delay)
+        def _once() -> str:
+            raw = self._chat_completion(
+                messages=messages,
+                temperature=0.2,
+                thinking=thinking_setting,
+            )
+            cleaned = _THINK_TAG_RE.sub("", raw).strip()
+            fence_m = _CODE_FENCE_RE.search(cleaned)
+            if fence_m:
+                cleaned = fence_m.group(1).strip()
+            if cleaned.startswith(('"', "「")) and cleaned.endswith(('"', "」")) and len(cleaned) >= 2:
+                if not (plain.startswith(('"', "「")) and plain.endswith(('"', "」"))):
+                    cleaned = cleaned[1:-1].strip()
+            if not cleaned:
+                raise LLMError("LLM API returned an empty translation.")
+            return cleaned
 
-        assert last_exc is not None
-        raise last_exc
+        return self._retry_call(
+            "整句翻译重试",
+            plain[:40],
+            _once,
+            sleep_fn=sleep_fn,
+            cancel_event=cancel_event,
+        )
 
     def ocr_image(self, image_path: Path | str) -> str:
         """Extract Japanese or English text from an image using an OpenAI-compatible Vision model."""

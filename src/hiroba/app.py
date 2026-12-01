@@ -182,6 +182,12 @@ class HirobaApplication(Adw.Application):
             t0 = time.monotonic()
             loaded = 0
             try:
+                from hiroba.config import get_cache_dir
+                from hiroba.net import prune_cache_dir
+
+                cache_root = get_cache_dir()
+                prune_cache_dir(cache_root / "audio", max_files=600, max_bytes=128 * 1024 * 1024)
+                prune_cache_dir(cache_root / "screenshots", max_files=200, max_bytes=128 * 1024 * 1024)
                 if db is not None and hasattr(db, "preload_mdx_readers"):
                     loaded = int(db.preload_mdx_readers())
                 if engine is not None and hasattr(engine, "tokenizer"):

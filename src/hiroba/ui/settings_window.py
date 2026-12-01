@@ -20,8 +20,9 @@ from hiroba.hotkeys import (
     format_accel_human,
 )
 from hiroba.models import CardType, DictionaryInfo
+from hiroba.ui.async_runner import AsyncTaskRunner
 from hiroba.ui.main_window import CARD_TYPE_ITEMS, load_css
-from hiroba.ui.services import UIServices
+from hiroba.ui.services import UIServices, default_run_async
 
 LLM_PRESETS: list[tuple[str, str, str, str]] = [
     ("Custom (自定义)", "", "", ""),
@@ -54,6 +55,14 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.services = services or UIServices()
         self.config = self.services.config
         self._on_saved = on_saved
+        self._destroyed = False
+        self._tasks = AsyncTaskRunner(
+            is_alive=lambda: not self._destroyed,
+            run_async_getter=lambda: (
+                None if self.services.run_async is default_run_async else self.services.run_async
+            ),
+        )
+        self._backfill_cancel = None
         self._dict_rows: list[Gtk.Widget] = []
         self._folder_rows: list[Gtk.Widget] = []
         self._ocr_status_rows: list[Gtk.Widget] = []
@@ -1660,15 +1669,22 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.backfill_pitch_btn.set_sensitive(False)
         self.backfill_pitch_row.set_subtitle("正在扫描 Anki 中缺少声调或音频的 Hiroba 卡片...")
 
+        import threading
+
+        cancel_ev = threading.Event()
+        self._backfill_cancel = cancel_ev
+
         def _on_progress(done: int, total: int, expr: str) -> None:
+            if self._destroyed or cancel_ev.is_set():
+                return
             GLib.idle_add(
                 lambda d=done, t=total, e=expr: (
-                    self.backfill_pitch_row.set_subtitle(f"正在补充声调/音频 ({d}/{t})：{e}"),
+                    (not self._destroyed) and self.backfill_pitch_row.set_subtitle(f"正在补充声调/音频 ({d}/{t})：{e}"),
                     False,
                 )[1]
             )
 
-        def _work() -> dict[str, int]:
+        def _work() -> dict[str, Any]:
             return backfill_hiroba_pitch_and_audio(
                 anki=anki,
                 llm=llm,
@@ -1680,6 +1696,7 @@ class SettingsWindow(Adw.PreferencesWindow):
                 backfill_pitch=True,
                 backfill_audio=True,
                 on_progress=_on_progress,
+                cancel_event=cancel_ev,
             )
 
         def _ok(stats: dict[str, Any]) -> None:
@@ -1711,7 +1728,7 @@ class SettingsWindow(Adw.PreferencesWindow):
             self.backfill_pitch_row.set_subtitle(f"批量补充失败: {exc}")
             self._show_toast(f"批量补充失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(_work, _ok, _err, key="backfill")
 
     def save_settings(self, path: Path | None = None) -> AppConfig:
         self.apply_to_config()
@@ -1721,6 +1738,10 @@ class SettingsWindow(Adw.PreferencesWindow):
         return self.config
 
     def _on_close_request(self, *_args: Any) -> bool:
+        self._destroyed = True
+        if self._backfill_cancel is not None:
+            self._backfill_cancel.set()
+        self._tasks.invalidate_all()
         try:
             self.save_settings()
         except Exception as exc:  # noqa: BLE001

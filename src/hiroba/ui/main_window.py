@@ -27,8 +27,10 @@ from hiroba.models import (
     apply_bold_span,
     strip_bold_tags,
 )
+from hiroba.ui.async_runner import AsyncTaskRunner
 from hiroba.ui.services import (
     UIServices,
+    default_run_async,
     safe_build_furigana,
     safe_format_frequency_fields,
     safe_format_glossary_html,
@@ -101,6 +103,13 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.services = services or UIServices()
         self.config = self.services.config
+        self._destroyed = False
+        self._tasks = AsyncTaskRunner(
+            is_alive=lambda: not self._destroyed,
+            run_async_getter=lambda: (
+                None if self.services.run_async is default_run_async else self.services.run_async
+            ),
+        )
 
         # Internal state
         self._furigana_manual = False
@@ -806,6 +815,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_destroy(self, *_args: Any) -> None:
         self._destroyed = True
+        self._tasks.invalidate_all()
         self._stop_anki_status_polling()
         self._stop_active_timers_and_recording()
 
@@ -1180,7 +1190,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._duplicate_allow_auto = False
             self.dup_badge.set_visible(False)
 
-        self.services.run_async(_work, _done, _err)
+        self._tasks.submit(_work, _done, _err, key="dup")
 
     # ------------------------------------------------------------------
     # Media Attachments
@@ -1802,6 +1812,10 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_audio_source_button()
 
     def clear_fields(self) -> None:
+        self._tasks.invalidate("lookup")
+        self._tasks.invalidate("llm")
+        self._tasks.invalidate("audio")
+        self._tasks.invalidate("dup")
         self._clear_word_fields()
         self._set_sentence_programmatic("")
         self.sentence_furigana_entry.set_text("")
@@ -2417,7 +2431,13 @@ class MainWindow(Adw.ApplicationWindow):
             self._set_busy(False, "查词失败")
             self.show_toast(f"查词失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="lookup",
+            on_discard=lambda: self._set_busy(False),
+        )
 
     def trigger_llm_analyze(self) -> None:
         expr = self.expression_entry.get_text().strip()
@@ -2434,6 +2454,7 @@ class MainWindow(Adw.ApplicationWindow):
         target_expr = expr or sentence
         reading_hint = self.reading_entry.get_text().strip()
         is_sentence = self.get_card_type() == CardType.SENTENCE or (not expr and bool(sentence))
+        lang_snapshot = self._language_mode
 
         self._set_busy(True, "AI 正在分析...")
 
@@ -2444,7 +2465,7 @@ class MainWindow(Adw.ApplicationWindow):
                     sentence=sentence,
                     reading_hint=reading_hint,
                     is_sentence=is_sentence,
-                    language=self._language_mode,
+                    language=lang_snapshot,
                 )
             except TypeError:
                 return llm.analyze_expression(
@@ -2462,7 +2483,13 @@ class MainWindow(Adw.ApplicationWindow):
             self._set_busy(False, "AI 分析失败")
             self.show_toast(f"AI 分析失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="llm",
+            on_discard=lambda: self._set_busy(False),
+        )
 
     def _maybe_auto_fetch_audio(
         self,
@@ -2575,12 +2602,16 @@ class MainWindow(Adw.ApplicationWindow):
         if not auto_triggered:
             self._set_busy(True, "正在获取音频...")
 
+        lang_snapshot = self._language_mode
+        overridden_snapshot = self._audio_source_overridden
+        cur_src_snapshot = self._current_audio_source
+
         def _work() -> tuple[Path, str, str]:
             eff_reading = reading
             # Prefer embedded local MDX/MDD audio first (or when explicitly selected as 'mdx')
             try_mdx = bool(expr) and (
                 req_source == "mdx"
-                or (source_override is None and not self._audio_source_overridden)
+                or (source_override is None and not overridden_snapshot)
             )
             if try_mdx:
                 try:
@@ -2608,7 +2639,7 @@ class MainWindow(Adw.ApplicationWindow):
                         expr or eff_reading,
                         reading=eff_reading,
                         source=online_req,
-                        lang=self._language_mode,
+                        lang=lang_snapshot,
                     )
                 except TypeError:
                     p, actual = audio.fetch_audio_with_source(
@@ -2618,11 +2649,11 @@ class MainWindow(Adw.ApplicationWindow):
                     )
                 return p, actual, eff_reading
             try:
-                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading, lang=self._language_mode)
+                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading, lang=lang_snapshot)
             except TypeError:
                 p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
             actual = getattr(audio, "last_fetched_source", None) or (
-                online_req if online_req in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
+                online_req if online_req in _CONCRETE_AUDIO_SOURCE_IDS else cur_src_snapshot
             )
             return p, actual, eff_reading
 
@@ -2656,7 +2687,13 @@ class MainWindow(Adw.ApplicationWindow):
                 self._set_busy(False, "音频获取失败")
                 self.show_toast(f"音频获取失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="audio",
+            on_discard=(lambda: self._set_busy(False)) if not auto_triggered else None,
+        )
 
     def trigger_play_audio(self) -> None:
         if not self._audio_path:

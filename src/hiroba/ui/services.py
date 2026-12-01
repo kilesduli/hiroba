@@ -345,7 +345,8 @@ def backfill_hiroba_pitch_and_audio(
     backfill_pitch: bool = True,
     backfill_audio: bool = True,
     on_progress: Callable[[int, int, str], None] | None = None,
-) -> dict[str, int]:
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Backfill missing PitchPosition/PitchCategories and/or word audio for Hiroba-mined cards.
 
     Scans ``tag:<tag> note:"<model>"`` across configured Japanese & English models (e.g.
@@ -397,6 +398,8 @@ def backfill_hiroba_pitch_and_audio(
             "audio_updated": 0,
             "skipped": 0,
             "failed": 0,
+            "editor_open_blocked": 0,
+            "last_error": "",
         }
 
     infos = anki.notes_info(note_ids)
@@ -498,6 +501,8 @@ def backfill_hiroba_pitch_and_audio(
         needs_pitch,
         needs_audio,
     ) in enumerate(candidates, 1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         if on_progress is not None:
             try:
                 on_progress(idx, total, expr)
@@ -675,8 +680,11 @@ def default_run_async(
     on_success: Callable[[Any], None] | None = None,
     on_error: Callable[[Exception], None] | None = None,
 ) -> None:
-    """Run blocking work on a daemon thread and dispatch callbacks via GLib.idle_add."""
+    """Run blocking work on the bounded worker pool and dispatch callbacks via GLib.idle_add."""
+    import logging
     from gi.repository import GLib
+
+    from hiroba.ui.async_runner import get_shared_executor
 
     def _worker() -> None:
         try:
@@ -684,11 +692,13 @@ def default_run_async(
         except Exception as exc:  # noqa: BLE001
             if on_error is not None:
                 GLib.idle_add(lambda e=exc: (on_error(e), False)[1])
+            else:
+                logging.getLogger(__name__).warning("Unhandled async worker error: %s", exc)
         else:
             if on_success is not None:
                 GLib.idle_add(lambda r=res: (on_success(r), False)[1])
 
-    threading.Thread(target=_worker, daemon=True).start()
+    get_shared_executor().submit(_worker)
 
 
 def default_detect_ocr_backends(config: AppConfig) -> list[dict[str, Any]]:

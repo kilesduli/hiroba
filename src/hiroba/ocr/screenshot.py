@@ -299,13 +299,16 @@ def capture_area_screenshot(output_path: Path | None = None) -> Path:
 
 
 def _save_image_bytes_as_png(raw: bytes, target: Path) -> Path | None:
-    """Validate raw image bytes with Pillow and save as PNG."""
+    """Validate raw image bytes with Pillow and save atomically as PNG."""
     if not raw:
         return None
     try:
+        from hiroba.net import atomic_write_bytes
+
         with Image.open(io.BytesIO(raw)) as img:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            img.save(target, format="PNG")
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            atomic_write_bytes(target, buf.getvalue())
             return target
     except Exception:
         return None

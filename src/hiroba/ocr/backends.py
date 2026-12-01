@@ -22,6 +22,7 @@ from PIL import Image, ImageOps
 from hiroba.config import AppConfig, get_data_dir
 from hiroba.llm import LLMClient
 from hiroba.models import OCRResult
+from hiroba.net import is_local_url as _is_local_url, normalize_priority_order
 
 logger = logging.getLogger(__name__)
 
@@ -302,14 +303,6 @@ _LANG_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _is_local_url(url: str) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except ValueError:
-        return False
-    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
-
-
 def _vision_llm_configured(config: AppConfig) -> bool:
     return bool(config.llm_api_key.strip()) or _is_local_url(config.llm_base_url)
 
@@ -469,16 +462,7 @@ DEFAULT_OCR_BACKEND_ORDER: tuple[str, ...] = (
 
 def normalize_ocr_order(order: list[str] | tuple[str, ...] | None) -> list[str]:
     """Return a deduplicated list containing all known OCR backends in priority order."""
-    known = set(DEFAULT_OCR_BACKEND_ORDER)
-    out: list[str] = []
-    for item in order or ():
-        key = str(item).strip().lower()
-        if key in known and key not in out:
-            out.append(key)
-    for item in DEFAULT_OCR_BACKEND_ORDER:
-        if item not in out:
-            out.append(item)
-    return out
+    return normalize_priority_order(order, DEFAULT_OCR_BACKEND_ORDER)
 
 
 def _resolve_ordered_candidates(config: AppConfig) -> list[str]:
