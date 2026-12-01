@@ -372,14 +372,23 @@
       if (Array.isArray(top.deinflection_reasons) && top.deinflection_reasons.length > 0) {
         deinflectionReasons = top.deinflection_reasons;
       }
-      const glossParts = [];
-      for (const entry of exactEntries.slice(0, 3)) {
-        const cleanLines = filterCleanGlossaryLines(entry.glossary_text, entry.expression || expression);
-        if (cleanLines.length > 0) {
-          glossParts.push(cleanLines.slice(0, 3).join("; "));
+      if (result && typeof result.summary_definition === "string" && result.summary_definition.trim()) {
+        definition = result.summary_definition.trim();
+      } else if (typeof top.summary === "string" && top.summary.trim()) {
+        definition = top.summary.trim();
+      } else {
+        const glossParts = [];
+        for (const entry of exactEntries.slice(0, 3)) {
+          const srcLines =
+            Array.isArray(entry.clean_lines) && entry.clean_lines.length > 0
+              ? entry.clean_lines
+              : filterCleanGlossaryLines(entry.glossary_text, entry.expression || expression);
+          if (srcLines.length > 0) {
+            glossParts.push(srcLines.slice(0, 3).join("; "));
+          }
         }
+        definition = glossParts.join(" | ");
       }
-      definition = glossParts.join(" | ");
     } else if (components.length > 0) {
       const joinedText = components.map((c) => c.text || "").join("");
       if (joinedText) expression = joinedText;
@@ -421,12 +430,23 @@
    */
   function buildCapturePayload(params) {
     const p = params || {};
-    const isSentence = Boolean(p.isSentence || p.is_sentence);
+    const rawCardType =
+      typeof p.cardType === "string"
+        ? p.cardType.trim().toLowerCase()
+        : typeof p.card_type === "string"
+        ? p.card_type.trim().toLowerCase()
+        : "";
+    const isSentence = rawCardType === "sentence" || Boolean(p.isSentence || p.is_sentence);
+    const wordOnly = rawCardType === "vocab";
     const rawExpr = typeof p.expression === "string" ? p.expression.trim() : "";
-    const rawSentence = typeof p.sentence === "string" ? p.sentence.trim() : "";
+    const rawSentence = wordOnly
+      ? ""
+      : typeof p.sentence === "string"
+      ? p.sentence.trim()
+      : "";
 
     const expression = isSentence ? (rawSentence || rawExpr) : (rawExpr || rawSentence);
-    const sentence = rawSentence || (isSentence ? rawExpr : "");
+    const sentence = wordOnly ? "" : rawSentence || (isSentence ? rawExpr : "");
 
     return {
       expression,
@@ -436,6 +456,7 @@
       url: typeof p.url === "string" ? p.url : "",
       title: typeof p.title === "string" ? p.title : "",
       is_sentence: isSentence,
+      card_type: rawCardType,
     };
   }
 

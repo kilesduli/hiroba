@@ -455,7 +455,7 @@ class MainWindow(Adw.ApplicationWindow):
         drawer.add_css_class("lookup-drawer")
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.lookup_title_label = Gtk.Label(label="Yomitan 词典结果")
+        self.lookup_title_label = Gtk.Label(label="词典查词结果")
         self.lookup_title_label.add_css_class("section-label")
         self.lookup_title_label.set_halign(Gtk.Align.START)
         self.lookup_title_label.set_hexpand(True)
@@ -1158,7 +1158,14 @@ class MainWindow(Adw.ApplicationWindow):
             return False
         source_ok = (
             self._audio_attached_source == target_source
-            or (target_source == "auto" and self._audio_attached_source == self._current_audio_source)
+            or (
+                target_source == "auto"
+                and self._audio_attached_source in (self._current_audio_source, "mdx", "en_dict")
+            )
+            or (
+                self._audio_attached_source == "mdx"
+                and not self._audio_source_overridden
+            )
         )
         if not source_ok:
             return False
@@ -1284,6 +1291,9 @@ class MainWindow(Adw.ApplicationWindow):
         if cur == "local":
             short_lbl = "本地"
             full_desc = "本地录音（麦克风录制）"
+        elif cur == "mdx":
+            short_lbl = "词典"
+            full_desc = "本地 MDX/MDD 词典内置音频"
         elif cur == "none":
             short_lbl = "已关"
             full_desc = "所有在线音源已关闭（可在设置中开启或使用麦克风录音）"
@@ -1778,7 +1788,8 @@ class MainWindow(Adw.ApplicationWindow):
     ) -> None:
         """Populate form fields from a browser extension /api/capture payload."""
         expr = (payload.expression or "").strip()
-        sent = (payload.sentence or "").strip()
+        req_ct = (payload.card_type or "").strip().lower()
+        sent = "" if req_ct == "vocab" else (payload.sentence or "").strip()
 
         misc_parts = [p for p in (payload.title.strip(), payload.url.strip()) if p]
         if misc_parts:
@@ -1788,7 +1799,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._auto_switch_language(expr or sent)
 
         # Pure sentence capture (no separate target word) -> stage into Sentence + Token Chips
-        if payload.is_sentence and (not expr or expr == sent):
+        if (payload.is_sentence or req_ct == "sentence") and (not expr or expr == sent):
             target_sent = sent or expr
             self.stage_sentence(target_sent, auto_card_type=True, clear_expression=True)
             self.show_toast(f"已捕获句子: {target_sent[:20]}")
@@ -1800,13 +1811,29 @@ class MainWindow(Adw.ApplicationWindow):
             self.reading_entry.set_text(payload.reading.strip())
         if payload.definition:
             _set_text(self.main_def_view, payload.definition.strip())
+        else:
+            _set_text(self.main_def_view, "")
+
         if sent:
             self._set_sentence_programmatic(sent)
             self.refresh_sentence_tokens(sent)
             self._sync_sentence_furigana(sent)
+            if expr and req_ct in ("word_and_sentence", "click"):
+                self.highlight_expression_in_sentence()
+        else:
+            self._set_sentence_programmatic("")
+            self.sentence_furigana_entry.set_text("")
+            self.refresh_sentence_tokens("")
 
-        if payload.is_sentence:
+        if req_ct:
+            try:
+                self.set_card_type(CardType(req_ct))
+            except ValueError:
+                pass
+        elif payload.is_sentence:
             self.set_card_type(CardType.SENTENCE)
+        elif sent and expr and self.get_card_type() in (CardType.VOCAB, CardType.SENTENCE):
+            self.set_card_type(self._preferred_context_card_type())
 
         if auto_lookup and expr and self.services.lookup_engine is not None:
             self.trigger_lookup(
@@ -1879,14 +1906,14 @@ class MainWindow(Adw.ApplicationWindow):
 
         if not has_compounds and not has_exact:
             self.lookup_revealer.set_reveal_child(False)
-            self.status_label.set_text("未在本地 Yomitan 词典中找到结果")
+            self.status_label.set_text("未在本地词典中找到结果")
             return
 
         if result.is_compound_fallback and has_compounds:
             self.lookup_title_label.set_text(f"复合词拆解 · {result.query}")
         else:
             self.lookup_title_label.set_text(
-                f"Yomitan 词典 ({len(result.exact_entries)} 条)"
+                f"词典查词 ({len(result.exact_entries)} 条)"
             )
 
         # Render compound breakdown bar if components exist
@@ -2341,7 +2368,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         engine = self.services.lookup_engine
         if engine is None:
-            self.show_toast("尚未初始化 Yomitan 词典引擎")
+            self.show_toast("尚未初始化本地词典引擎")
             return
 
         self._set_busy(True, f"正在查询「{expr[:14]}」...")
@@ -2435,6 +2462,61 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self.trigger_fetch_audio(auto_triggered=True, reading_override=reading)
 
+    def _try_extract_local_mdx_audio(self, expr: str) -> Path | None:
+        """Extract word pronunciation directly from sibling ``.mdd`` files (zero network calls)."""
+        db = self.services.db
+        if db is None or not hasattr(db, "extract_mdx_resource") or not expr:
+            return None
+
+        entries = []
+        if (
+            self._last_lookup is not None
+            and self._last_lookup.exact_entries
+            and (self._last_lookup.query or "").strip().lower() == expr.strip().lower()
+        ):
+            entries = list(self._last_lookup.exact_entries)
+        elif self.services.lookup_engine is not None:
+            try:
+                lres = self.services.lookup_engine.lookup(expr)
+                entries = list(lres.exact_entries or [])
+            except Exception:
+                entries = []
+
+        if not entries:
+            return None
+
+        import hashlib
+
+        from hiroba.config import get_cache_dir
+        from hiroba.dictionaries.parsers import extract_audio_refs_from_entries
+
+        audio_refs = extract_audio_refs_from_entries(entries, limit=4)
+        if not audio_refs:
+            return None
+
+        cache_dir = get_cache_dir() / "audio"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for ref in audio_refs:
+            extracted = db.extract_mdx_resource(ref.uri, dictionary_title=ref.dictionary)
+            if not extracted:
+                continue
+            raw_bytes, ext = extracted
+            if not raw_bytes:
+                continue
+            digest = hashlib.sha256(f"{ref.dictionary}:{ref.uri}".encode("utf-8")).hexdigest()[:16]
+            out_path = cache_dir / f"audio_mdx_{digest}{ext}"
+            if not out_path.is_file() or out_path.stat().st_size != len(raw_bytes):
+                out_path.write_bytes(raw_bytes)
+            logger.debug(
+                "[音频:MDD] 命中本地词典音频 (%s): %s -> %s (%d bytes)",
+                ref.dictionary or "MDX",
+                ref.uri,
+                out_path.name,
+                len(raw_bytes),
+            )
+            return out_path
+        return None
+
     def trigger_fetch_audio(
         self,
         auto_triggered: bool = False,
@@ -2495,6 +2577,15 @@ class MainWindow(Adw.ApplicationWindow):
 
         def _work() -> tuple[Path, str, str]:
             eff_reading = reading
+            # Prefer embedded local MDX/MDD audio first (zero network latency & traffic)
+            if source_override is None and not self._audio_source_overridden and expr:
+                try:
+                    mdd_path = self._try_extract_local_mdx_audio(expr)
+                    if mdd_path is not None:
+                        return mdd_path, "mdx", eff_reading
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[音频:MDD] 本地词典音频提取失败，回退在线音源: %s", exc)
+
             # JPod101 requires kana reading; if user hasn't filled reading yet, resolve via local dictionary
             if not eff_reading and expr and self.services.lookup_engine is not None:
                 try:
@@ -2536,6 +2627,9 @@ class MainWindow(Adw.ApplicationWindow):
             if actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
                 self._current_audio_source = actual_source
                 self._sync_audio_source_button()
+            elif actual_source == "mdx":
+                self.audio_source_btn.set_label("词典")
+                self.audio_source_btn.set_tooltip_text("当前音频来源：本地 MDX/MDD 词典内置音频（零网络请求）")
             elif actual_source == "en_dict":
                 self.audio_source_btn.set_label("英音")
                 self.audio_source_btn.set_tooltip_text("当前音频来源：英文词典真人发音")

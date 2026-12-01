@@ -296,6 +296,99 @@ class TestMDXDirectReader(unittest.TestCase):
         with self.assertRaises(MDXError):
             MDXReader(self.tmp / "nonexistent.mdx")
 
+    def test_mdd_binary_audio_extraction_and_sibling_discovery(self) -> None:
+        from hiroba.mdx.reader import MDDReader, find_sibling_mdd_files
+
+        def build_mdd_v2(path: Path, items: list[tuple[str, bytes]]) -> Path:
+            header_xml = (
+                '<Library_Data GeneratedByEngineVersion="2.0" RequiredEngineVersion="2.0" '
+                'Encrypted="0" Encoding="" Format="" KeyCaseSensitive="No"/>\x00'
+            )
+            header_bytes = header_xml.encode("utf-16-le")
+            header_adler = struct.pack("<I", zlib.adler32(header_bytes) & 0xFFFFFFFF)
+
+            sorted_items = sorted(items, key=lambda kv: kv[0].lower())
+            rec_raw = bytearray()
+            key_entries: list[tuple[int, str]] = []
+            for key, blob in sorted_items:
+                key_entries.append((len(rec_raw), key))
+                rec_raw.extend(blob)
+            rec_raw_bytes = bytes(rec_raw)
+            rec_block = _pack_mdx_block(rec_raw_bytes, comp_type=2)
+            rec_block_info = struct.pack(">QQ", len(rec_block), len(rec_raw_bytes))
+
+            kb_raw = bytearray()
+            for rec_off, key in key_entries:
+                kb_raw.extend(struct.pack(">Q", rec_off))
+                kb_raw.extend(key.encode("utf-16-le") + b"\x00\x00")
+            kb_raw_bytes = bytes(kb_raw)
+            kb_packed = _pack_mdx_block(kb_raw_bytes, comp_type=2)
+
+            first_kw = key_entries[0][1]
+            last_kw = key_entries[-1][1]
+            kbi_raw = (
+                struct.pack(">Q", len(key_entries))
+                + struct.pack(">H", len(first_kw))
+                + first_kw.encode("utf-16-le")
+                + b"\x00\x00"
+                + struct.pack(">H", len(last_kw))
+                + last_kw.encode("utf-16-le")
+                + b"\x00\x00"
+                + struct.pack(">QQ", len(kb_packed), len(kb_raw_bytes))
+            )
+            kbi_packed = _pack_mdx_block(kbi_raw, comp_type=2)
+
+            key_hdr = struct.pack(
+                ">QQQQQ", 1, len(key_entries), len(kbi_raw), len(kbi_packed), len(kb_packed)
+            )
+            key_hdr_adler = struct.pack(">I", zlib.adler32(key_hdr) & 0xFFFFFFFF)
+            rec_hdr = struct.pack(">QQQQ", 1, len(key_entries), len(rec_block_info), len(rec_block))
+
+            with path.open("wb") as f:
+                f.write(struct.pack(">I", len(header_bytes)))
+                f.write(header_bytes)
+                f.write(header_adler)
+                f.write(key_hdr)
+                f.write(key_hdr_adler)
+                f.write(kbi_packed)
+                f.write(kb_packed)
+                f.write(rec_hdr)
+                f.write(rec_block_info)
+                f.write(rec_block)
+            return path
+
+        mdx_path = build_mdx_v2(
+            self.tmp / "oald.mdx",
+            [("pretend", '<div class="entry"><a href="sound://pretend__us_1.mp3">US</a></div>')],
+            title="OALD Test",
+        )
+        fake_mp3 = b"\xff\xfb\x90\xc4" + b"FAKE_MP3_AUDIO_BYTES"
+        build_mdd_v2(self.tmp / "oald.mdd", [("\\style.css", b"body{}")])
+        mdd1 = build_mdd_v2(
+            self.tmp / "oald.1.mdd",
+            [("\\pretend__us_1.mp3", fake_mp3), ("\\zebra.mp3", b"ZEBRA")],
+        )
+
+        siblings = find_sibling_mdd_files(mdx_path)
+        self.assertEqual([p.name for p in siblings], ["oald.mdd", "oald.1.mdd"])
+
+        reader = MDDReader(mdd1)
+        self.assertTrue(reader._on_demand_keys)
+        self.assertEqual(reader.lookup_resource("sound://pretend__us_1.mp3"), fake_mp3)
+        self.assertEqual(reader.lookup_resource("PRETEND__US_1.MP3"), fake_mp3)
+        self.assertIsNone(reader.lookup_resource("sound://missing.mp3"))
+
+        db = DictionaryDatabase(self.tmp / "mdd.db")
+        try:
+            db.add_mdx(mdx_path)
+            extracted = db.extract_mdx_resource("sound://pretend__us_1.mp3", "OALD Test")
+            self.assertIsNotNone(extracted)
+            assert extracted is not None
+            self.assertEqual(extracted[0], fake_mp3)
+            self.assertEqual(extracted[1], ".mp3")
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

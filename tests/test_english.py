@@ -351,7 +351,7 @@ class TestEnglishSupport(unittest.TestCase):
         self.assertIn("[verb]", single_summary)
         self.assertIn("[adjective]", single_summary)
 
-        # 2) Context sentence "Annie loved pretend thing." -> adjective FIRST!
+        # 2) Context sentence "Annie loved pretend thing." -> ONLY matched POS 'adjective' in card field!
         self.assertEqual(
             infer_english_pos_in_sentence("pretend", "Annie loved pretend thing.", ["verb", "adjective"]),
             "adjective",
@@ -359,6 +359,15 @@ class TestEnglishSupport(unittest.TestCase):
         self.assertEqual(
             extract_english_pos_from_entries(
                 [oald_entry], word="pretend", sentence="Annie loved pretend thing."
+            ),
+            "adjective",
+        )
+        self.assertEqual(
+            extract_english_pos_from_entries(
+                [oald_entry],
+                word="pretend",
+                sentence="Annie loved pretend thing.",
+                prefer_matched_only=False,
             ),
             "adjective · verb",
         )
@@ -425,7 +434,8 @@ class TestEnglishSupport(unittest.TestCase):
             win.stage_sentence("Annie loved pretend thing.")
             # Tokens: Annie(0), loved(1), pretend(2), thing(3), .(4)
             win.select_sentence_token(2)
-            self.assertEqual(win.pos_entry.get_text(), "adjective · verb")
+            # Contextual POS field fills ONLY the matched POS ('adjective'), not 'adjective · verb'!
+            self.assertEqual(win.pos_entry.get_text(), "adjective")
             self.assertTrue(_get_text(win.main_def_view).startswith("[adjective]"))
             # Must NEVER query dictionary for neighboring words like "thing" or "loved"
             self.assertEqual(lookup_calls, ["pretend"])
@@ -479,6 +489,19 @@ class TestEnglishSupport(unittest.TestCase):
             ),
             "adjective",
         )
+        self.assertEqual(len(nltk_calls), 1)
+
+        # Repeat identical call 4 more times -> LRU cache prevents redundant NLTK invocations!
+        for _ in range(4):
+            self.assertEqual(
+                infer_english_pos_in_sentence(
+                    "pretend",
+                    "Annie loved pretend thing.",
+                    ["verb", "adjective"],
+                    tagger=nltk_tagger,
+                ),
+                "adjective",
+            )
         self.assertEqual(len(nltk_calls), 1)
 
         # Disabling external tagger skips NLTK and still works via builtin rules
@@ -572,6 +595,157 @@ class TestEnglishSupport(unittest.TestCase):
             self.assertFalse(updated.use_english_pos_tagger)
         finally:
             sw.destroy()
+
+    def test_pluggable_parser_registry_bridge_unified_summary_and_3_capture_modes(self) -> None:
+        from hiroba.bridge.server import _enrich_lookup_payload, _payload_from_dict
+        from hiroba.dictionaries.parsers import (
+            DictionaryEntryParser,
+            DictionaryParserRegistry,
+            POSSection,
+            ParsedEntry,
+            extract_audio_refs_from_entries,
+        )
+
+        # 1) Custom pluggable DictionaryEntryParser in isolated registry
+        class CustomDictParser(DictionaryEntryParser):
+            name = "custom_test"
+            priority = 5
+
+            def matches(self, entry: TermEntry) -> bool:
+                return entry.dictionary == "MyCustomDict"
+
+            def parse(self, entry: TermEntry) -> ParsedEntry:
+                return ParsedEntry(
+                    phonetic="/tɛst/",
+                    sections=[POSSection(pos="adjective", definitions=["custom parsed def"], dictionary=entry.dictionary)],
+                    clean_lines=["custom parsed def"],
+                    parser_name=self.name,
+                )
+
+        reg = DictionaryParserRegistry()
+        reg.register(CustomDictParser())
+        custom_entry = TermEntry(
+            expression="pretend",
+            reading="",
+            dictionary="MyCustomDict",
+            glossary_text=["raw noise"],
+            glossary_html="<custom>raw</custom>",
+        )
+        parsed = reg.parse_entry(custom_entry)
+        self.assertEqual(parsed.parser_name, "custom_test")
+        self.assertEqual(parsed.phonetic, "/tɛst/")
+        self.assertEqual(parsed.sections[0].definitions, ["custom parsed def"])
+
+        # 2) OALDPE & LDOCE5++ audio_refs extraction skips example audio & prefers US headword
+        oald_with_audio = TermEntry(
+            expression="pretend",
+            reading="/prɪˈtend/",
+            dictionary="OALDPE En-Cn",
+            glossary_text=["verbadjectiveAll", "Verb Forms动词形式", "pretend"],
+            glossary_html=(
+                '<div class="mdx-entry">'
+                '<a href="sound://pretend__gb_1.mp3">GB</a>'
+                '<a href="sound://pretend__us_4.mp3">US</a>'
+                '<a href="sound://_pretend#_uss_1.mp3">EX</a>'
+                '<div class="entry"><span class="pos">verb</span>'
+                '<span class="def">to behave as if true</span><deft>假装</deft></div>'
+                '<div class="entry"><span class="pos">adjective</span>'
+                '<span class="def">not real</span><deft>假想的</deft></div>'
+                '</div>'
+            ),
+        )
+        refs = extract_audio_refs_from_entries([oald_with_audio])
+        self.assertGreaterEqual(len(refs), 2)
+        self.assertEqual(refs[0].uri, "sound://pretend__us_4.mp3")
+        self.assertEqual(refs[0].accent, "us")
+        self.assertFalse(any("#_" in r.uri for r in refs))
+
+        # 3) Bridge /api/lookup enrichment produces IDENTICAL clean summary & single matched POS
+        lres = LookupResult(query="pretend", exact_entries=[oald_with_audio], suggested_reading="/prɪˈtend/")
+        enriched = _enrich_lookup_payload(lres, lres.to_dict(), sentence="Annie loved pretend thing.")
+        self.assertTrue(enriched["summary_definition"].startswith("[adjective]"))
+        self.assertNotIn("verbadjectiveAll", enriched["summary_definition"])
+        self.assertEqual(enriched["exact_entries"][0]["pos"], "adjective")
+        self.assertTrue(enriched["exact_entries"][0]["clean_lines"][0].startswith("[adjective]"))
+
+        # 4) 3 browser send modes (word_and_sentence / click / vocab) + local MDD audio priority
+        class FakeMDDDB:
+            def __init__(self) -> None:
+                self.mdd_calls: list[tuple[str, str]] = []
+
+            def extract_mdx_resource(self, uri: str, dictionary_title: str = ""):
+                self.mdd_calls.append((uri, dictionary_title))
+                if uri == "sound://pretend__us_4.mp3":
+                    return b"\xff\xfb\x90\xc4" + b"\x00" * 512, ".mp3"
+                return None
+
+        class FailOnlineAudio:
+            def fetch_audio_with_source(self, *args, **kwargs):
+                raise AssertionError("Online audio must NOT be called when local MDD audio succeeds!")
+
+            def play_audio(self, _path) -> None:
+                pass
+
+        class OneWordLookup:
+            def is_sentence(self, text: str) -> bool:
+                return is_english_sentence(text)
+
+            def analyze_sentence_tokens(self, sentence: str):
+                return tokenize_english_sentence(sentence)
+
+            def lookup(self, query: str) -> LookupResult:
+                return lres
+
+        fake_db = FakeMDDDB()
+        cfg = AppConfig(default_deck="japanese", english_deck="english", english_model="Hiroba English")
+        services = UIServices(
+            config=cfg,
+            db=fake_db,
+            lookup_engine=OneWordLookup(),
+            audio=FailOnlineAudio(),
+            audio_detect_fn=lambda _c: {},
+            run_async=lambda fn, ok=None, err=None: ok(fn()) if ok else fn(),
+        )
+        win = MainWindow(services=services, auto_refresh_anki=False)
+        try:
+            # Mode A: 词+句 (word_and_sentence)
+            p_ws = _payload_from_dict({
+                "expression": "pretend",
+                "sentence": "Annie loved pretend thing.",
+                "definition": enriched["summary_definition"],
+                "card_type": "word_and_sentence",
+            })
+            win.apply_capture_payload(p_ws, auto_lookup=True)
+            self.assertEqual(win.get_card_type(), CardType.WORD_AND_SENTENCE)
+            self.assertEqual(_get_text(win.sentence_view), "Annie loved <b>pretend</b> thing.")
+            self.assertEqual(win.pos_entry.get_text(), "adjective")
+            # Local MDD audio was extracted automatically without calling FailOnlineAudio!
+            self.assertEqual(win._audio_attached_source, "mdx")
+            self.assertEqual(win.audio_source_btn.get_label(), "词典")
+            self.assertEqual(len(fake_db.mdd_calls), 1)
+
+            # Mode B: 点击 (click)
+            p_click = _payload_from_dict({
+                "expression": "pretend",
+                "sentence": "Annie loved pretend thing.",
+                "card_type": "click",
+            })
+            win.apply_capture_payload(p_click, auto_lookup=False)
+            self.assertEqual(win.get_card_type(), CardType.CLICK)
+            self.assertEqual(_get_text(win.sentence_view), "Annie loved <b>pretend</b> thing.")
+
+            # Mode C: 仅词 (vocab) clears sentence cleanly
+            p_vocab = _payload_from_dict({
+                "expression": "pretend",
+                "sentence": "Annie loved pretend thing.",
+                "card_type": "vocab",
+            })
+            self.assertEqual(p_vocab.sentence, "")
+            win.apply_capture_payload(p_vocab, auto_lookup=False)
+            self.assertEqual(win.get_card_type(), CardType.VOCAB)
+            self.assertEqual(_get_text(win.sentence_view), "")
+        finally:
+            win.destroy()
 
 
 if __name__ == "__main__":

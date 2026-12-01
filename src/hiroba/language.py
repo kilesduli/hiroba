@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import html
 import re
-from dataclasses import dataclass, field
 from typing import Literal
 
+from hiroba.dictionaries.parsers import (
+    POSSection as EnglishPOSSection,
+    normalize_english_pos,
+    parse_term_entries,
+)
 from hiroba.english_pos import EnglishPOSTagger, get_english_pos_tagger
 from hiroba.models import SentenceToken, TermEntry, strip_bold_tags
 
@@ -66,203 +69,11 @@ _EN_IRREGULAR_LEMMAS: dict[str, str] = {
     "best": "good", "worse": "bad", "worst": "bad", "further": "far", "farther": "far",
 }
 
-_EN_POS_CANONICAL_MAP: dict[str, str] = {
-    "n": "noun",
-    "n.": "noun",
-    "noun": "noun",
-    "v": "verb",
-    "v.": "verb",
-    "vt": "verb",
-    "vt.": "verb",
-    "vi": "verb",
-    "vi.": "verb",
-    "verb": "verb",
-    "adj": "adjective",
-    "adj.": "adjective",
-    "adjective": "adjective",
-    "adv": "adverb",
-    "adv.": "adverb",
-    "adverb": "adverb",
-    "prep": "preposition",
-    "prep.": "preposition",
-    "preposition": "preposition",
-    "conj": "conjunction",
-    "conj.": "conjunction",
-    "conjunction": "conjunction",
-    "pron": "pronoun",
-    "pron.": "pronoun",
-    "pronoun": "pronoun",
-    "interj": "interjection",
-    "interj.": "interjection",
-    "interjection": "interjection",
-    "exclamation": "interjection",
-    "det": "determiner",
-    "det.": "determiner",
-    "determiner": "determiner",
-    "phrasal verb": "phrasal verb",
-    "idiom": "idiom",
-    "auxiliary verb": "auxiliary verb",
-    "modal verb": "modal verb",
-}
-
-_OALD_ENTRY_SPLIT_RE = re.compile(r'(?=<div\s+class="entry")', re.IGNORECASE)
-_OALD_POS_RE = re.compile(r'<span\s+class="pos"[^>]*>\s*([^<]+?)\s*</span>', re.IGNORECASE)
-_OALD_DEF_RE = re.compile(
-    r'<span\s+class="def"[^>]*>.*?</span>(?:\s*<deft[^>]*>.*?</deft>)?',
-    re.IGNORECASE | re.DOTALL,
-)
-_LDOCE_POS_SPLIT_RE = re.compile(r'(?=<span\s+class="lm5pp_POS")', re.IGNORECASE)
-_LDOCE_POS_HEAD_RE = re.compile(
-    r'<span\s+class="lm5pp_POS"[^>]*>(.*?)(?:</span>\s*</span>|</span>)',
-    re.IGNORECASE | re.DOTALL,
-)
-_LDOCE_PORTRAIT_RE = re.compile(r'<span\s+class="portrait"[^>]*>.*?</span>', re.IGNORECASE | re.DOTALL)
-_LDOCE_DEF_RE = re.compile(
-    r'<span\s+class="DEF\b[^"]*"[^>]*>.*?(?=<a\s+class="speaker|<span\s+class="(?:EXAMPLE|EXA|GRAM|COLLO|PROPFORM)|<div\s+class="(?:Subsense|Sense|newline)|$)',
-    re.IGNORECASE | re.DOTALL,
-)
-_GENERIC_POS_TAG_RE = re.compile(
-    r'<span\s+class="([^"]*\bpos\b[^"]*)"[^>]*>\s*([^<]+?)\s*</span>',
-    re.IGNORECASE,
-)
-_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
-
-
-@dataclass
-class EnglishPOSSection:
-    """One part-of-speech section extracted from English dictionary entries."""
-
-    pos: str
-    definitions: list[str] = field(default_factory=list)
-    dictionary: str = ""
-
-
-def normalize_english_pos(raw: str) -> str:
-    """Normalize a raw POS label (e.g. 'adj.', 'adjective') to a canonical English POS."""
-    cleaned = re.sub(r"\s+", " ", (raw or "").strip().lower()).strip("()[].,;:")
-    if not cleaned:
-        return ""
-    if cleaned in _EN_POS_CANONICAL_MAP:
-        return _EN_POS_CANONICAL_MAP[cleaned]
-    # Handle compound tags like "transitive verb" / "modal verb" / "adjective [only before noun]"
-    for kw in (
-        "phrasal verb",
-        "modal verb",
-        "auxiliary verb",
-        "adjective",
-        "adverb",
-        "preposition",
-        "conjunction",
-        "interjection",
-        "determiner",
-        "pronoun",
-        "noun",
-        "verb",
-        "idiom",
-    ):
-        if re.search(rf"\b{re.escape(kw)}\b", cleaned):
-            return kw
-    return ""
-
-
-def _clean_html_fragment_text(raw_html: str) -> str:
-    txt = _HTML_TAG_STRIP_RE.sub(" ", raw_html or "")
-    txt = html.unescape(txt)
-    txt = re.sub(r"\s+", " ", txt).strip()
-    return txt
-
 
 def extract_english_pos_sections(entries: list[TermEntry]) -> list[EnglishPOSSection]:
-    """Extract ALL parts of speech and their per-POS definitions from English dictionary entries.
-
-    Supports OALDPE MDX, LDOCE5++ MDX, Yomitan English dictionaries, and plain-text entries.
-    """
-    sections_by_pos: dict[str, EnglishPOSSection] = {}
-    order: list[str] = []
-
-    def _add_section(pos_raw: str, defs: list[str], dictionary: str) -> None:
-        pos = normalize_english_pos(pos_raw)
-        if not pos:
-            return
-        if pos not in sections_by_pos:
-            sections_by_pos[pos] = EnglishPOSSection(pos=pos, definitions=[], dictionary=dictionary)
-            order.append(pos)
-        sec = sections_by_pos[pos]
-        for d in defs:
-            d_clean = re.sub(r"\s+", " ", (d or "").strip())
-            if not d_clean:
-                continue
-            if d_clean not in sec.definitions and len(sec.definitions) < 4:
-                sec.definitions.append(d_clean)
-
-    for entry in entries[:6]:
-        g_html = entry.glossary_html or ""
-        dict_name = entry.dictionary or ""
-        found_structured_html = False
-
-        # 1) OALDPE MDX structure: multiple <div class="entry"> sections each with <span class="pos">
-        if '<div class="entry"' in g_html:
-            parts = _OALD_ENTRY_SPLIT_RE.split(g_html)
-            for chunk in parts[1:]:
-                pm = _OALD_POS_RE.search(chunk)
-                if not pm:
-                    continue
-                found_structured_html = True
-                raw_defs = _OALD_DEF_RE.findall(chunk)
-                defs = [_clean_html_fragment_text(d) for d in raw_defs[:4]]
-                _add_section(pm.group(1), defs, dict_name)
-
-        # 2) LDOCE5++ MDX structure: <span class="lm5pp_POS"> sections with <span class="DEF ...">
-        if not found_structured_html and "lm5pp_POS" in g_html:
-            parts = _LDOCE_POS_SPLIT_RE.split(g_html)
-            for chunk in parts[1:]:
-                pm = _LDOCE_POS_HEAD_RE.search(chunk)
-                if not pm:
-                    continue
-                pos_html = _LDOCE_PORTRAIT_RE.sub("", pm.group(1))
-                pos_txt = _clean_html_fragment_text(pos_html)
-                if not normalize_english_pos(pos_txt):
-                    continue
-                found_structured_html = True
-                raw_defs = _LDOCE_DEF_RE.findall(chunk)
-                defs = [_clean_html_fragment_text(d) for d in raw_defs[:4]]
-                _add_section(pos_txt, defs, dict_name)
-
-        # 3) Generic HTML <span class="pos"> (skip Word Family "newfamily" badges!)
-        if not found_structured_html and g_html:
-            for m in _GENERIC_POS_TAG_RE.finditer(g_html):
-                cls_attr = m.group(1).lower()
-                if "newfamily" in cls_attr or "wordfam" in cls_attr:
-                    continue
-                _add_section(m.group(2), [], dict_name)
-
-        # 4) Definition tags (Yomitan format)
-        for tag in entry.definition_tags:
-            pos = normalize_english_pos(tag)
-            if pos:
-                _add_section(pos, [], dict_name)
-
-        # 5) Plain-text glossary_text fallback (scan ALL lines, not just [:5])
-        if not found_structured_html:
-            for line in entry.glossary_text:
-                s = (line or "").strip()
-                if not s or len(s) > 95:
-                    continue
-                sl = s.lower()
-                if sl.startswith(("word family", "related topics:")):
-                    continue
-                if sl in _EN_POS_CANONICAL_MAP:
-                    _add_section(sl, [], dict_name)
-                elif any(
-                    re.search(rf"\b{kw}\b", sl)
-                    for kw in ("phrasal verb", "noun", "verb", "adjective", "adverb", "preposition", "conjunction")
-                ) and ("/" in s or "[" in s or "●" in s):
-                    for kw in ("phrasal verb", "adjective", "adverb", "preposition", "conjunction", "noun", "verb"):
-                        if re.search(rf"\b{kw}\b", sl):
-                            _add_section(kw, [], dict_name)
-                            break
-
-    return [sections_by_pos[p] for p in order]
+    """Extract ALL parts of speech and their per-POS definitions via the pluggable parser registry."""
+    sections, _audio_refs, _phonetic = parse_term_entries(entries)
+    return sections
 
 
 def infer_english_pos_in_sentence(
@@ -352,19 +163,35 @@ def extract_english_pos_from_entries(
     sentence: str = "",
     use_external_tagger: bool = True,
     tagger: EnglishPOSTagger | None = None,
+    prefer_matched_only: bool = True,
 ) -> str:
-    """Extract ALL parts of speech from English entries, ranking sentence-matched POS first."""
+    """Extract English POS from entries.
+
+    - With ``sentence`` context and a confident contextual match (when ``prefer_matched_only=True``):
+      returns ONLY the matched POS (e.g. ``'adjective'``) for clean Anki card fields.
+    - Without ``sentence`` (single-word lookup) or when no single POS matches:
+      returns all extracted POS joined by ``' · '`` (e.g. ``'verb · adjective'``).
+    """
     sections = extract_english_pos_sections(entries)
     if not sections:
         return ""
-    ranked = rank_english_pos_sections(
-        sections,
-        word=word or (entries[0].expression if entries else ""),
-        sentence=sentence,
-        use_external_tagger=use_external_tagger,
-        tagger=tagger,
-    )
-    return format_english_pos_display(ranked)
+    target_word = word or (entries[0].expression if entries else "")
+    if (sentence or "").strip() and len(sections) > 1:
+        matched = infer_english_pos_in_sentence(
+            target_word,
+            sentence,
+            [s.pos for s in sections],
+            use_external_tagger=use_external_tagger,
+            tagger=tagger,
+        )
+        if matched:
+            if prefer_matched_only:
+                return matched
+            ranked = [s for s in sections if s.pos == matched] + [
+                s for s in sections if s.pos != matched
+            ]
+            return format_english_pos_display(ranked)
+    return format_english_pos_display(sections)
 
 
 def detect_language(text: str, default: LanguageCode = "ja") -> LanguageCode:

@@ -452,12 +452,14 @@ class HirobaApplication(Adw.Application):
                 logger.warning("Quick-add lookup failed for %s: %s", expr, exc)
 
         furigana = "" if lang == "en" else safe_build_furigana(expr, reading)
+        req_ct = (payload.card_type or "").strip().lower()
         try:
-            card_type = (
-                CardType.SENTENCE
-                if payload.is_sentence
-                else CardType(self.config.default_card_type)
-            )
+            if req_ct:
+                card_type = CardType(req_ct)
+            elif payload.is_sentence:
+                card_type = CardType.SENTENCE
+            else:
+                card_type = CardType(self.config.default_card_type)
         except ValueError:
             card_type = CardType.VOCAB
 

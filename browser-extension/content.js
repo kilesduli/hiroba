@@ -876,7 +876,7 @@
     body.className = "lm-body";
     const loading = document.createElement("div");
     loading.className = "lm-status-msg";
-    loading.textContent = "正在查询 Yomitan 词典…";
+    loading.textContent = "正在查询本地词典…";
     body.appendChild(loading);
     popupEl.appendChild(body);
 
@@ -1031,22 +1031,40 @@
             db.textContent = entry.dictionary;
             meta.appendChild(db);
           }
-          const tags = Array.isArray(entry.definition_tags) ? entry.definition_tags : [];
-          for (const t of tags.slice(0, 3)) {
-            const tb = document.createElement("span");
-            tb.className = "lm-pos-badge";
-            tb.textContent = t;
-            meta.appendChild(tb);
+          if (entry.pos && typeof entry.pos === "string") {
+            const pb = document.createElement("span");
+            pb.className = "lm-pos-badge";
+            pb.textContent = entry.pos;
+            meta.appendChild(pb);
+          } else {
+            const tags = Array.isArray(entry.definition_tags) ? entry.definition_tags : [];
+            for (const t of tags.slice(0, 3)) {
+              if (String(t).toUpperCase() === "MDX") continue;
+              const tb = document.createElement("span");
+              tb.className = "lm-pos-badge";
+              tb.textContent = t;
+              meta.appendChild(tb);
+            }
           }
           item.appendChild(meta);
 
           const glossList = document.createElement("ol");
           glossList.className = "lm-gloss-list";
-          const rawTexts = Array.isArray(entry.glossary_text) ? entry.glossary_text : [];
-          const texts =
-            typeof Scanner.filterCleanGlossaryLines === "function"
-              ? Scanner.filterCleanGlossaryLines(rawTexts, entry.expression || summary.expression)
-              : rawTexts;
+          let texts = [];
+          if (Array.isArray(entry.clean_lines) && entry.clean_lines.length > 0) {
+            texts = entry.clean_lines;
+          } else if (typeof entry.summary === "string" && entry.summary.trim()) {
+            texts = entry.summary
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+          } else {
+            const rawTexts = Array.isArray(entry.glossary_text) ? entry.glossary_text : [];
+            texts =
+              typeof Scanner.filterCleanGlossaryLines === "function"
+                ? Scanner.filterCleanGlossaryLines(rawTexts, entry.expression || summary.expression)
+                : rawTexts;
+          }
           for (const g of texts.slice(0, 4)) {
             const li = document.createElement("li");
             li.textContent = g;
@@ -1099,43 +1117,73 @@
       popupEl.appendChild(sentBox);
     }
 
-    // Action Footer
+    // Action Footer: 3 quick modes when sentence context exists (词+句 / 点击 / 仅词) + 整句
     const footer = document.createElement("div");
     footer.className = "lm-footer";
+    const resolvedExpr = summary.expression || queryText;
+    const resolvedSent = (sentence || "").trim();
+    const hasContextSentence = Boolean(resolvedSent && resolvedSent !== resolvedExpr);
 
-    const sendWordBtn = document.createElement("button");
-    sendWordBtn.className = "lm-btn lm-btn-primary";
-    sendWordBtn.textContent = "发送到 Hiroba 制卡";
-    sendWordBtn.addEventListener("click", () => {
-      const payload = Scanner.buildCapturePayload({
-        expression: summary.expression || queryText,
-        sentence: sentence || summary.expression || queryText,
-        reading: summary.reading || "",
-        definition: summary.definition || "",
-        url: window.location.href,
-        title: document.title || "",
-        isSentence: false,
+    const makeFooterBtn = (label, title, cls, payloadOpts) => {
+      const btn = document.createElement("button");
+      btn.className = `lm-btn ${cls}`;
+      btn.textContent = label;
+      btn.title = title;
+      btn.addEventListener("click", () => {
+        const payload = Scanner.buildCapturePayload({
+          expression: resolvedExpr,
+          sentence: resolvedSent,
+          reading: summary.reading || "",
+          definition: summary.definition || "",
+          url: window.location.href,
+          title: document.title || "",
+          ...payloadOpts,
+        });
+        sendCaptureToBridge(payload, btn);
       });
-      sendCaptureToBridge(payload, sendWordBtn);
-    });
-    footer.appendChild(sendWordBtn);
+      return btn;
+    };
 
-    const sendSentBtn = document.createElement("button");
-    sendSentBtn.className = "lm-btn lm-btn-secondary";
-    sendSentBtn.textContent = "整句制卡";
-    sendSentBtn.addEventListener("click", () => {
-      const payload = Scanner.buildCapturePayload({
-        expression: sentence || summary.expression || queryText,
-        sentence: sentence || summary.expression || queryText,
+    if (hasContextSentence) {
+      footer.appendChild(
+        makeFooterBtn("词+句", "以「词+句」卡型发送到 Hiroba（附带原句并自动标粗）", "lm-btn-primary", {
+          cardType: "word_and_sentence",
+          isSentence: false,
+        })
+      );
+      footer.appendChild(
+        makeFooterBtn("点击", "以「点击」卡型发送到 Hiroba（点击词条显示原句）", "lm-btn-secondary", {
+          cardType: "click",
+          isSentence: false,
+        })
+      );
+      footer.appendChild(
+        makeFooterBtn("仅词", "仅发送单词到 Hiroba（词汇卡，不附带例句）", "lm-btn-secondary", {
+          cardType: "vocab",
+          sentence: "",
+          isSentence: false,
+        })
+      );
+    } else {
+      footer.appendChild(
+        makeFooterBtn("发送到 Hiroba", "以词汇卡发送到 Hiroba", "lm-btn-primary", {
+          cardType: "vocab",
+          sentence: "",
+          isSentence: false,
+        })
+      );
+    }
+
+    footer.appendChild(
+      makeFooterBtn("整句", "仅将整句作为句子卡发送到 Hiroba", "lm-btn-secondary", {
+        expression: resolvedSent || resolvedExpr,
+        sentence: resolvedSent || resolvedExpr,
         reading: "",
         definition: "",
-        url: window.location.href,
-        title: document.title || "",
+        cardType: "sentence",
         isSentence: true,
-      });
-      sendCaptureToBridge(payload, sendSentBtn);
-    });
-    footer.appendChild(sendSentBtn);
+      })
+    );
 
     popupEl.appendChild(footer);
     popupEl.classList.add("lm-visible");
@@ -1150,6 +1198,7 @@
       text: queryText,
       offset: 0,
       mode,
+      sentence: sentence || "",
     });
     if (seq !== activeLookupSeq) return;
     renderLookupPopup(response, queryText, sentence, anchorX, anchorY);
@@ -1236,28 +1285,51 @@
     ensureShadowUI();
     pillEl.textContent = "";
 
-    const captureBtn = document.createElement("button");
-    captureBtn.className = "lm-pill-btn lm-pill-btn-primary";
-    captureBtn.textContent = "+ Hiroba 制卡";
-    captureBtn.title = "直接发送到 Hiroba (Alt+L)";
-    captureBtn.addEventListener("mousedown", (e) => e.preventDefault());
-    captureBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const payload = Scanner.buildCapturePayload({
-        expression: ctx.expression,
-        sentence: ctx.sentence,
-        url: ctx.url,
-        title: ctx.title,
-        isSentence: false,
+    const hasContextSentence = Boolean(
+      ctx.sentence && ctx.expression && ctx.sentence.trim() !== ctx.expression.trim()
+    );
+
+    const makePillSendBtn = (label, title, cls, cardType) => {
+      const btn = document.createElement("button");
+      btn.className = `lm-pill-btn ${cls}`;
+      btn.textContent = label;
+      btn.title = title;
+      btn.addEventListener("mousedown", (e) => e.preventDefault());
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const payload = Scanner.buildCapturePayload({
+          expression: ctx.expression,
+          sentence: cardType === "vocab" ? "" : ctx.sentence,
+          url: ctx.url,
+          title: ctx.title,
+          isSentence: cardType === "sentence",
+          cardType,
+        });
+        sendCaptureToBridge(payload, btn);
       });
-      sendCaptureToBridge(payload, captureBtn);
-    });
-    pillEl.appendChild(captureBtn);
+      return btn;
+    };
+
+    if (hasContextSentence) {
+      pillEl.appendChild(
+        makePillSendBtn("词+句", "以「词+句」卡型发送到 Hiroba (Alt+L)", "lm-pill-btn-primary", "word_and_sentence")
+      );
+      pillEl.appendChild(
+        makePillSendBtn("点击", "以「点击」卡型发送到 Hiroba", "lm-pill-btn-lookup", "click")
+      );
+      pillEl.appendChild(
+        makePillSendBtn("仅词", "仅发送单词（不附带例句）", "lm-pill-btn-lookup", "vocab")
+      );
+    } else {
+      pillEl.appendChild(
+        makePillSendBtn("+ 制卡", "直接发送到 Hiroba (Alt+L)", "lm-pill-btn-primary", "vocab")
+      );
+    }
 
     const lookupBtn = document.createElement("button");
     lookupBtn.className = "lm-pill-btn lm-pill-btn-lookup";
     lookupBtn.textContent = "查词";
-    lookupBtn.title = "使用 Yomitan 查询选中文本";
+    lookupBtn.title = "使用本地词典查询选中文本";
     lookupBtn.addEventListener("mousedown", (e) => e.preventDefault());
     lookupBtn.addEventListener("click", (e) => {
       e.stopPropagation();

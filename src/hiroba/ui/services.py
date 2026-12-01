@@ -187,54 +187,37 @@ def summarize_entry_text(
     sentence: str = "",
     use_external_tagger: bool = True,
 ) -> str:
-    """Build a readable plain-text definition summary for MainDefinition.
+    """Build a readable plain-text definition summary via the unified dictionary parser registry.
 
-    For English entries with structured multi-POS HTML (OALDPE / LDOCE5++),
-    extracts per-POS definitions and ranks the POS matching ``sentence`` first.
+    For English entries with structured multi-POS sections (OALDPE / LDOCE5++ / custom parsers),
+    ranks the POS matching ``sentence`` first and formats cleanly.
     """
+    from hiroba.dictionaries.parsers import parse_term_entry
     from hiroba.language import (
         detect_language,
-        extract_english_pos_sections,
         format_english_sections_summary,
         rank_english_pos_sections,
     )
 
-    if detect_language(entry.expression) == "en" and entry.glossary_html:
-        sections = extract_english_pos_sections([entry])
-        if sections and any(s.definitions for s in sections):
-            ranked = rank_english_pos_sections(
-                sections,
-                word=entry.expression,
-                sentence=sentence,
-                use_external_tagger=use_external_tagger,
-            )
-            per_pos = 1 if len(ranked) > 1 else max_items
-            summary = format_english_sections_summary(ranked, max_defs_per_pos=per_pos)
-            if summary:
-                return summary
+    is_en = detect_language(entry.expression) == "en"
+    parsed = parse_term_entry(entry)
 
-    parts = [g.strip() for g in entry.glossary_text if g and g.strip()]
+    if is_en and parsed.sections and any(s.definitions for s in parsed.sections):
+        ranked = rank_english_pos_sections(
+            parsed.sections,
+            word=entry.expression,
+            sentence=sentence,
+            use_external_tagger=use_external_tagger,
+        )
+        per_pos = 1 if len(ranked) > 1 else max_items
+        summary = format_english_sections_summary(ranked, max_defs_per_pos=per_pos)
+        if summary:
+            return summary
+
+    parts = parsed.clean_lines if (is_en and parsed.clean_lines) else [
+        g.strip() for g in entry.glossary_text if g and g.strip()
+    ]
     if parts:
-        # For English MDX dictionaries (OALDPE / LDOCE5++), skip redundant header/IPA/Word-family lines
-        if detect_language(entry.expression) == "en" and len(parts) > 3:
-            expr_low = entry.expression.strip().lower()
-            filtered: list[str] = []
-            for p in parts:
-                pl = p.lower()
-                if pl == expr_low:
-                    continue
-                if pl in ("noun", "verb", "adjective", "adverb", "preposition", "conjunction", "pronoun", "interjection"):
-                    continue
-                if p.startswith("/") and p.endswith("/") and len(p) <= 48:
-                    continue
-                if pl.startswith(("word family", "related topics:", "opal ", "oxford ")) or p.isdigit():
-                    continue
-                filtered.append(p)
-                if len(filtered) >= max_items:
-                    break
-            if filtered:
-                return "\n".join(filtered)
-
         selected = parts[:max_items]
         use_newlines = len(selected) > 1 and any(
             ("\n" in p)

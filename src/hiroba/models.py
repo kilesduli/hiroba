@@ -338,3 +338,4 @@ class CapturePayload:
     url: str = ""
     title: str = ""
     is_sentence: bool = False
+    card_type: str = ""  # "" | "vocab" | "word_and_sentence" | "click" | "sentence" | "audio"

@@ -151,13 +151,14 @@ async function callHealth(overrideUrl) {
   };
 }
 
-async function callLookup(text, offset, mode) {
+async function callLookup(text, offset, mode, sentence) {
   const settings = await loadSettings();
   const baseUrl = normalizeBridgeUrl(settings.bridgeUrl);
   const payload = {
     text: typeof text === "string" ? text : "",
     offset: typeof offset === "number" && Number.isFinite(offset) ? offset : 0,
     mode: mode === "prefix" ? "prefix" : "exact",
+    sentence: typeof sentence === "string" ? sentence : "",
   };
   let res = await fetchWithTimeout(
     `${baseUrl}/api/lookup`,
@@ -171,7 +172,8 @@ async function callLookup(text, offset, mode) {
   // Fallback to GET /api/lookup?text=... if server only accepts GET
   if (!res.ok && res.status === 405) {
     const q = encodeURIComponent(payload.text.slice(payload.offset));
-    res = await fetchWithTimeout(`${baseUrl}/api/lookup?text=${q}`, { method: "GET" }, 4500);
+    const s = payload.sentence ? `&sentence=${encodeURIComponent(payload.sentence)}` : "";
+    res = await fetchWithTimeout(`${baseUrl}/api/lookup?text=${q}${s}`, { method: "GET" }, 4500);
   }
   return res;
 }
@@ -188,6 +190,7 @@ async function callCapture(payload, endpoint) {
     url: typeof payload.url === "string" ? payload.url : "",
     title: typeof payload.title === "string" ? payload.title : "",
     is_sentence: Boolean(payload.is_sentence),
+    card_type: typeof payload.card_type === "string" ? payload.card_type : "",
   };
   return fetchWithTimeout(
     `${baseUrl}${path}`,
@@ -321,7 +324,7 @@ if (EXT && EXT.runtime && EXT.runtime.onMessage) {
         case "LAPIS_HEALTH":
           return callHealth(message.bridgeUrl);
         case "LAPIS_LOOKUP":
-          return callLookup(message.text, message.offset, message.mode);
+          return callLookup(message.text, message.offset, message.mode, message.sentence);
         case "LAPIS_CAPTURE":
           return callCapture(message.payload || {}, "capture");
         case "LAPIS_QUICK_ADD":

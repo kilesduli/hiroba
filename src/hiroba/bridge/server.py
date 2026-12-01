@@ -25,8 +25,14 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
 def _payload_from_dict(data: dict[str, Any]) -> CapturePayload:
     is_sentence = bool(data.get("is_sentence", False))
+    card_type = str(data.get("card_type", "") or "").strip().lower()
     expression = str(data.get("expression", "") or "").strip()
     sentence = str(data.get("sentence", "") or "").strip()
+    if card_type == "vocab":
+        sentence = ""
+        is_sentence = False
+    elif card_type == "sentence":
+        is_sentence = True
     if not expression and is_sentence and sentence:
         expression = sentence
 
@@ -38,7 +44,45 @@ def _payload_from_dict(data: dict[str, Any]) -> CapturePayload:
         url=str(data.get("url", "") or "").strip(),
         title=str(data.get("title", "") or "").strip(),
         is_sentence=is_sentence,
+        card_type=card_type,
     )
+
+
+def _enrich_lookup_payload(
+    result: LookupResult,
+    payload: dict[str, Any],
+    *,
+    sentence: str = "",
+) -> dict[str, Any]:
+    """Attach unified parser summaries & contextual POS so browser matches Hiroba 1:1."""
+    from hiroba.language import detect_language, extract_english_pos_from_entries
+    from hiroba.ui.services import summarize_compound_result, summarize_entry_text
+
+    sent = (sentence or "").strip()
+    exact_dicts = payload.get("exact_entries")
+    if isinstance(exact_dicts, list) and result.exact_entries:
+        for entry, item in zip(result.exact_entries, exact_dicts):
+            summary = summarize_entry_text(entry, sentence=sent)
+            item["summary"] = summary
+            item["clean_lines"] = [ln for ln in summary.splitlines() if ln.strip()]
+            if detect_language(entry.expression) == "en":
+                item["pos"] = extract_english_pos_from_entries(
+                    [entry],
+                    word=entry.expression,
+                    sentence=sent,
+                )
+            else:
+                item["pos"] = ""
+
+    if result.exact_entries and not result.is_compound_fallback:
+        payload["summary_definition"] = summarize_entry_text(
+            result.exact_entries[0], sentence=sent
+        )
+    elif result.components:
+        payload["summary_definition"] = summarize_compound_result(result)
+    else:
+        payload["summary_definition"] = ""
+    return payload
 
 
 class BridgeServer:
@@ -143,7 +187,13 @@ class BridgeServer:
                     return None
                 return parsed
 
-            def _handle_lookup(self, text: str, offset: int = 0, mode: str = "exact") -> None:
+            def _handle_lookup(
+                self,
+                text: str,
+                offset: int = 0,
+                mode: str = "exact",
+                sentence: str = "",
+            ) -> None:
                 if not text:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -167,6 +217,8 @@ class BridgeServer:
                         assert bridge.lookup_fn is not None
                         result = bridge.lookup_fn(query)
                     payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+                    if isinstance(result, LookupResult):
+                        payload = _enrich_lookup_payload(result, payload, sentence=sentence)
                     self._send_json(HTTPStatus.OK, payload)
                 except Exception as exc:
                     logger.exception("Bridge /api/lookup error")
@@ -195,13 +247,14 @@ class BridgeServer:
                 if path == "/api/lookup":
                     qs = parse_qs(parsed.query)
                     text = (qs.get("text") or [""])[0]
+                    sentence = (qs.get("sentence") or [""])[0]
                     offset_raw = (qs.get("offset") or ["0"])[0]
                     mode = str((qs.get("mode") or ["exact"])[0] or "exact").lower()
                     try:
                         offset = max(0, int(offset_raw))
                     except ValueError:
                         offset = 0
-                    self._handle_lookup(text, offset=offset, mode=mode)
+                    self._handle_lookup(text, offset=offset, mode=mode, sentence=sentence)
                     return
 
                 self._send_json(
@@ -218,12 +271,13 @@ class BridgeServer:
                     if data is None:
                         return
                     text = str(data.get("text", "") or "")
+                    sentence = str(data.get("sentence", "") or "")
                     mode = str(data.get("mode", "exact") or "exact").lower()
                     try:
                         offset = max(0, int(data.get("offset", 0) or 0))
                     except (TypeError, ValueError):
                         offset = 0
-                    self._handle_lookup(text, offset=offset, mode=mode)
+                    self._handle_lookup(text, offset=offset, mode=mode, sentence=sentence)
                     return
 
                 if path == "/api/capture":

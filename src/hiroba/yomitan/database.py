@@ -77,6 +77,7 @@ class DictionaryDatabase:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._mdx_readers: dict[int, Any] = {}
+        self._mdd_readers: dict[str, list[Any]] = {}
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -183,6 +184,13 @@ class DictionaryDatabase:
                 except Exception:
                     pass
             self._mdx_readers.clear()
+            for mdd_list in self._mdd_readers.values():
+                for mdd in mdd_list:
+                    try:
+                        mdd.close()
+                    except Exception:
+                        pass
+            self._mdd_readers.clear()
             self._conn.close()
 
     def _row_to_dict_info(self, row: sqlite3.Row) -> DictionaryInfo:
@@ -414,8 +422,71 @@ class DictionaryDatabase:
         return sources
 
     def preload_mdx_readers(self) -> int:
-        """Eagerly load keyword indexes for all enabled MDX dictionaries (safe for background thread)."""
+        """Eagerly load compact key-block headers for all enabled MDX dictionaries."""
         return len(self._get_enabled_mdx_sources())
+
+    def _get_mdd_readers_for_mdx(self, mdx_path: Path) -> list[Any]:
+        """Lazily open sibling ``.mdd`` readers for an MDX dictionary (low-RAM on-demand bisect)."""
+        from hiroba.mdx.reader import MDDReader, find_sibling_mdd_files
+
+        key = str(mdx_path.resolve())
+        with self._lock:
+            cached = self._mdd_readers.get(key)
+        if cached is not None:
+            return cached
+
+        readers: list[Any] = []
+        for mdd_path in find_sibling_mdd_files(mdx_path):
+            try:
+                readers.append(MDDReader(mdd_path))
+            except Exception:
+                continue
+        with self._lock:
+            return self._mdd_readers.setdefault(key, readers)
+
+    def extract_mdx_resource(
+        self,
+        uri: str,
+        dictionary_title: str = "",
+    ) -> tuple[bytes, str] | None:
+        """Extract binary resource bytes (e.g. MP3 audio) from sibling ``.mdd`` files.
+
+        Returns ``(raw_bytes, extension)`` (e.g. ``(b'...', '.mp3')``) or ``None``.
+        """
+        raw_uri = (uri or "").strip()
+        if not raw_uri:
+            return None
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT title, source_path
+                FROM dictionaries
+                WHERE enabled = 1 AND source_type = 'mdx' AND source_path != ''
+                ORDER BY priority ASC, id ASC
+                """
+            ).fetchall()
+
+        # Prioritize the exact dictionary that advertised this sound:// URI
+        ordered_paths: list[Path] = []
+        fallback_paths: list[Path] = []
+        for row in rows:
+            p = Path(str(row["source_path"]))
+            if not p.is_file():
+                continue
+            if dictionary_title and str(row["title"]) == dictionary_title:
+                ordered_paths.append(p)
+            else:
+                fallback_paths.append(p)
+        ordered_paths.extend(fallback_paths)
+
+        ext = Path(raw_uri.split("#", 1)[0].split("?", 1)[0]).suffix.lower() or ".mp3"
+        for mdx_path in ordered_paths:
+            for mdd in self._get_mdd_readers_for_mdx(mdx_path):
+                data = mdd.lookup_resource(raw_uri)
+                if data:
+                    return data, ext
+        return None
 
     @staticmethod
     def _mdx_hit_to_row(

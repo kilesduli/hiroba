@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import OrderedDict
 from typing import Any, Callable
 
 from hiroba.models import SentenceToken, strip_bold_tags
@@ -433,6 +434,7 @@ class EnglishPOSTagger:
         self._detail: str = ""
         self._nltk_tagger_fn = nltk_tagger_fn
         self._spacy_nlp = spacy_nlp
+        self._infer_cache: OrderedDict[tuple[str, str, tuple[str, ...], bool], tuple[str | None, str]] = OrderedDict()
         self._detect_backend(backend_override=backend_override)
 
     @property
@@ -573,10 +575,22 @@ class EnglishPOSTagger:
         if len(candidate_poses) <= 1 or not (sentence or "").strip():
             return (candidate_poses[0] if candidate_poses else None), "single"
 
+        cache_key = (
+            (word or "").strip().lower(),
+            (sentence or "").strip(),
+            tuple(candidate_poses),
+            bool(use_external),
+        )
+        cached = self._infer_cache.get(cache_key)
+        if cached is not None:
+            self._infer_cache.move_to_end(cache_key)
+            return cached
+
         idx = _find_target_token_index(tokens, word, sentence)
         if idx is None:
             return None, "none"
 
+        result: tuple[str | None, str] | None = None
         # Stage 1: External statistical/neural tagger (spaCy / NLTK)
         if use_external and self.has_external_backend:
             tagged_poses = self.tag_tokens(tokens)
@@ -593,19 +607,25 @@ class EnglishPOSTagger:
                         predicted,
                         candidate_poses,
                     )
-                    return predicted, self._backend
+                    result = (predicted, self._backend)
 
         # Stage 2: Pure dictionary-free builtin syntactic + morphological rules
-        rule_pos = infer_pos_builtin_rules(tokens, idx, word, candidate_poses)
-        if rule_pos:
-            logger.debug(
-                "[英文词性:builtin] %r in %r -> %s (候选=%s)",
-                word,
-                sentence[:80],
-                rule_pos,
-                candidate_poses,
-            )
-        return rule_pos, "builtin"
+        if result is None:
+            rule_pos = infer_pos_builtin_rules(tokens, idx, word, candidate_poses)
+            if rule_pos:
+                logger.debug(
+                    "[英文词性:builtin] %r in %r -> %s (候选=%s)",
+                    word,
+                    sentence[:80],
+                    rule_pos,
+                    candidate_poses,
+                )
+            result = (rule_pos, "builtin")
+
+        self._infer_cache[cache_key] = result
+        if len(self._infer_cache) > 128:
+            self._infer_cache.popitem(last=False)
+        return result
 
 
 _DEFAULT_TAGGER: EnglishPOSTagger | None = None
