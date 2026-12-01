@@ -53,6 +53,7 @@ class AppConfig:
     llm_temperature: float = 0.2
     llm_timeout: int = 45
     llm_auto_pitch_after_add: bool = True
+    llm_auto_translate_sentence_after_add: bool = True
 
     # OCR
     ocr_backend: str = "auto"  # legacy override; "auto" uses ocr_backend_order + ocr_enabled_backends

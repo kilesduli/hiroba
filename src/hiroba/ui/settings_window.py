@@ -348,6 +348,15 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.llm_auto_pitch_row.set_active(bool(self.config.llm_auto_pitch_after_add))
         auto_group.add(self.llm_auto_pitch_row)
 
+        self.llm_auto_translate_sentence_row = Adw.SwitchRow(
+            title="整句未选词制卡后自动用 AI 添加翻译",
+            subtitle="以整句模式发送到 Anki 且未勾选任何词、当前无翻译时，后台调用 LLM 翻译并回写卡片",
+        )
+        self.llm_auto_translate_sentence_row.set_active(
+            bool(self.config.llm_auto_translate_sentence_after_add)
+        )
+        auto_group.add(self.llm_auto_translate_sentence_row)
+
         self.backfill_pitch_row = Adw.ActionRow(
             title="批量为 Hiroba 卡片补充声调",
             subtitle="扫描 Anki 中所有带 hiroba 标签且无声调的日语单词卡并回写声调",
@@ -1635,6 +1644,9 @@ class SettingsWindow(Adw.PreferencesWindow):
         if 0 <= lang_idx < len(self._target_langs):
             self.config.llm_target_lang = self._target_langs[lang_idx]
         self.config.llm_auto_pitch_after_add = bool(self.llm_auto_pitch_row.get_active())
+        self.config.llm_auto_translate_sentence_after_add = bool(
+            self.llm_auto_translate_sentence_row.get_active()
+        )
 
         # OCR (drag-order + enable switches)
         self.config.ocr_backend = "auto"

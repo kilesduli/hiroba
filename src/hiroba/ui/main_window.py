@@ -2774,6 +2774,8 @@ class MainWindow(Adw.ApplicationWindow):
         draft = self.build_note_draft()
         if not draft.expression and draft.sentence and draft.card_type == CardType.SENTENCE:
             draft.expression = strip_bold_tags(draft.sentence)
+        if not draft.sentence and draft.expression and draft.card_type == CardType.SENTENCE:
+            draft.sentence = draft.expression
         if not draft.expression:
             self.show_toast("请先填写单词或句子")
             self.focus_expression()
@@ -2818,6 +2820,7 @@ class MainWindow(Adw.ApplicationWindow):
             else:
                 self.clear_fields()
             self._maybe_post_add_llm_pitch(note_id, draft)
+            self._maybe_post_add_llm_sentence_translation(note_id, draft)
 
         def _err(exc: Exception) -> None:
             self.add_btn.set_sensitive(True)
@@ -2913,6 +2916,85 @@ class MainWindow(Adw.ApplicationWindow):
 
         def _err(exc: Exception) -> None:
             logger.warning("[声调补充] 卡片 #%d (%s) 声调分析或回写失败: %s", note_id, expr, exc)
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _maybe_post_add_llm_sentence_translation(self, note_id: int, draft: LapisNoteDraft) -> None:
+        """Asynchronously translate a whole-sentence card (no target word selected) and patch Anki."""
+        if not getattr(self.config, "llm_auto_translate_sentence_after_add", False):
+            return
+        if draft.card_type != CardType.SENTENCE:
+            return
+
+        raw_sent = (draft.sentence or "").strip()
+        if not raw_sent:
+            return
+        # If the sentence has a bolded target word or a distinct expression was chosen, skip
+        if "<b>" in raw_sent.lower():
+            return
+        plain_sent = strip_bold_tags(raw_sent).strip()
+        expr_plain = strip_bold_tags(draft.expression or "").strip()
+        if expr_plain and expr_plain != plain_sent:
+            return
+
+        # Skip if translation / definition is already provided
+        if draft.language == "en":
+            if (draft.sentence_translation or "").strip() or (draft.main_definition or "").strip():
+                return
+        else:
+            if (draft.main_definition or "").strip():
+                return
+
+        llm = self.services.llm
+        anki = self.services.anki
+        if llm is None or anki is None:
+            return
+        if not hasattr(llm, "translate_sentence") or not hasattr(anki, "update_note_fields"):
+            return
+        if not self._is_llm_configured():
+            return
+
+        from hiroba.models import text_to_anki_html
+
+        def _work() -> tuple[str, str] | None:
+            translation = llm.translate_sentence(
+                plain_sent,
+                language=draft.language,
+            )
+            tr = (translation or "").strip()
+            if not tr:
+                return None
+
+            model_low = (draft.model_name or "").strip().lower()
+            if draft.language == "en" and model_low == "basic":
+                target_field = "Back"
+            elif draft.language == "en" and model_low != "lapis":
+                target_field = "SentenceTranslation"
+            else:
+                target_field = "MainDefinition"
+
+            anki.update_note_fields(
+                note_id,
+                {target_field: text_to_anki_html(tr)},
+                model_name=draft.model_name,
+            )
+            return target_field, tr
+
+        def _ok(res: tuple[str, str] | None) -> None:
+            if not res:
+                return
+            target_field, tr = res
+            logger.info(
+                "[整句翻译] 已为卡片 #%d 回写翻译: %s=%s",
+                note_id,
+                target_field,
+                tr,
+            )
+            preview = tr[:24] + ("…" if len(tr) > 24 else "")
+            self.show_toast(f"✓ 已为整句卡自动补充翻译: {preview}")
+
+        def _err(exc: Exception) -> None:
+            logger.warning("[整句翻译] 卡片 #%d 翻译或回写失败: %s", note_id, exc)
 
         self.services.run_async(_work, _ok, _err)
 

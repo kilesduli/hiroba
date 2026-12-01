@@ -523,6 +523,80 @@ class LLMClient:
         assert last_exc is not None
         raise last_exc
 
+    def translate_sentence(
+        self,
+        sentence: str,
+        *,
+        language: str | None = None,
+        target_lang: str | None = None,
+        sleep_fn: Any = None,
+    ) -> str:
+        """Translate a full Japanese or English sentence into ``target_lang``.
+
+        Automatically retries transient failures with hardcoded exponential backoff
+        (1s -> 2s -> 4s -> 8s -> 16s -> 32s).
+        """
+        plain = sentence.strip()
+        if not plain:
+            raise LLMError("Cannot translate an empty sentence.")
+
+        from hiroba.language import detect_language
+
+        eff_lang = language if language in ("ja", "en") else detect_language(plain)
+        tgt = (target_lang or self.config.llm_target_lang or "简体中文").strip()
+        src_name = "English" if eff_lang == "en" else "Japanese"
+
+        system_prompt = (
+            f"You are an accurate, natural {src_name}-to-{tgt} translator. "
+            f"Translate the user's {src_name} sentence into natural, faithful {tgt}. "
+            "Output ONLY the translation text with no quotes, no markdown fences, and no commentary."
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": plain},
+        ]
+        sleeper = sleep_fn if callable(sleep_fn) else time.sleep
+        thinking_setting = (
+            False
+            if _supports_thinking_toggle(self.config.llm_base_url, self.config.llm_model)
+            else None
+        )
+
+        last_exc: Exception | None = None
+        for attempt in range(len(_PITCH_RETRY_DELAYS) + 1):
+            try:
+                raw = self._chat_completion(
+                    messages=messages,
+                    temperature=0.2,
+                    thinking=thinking_setting,
+                )
+                cleaned = _THINK_TAG_RE.sub("", raw).strip()
+                fence_m = _CODE_FENCE_RE.search(cleaned)
+                if fence_m:
+                    cleaned = fence_m.group(1).strip()
+                if cleaned.startswith(('"', "「")) and cleaned.endswith(('"', "」")) and len(cleaned) >= 2:
+                    if not (plain.startswith(('"', "「")) and plain.endswith(('"', "」"))):
+                        cleaned = cleaned[1:-1].strip()
+                if not cleaned:
+                    raise LLMError("LLM API returned an empty translation.")
+                return cleaned
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_non_retryable_llm_error(exc) or attempt >= len(_PITCH_RETRY_DELAYS):
+                    raise
+                delay = _PITCH_RETRY_DELAYS[attempt]
+                logger.warning(
+                    "[整句翻译重试] %r 第 %d 次请求失败 (%s)，%.0fs 后重试 (最多 32s)",
+                    plain[:40],
+                    attempt + 1,
+                    exc,
+                    delay,
+                )
+                sleeper(delay)
+
+        assert last_exc is not None
+        raise last_exc
+
     def ocr_image(self, image_path: Path | str) -> str:
         """Extract Japanese or English text from an image using an OpenAI-compatible Vision model."""
         data_uri = _encode_image_to_data_uri(Path(image_path))

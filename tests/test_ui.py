@@ -875,6 +875,121 @@ class TestHirobaUI(unittest.TestCase):
         # 7) Destroying window cleans up the polling timer
         self.assertIsNone(win._anki_poll_timeout_id)
 
+    def test_post_add_llm_whole_sentence_translation_and_toggle(self) -> None:
+        from unittest.mock import patch
+
+        from hiroba.llm.client import LLMClient
+
+        # Part A: LLMClient.translate_sentence retries transient 503 and strips think/fences
+        cfg = AppConfig(
+            llm_base_url="https://api.deepseek.com",
+            llm_api_key="sk-test",
+            llm_model="deepseek-chat",
+            llm_target_lang="简体中文",
+        )
+        client = LLMClient(cfg)
+        sleeps: list[float] = []
+        responses = [
+            type("R", (), {"status_code": 503, "text": "Service Unavailable", "json": lambda self: {}})(),
+            type(
+                "R",
+                (),
+                {
+                    "status_code": 200,
+                    "text": "",
+                    "json": lambda self: {
+                        "choices": [{"message": {"content": "<think>hmm</think>「安妮喜欢假想的东西。」"}}]
+                    },
+                },
+            )(),
+        ]
+        with patch("hiroba.llm.client.requests.post", side_effect=responses):
+            tr = client.translate_sentence(
+                "Annie loved pretend thing.",
+                language="en",
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(tr, "安妮喜欢假想的东西。")
+        self.assertEqual(sleeps, [1.0])
+
+        # Part B: MainWindow post-add whole-sentence translation (JA Lapis + EN Hiroba English + skips + toggle)
+        updated_calls: list[tuple[int, dict[str, str], str | None]] = []
+        tr_calls: list[tuple[str, str | None]] = []
+
+        def fake_update(note_id: int, fields: dict[str, str], model_name: str | None = None) -> None:
+            updated_calls.append((note_id, dict(fields), model_name))
+
+        def fake_translate(sentence: str, *, language: str | None = None, **_kw) -> str:
+            tr_calls.append((sentence, language))
+            return "翻译结果：" + sentence
+
+        self.anki.update_note_fields = fake_update  # type: ignore[attr-defined]
+        self.llm.translate_sentence = fake_translate  # type: ignore[attr-defined]
+        self.config.llm_api_key = "sk-test"
+        self.config.llm_auto_translate_sentence_after_add = True
+        self.anki.duplicates = []
+
+        # 1) Japanese whole-sentence card (no word selected) -> patches MainDefinition on Lapis
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.SENTENCE)
+        _set_text(self.window.sentence_view, "今日はとても良い天気ですね。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(tr_calls), 1)
+        self.assertEqual(tr_calls[0], ("今日はとても良い天気ですね。", "ja"))
+        self.assertEqual(len(updated_calls), 1)
+        self.assertEqual(updated_calls[0][1], {"MainDefinition": "翻译结果：今日はとても良い天気ですね。"})
+        self.assertEqual(updated_calls[0][2], "Lapis")
+
+        # 2) English whole-sentence card (no word selected) -> patches SentenceTranslation on Hiroba English
+        self.window.clear_fields()
+        self.window.set_language_mode("en")
+        self.window.set_card_type(CardType.SENTENCE)
+        _set_text(self.window.sentence_view, "Annie loved pretend thing.")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(tr_calls), 2)
+        self.assertEqual(tr_calls[1], ("Annie loved pretend thing.", "en"))
+        self.assertEqual(len(updated_calls), 2)
+        self.assertEqual(
+            updated_calls[1][1],
+            {"SentenceTranslation": "翻译结果：Annie loved pretend thing."},
+        )
+        self.assertEqual(updated_calls[1][2], "Hiroba English")
+
+        # 3) Sentence card WITH a word selected (<b>bold</b> or distinct Expression) -> SKIPS auto-translate!
+        self.window.clear_fields()
+        self.window.set_language_mode("en")
+        self.window.set_card_type(CardType.SENTENCE)
+        self.window.expression_entry.set_text("pretend")
+        _set_text(self.window.sentence_view, "Annie loved <b>pretend</b> thing.")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(tr_calls), 2)
+
+        # 4) Whole-sentence card that ALREADY has a translation -> SKIPS auto-translate!
+        self.window.clear_fields()
+        self.window.set_language_mode("ja")
+        self.window.set_card_type(CardType.SENTENCE)
+        _set_text(self.window.sentence_view, "明日は雨です。")
+        _set_text(self.window.main_def_view, "明天会下雨。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(tr_calls), 2)
+
+        # 5) Toggle OFF in SettingsWindow -> persists & SKIPS auto-translate!
+        sw = SettingsWindow(services=self.services, transient_for=self.window)
+        try:
+            self.assertTrue(sw.llm_auto_translate_sentence_row.get_active())
+            sw.llm_auto_translate_sentence_row.set_active(False)
+            sw.apply_to_config()
+            self.assertFalse(self.config.llm_auto_translate_sentence_after_add)
+        finally:
+            sw.destroy()
+
+        self.window.clear_fields()
+        self.window.set_language_mode("ja")
+        self.window.set_card_type(CardType.SENTENCE)
+        _set_text(self.window.sentence_view, "明日は晴れです。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(tr_calls), 2)
+
     @staticmethod
     def _run_sync(fn, ok=None, err=None):
         try:
