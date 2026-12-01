@@ -76,6 +76,7 @@ class DictionaryDatabase:
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._mutation_version: int = 0
         self._mdx_readers: dict[int, Any] = {}
         self._mdd_readers: dict[str, list[Any]] = {}
         self._conn = sqlite3.connect(
@@ -225,6 +226,11 @@ class DictionaryDatabase:
             ).fetchall()
             return [self._row_to_dict_info(r) for r in rows]
 
+    @property
+    def mutation_version(self) -> int:
+        """Monotonic counter incremented whenever dictionaries are imported, toggled, reordered, or deleted."""
+        return self._mutation_version
+
     def set_enabled(self, dict_id: int, enabled: bool) -> None:
         with self._lock:
             self._conn.execute(
@@ -232,6 +238,7 @@ class DictionaryDatabase:
                 (1 if enabled else 0, dict_id),
             )
             self._conn.commit()
+            self._mutation_version += 1
 
     def set_priority(self, dict_id: int, priority: int) -> None:
         with self._lock:
@@ -240,6 +247,7 @@ class DictionaryDatabase:
                 (int(priority), dict_id),
             )
             self._conn.commit()
+            self._mutation_version += 1
 
     def delete_dictionary(self, dict_id: int) -> None:
         mdd_to_close: list[Any] = []
@@ -266,6 +274,7 @@ class DictionaryDatabase:
                 self._conn.execute("DELETE FROM term_meta WHERE dict_id = ?", (dict_id,))
                 self._conn.execute("DELETE FROM tags WHERE dict_id = ?", (dict_id,))
                 self._conn.execute("DELETE FROM dictionaries WHERE id = ?", (dict_id,))
+            self._mutation_version += 1
         for mdd in mdd_to_close:
             try:
                 mdd.close()
@@ -347,6 +356,7 @@ class DictionaryDatabase:
                     dict_id = int(cur.lastrowid)
 
                 self._mdx_readers[dict_id] = reader
+                self._mutation_version += 1
                 row_out = self._conn.execute(
                     """
                     SELECT id, title, revision, format_version, author, description,
@@ -821,6 +831,7 @@ class DictionaryDatabase:
                             """,
                             (term_count, meta_count, dict_id),
                         )
+                    self._mutation_version += 1
                     row_out = self._conn.execute(
                         """
                         SELECT id, title, revision, format_version, author, description,

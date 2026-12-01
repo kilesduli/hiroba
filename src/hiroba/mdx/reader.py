@@ -597,10 +597,12 @@ class _BaseMDictReader:
 
         self._is_mdd = is_mdd
         self._lock = threading.RLock()
+        self._fh: Any = None
         self._block_cache_size = max(4, block_cache_size)
         self._block_cache: OrderedDict[int, bytes] = OrderedDict()
         self._key_block_cache_size = max(4, key_block_cache_size)
         self._key_block_cache: OrderedDict[int, list[tuple[int, str]]] = OrderedDict()
+        self._key_block_index_cache: OrderedDict[int, dict[str, list[int]]] = OrderedDict()
 
         # Header & section layout
         self._version: float = 2.0
@@ -629,10 +631,22 @@ class _BaseMDictReader:
     def entry_count(self) -> int:
         return self.metadata.entry_count
 
+    def _ensure_fh(self) -> Any:
+        if self._fh is None or self._fh.closed:
+            self._fh = self.path.open("rb")
+        return self._fh
+
     def close(self) -> None:
         with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
             self._block_cache.clear()
             self._key_block_cache.clear()
+            self._key_block_index_cache.clear()
 
     # ------------------------------------------------------------------
     # Structure & Index Parsing
@@ -894,14 +908,30 @@ class _BaseMDictReader:
                 return cached
 
             file_off, comp_size, decomp_size, _f_low, _l_low = self._key_blocks[block_idx]
-            with self.path.open("rb") as f:
-                f.seek(file_off)
-                raw = f.read(comp_size)
+            fh = self._ensure_fh()
+            fh.seek(file_off)
+            raw = fh.read(comp_size)
             entries = self._split_key_block(_decompress_block(raw, decomp_size))
             self._key_block_cache[block_idx] = entries
             if len(self._key_block_cache) > self._key_block_cache_size:
-                self._key_block_cache.popitem(last=False)
+                evicted_idx, _ = self._key_block_cache.popitem(last=False)
+                self._key_block_index_cache.pop(evicted_idx, None)
             return entries
+
+    def _get_key_block_lower_index(self, block_idx: int) -> tuple[list[tuple[int, str]], dict[str, list[int]]]:
+        with self._lock:
+            entries = self._read_key_block_entries(block_idx)
+            idx_map = self._key_block_index_cache.get(block_idx)
+            if idx_map is not None:
+                self._key_block_index_cache.move_to_end(block_idx)
+                return entries, idx_map
+            idx_map = {}
+            for j, (_rec_start, kw) in enumerate(entries):
+                idx_map.setdefault(kw.lower(), []).append(j)
+            self._key_block_index_cache[block_idx] = idx_map
+            if len(self._key_block_index_cache) > self._key_block_cache_size:
+                self._key_block_index_cache.popitem(last=False)
+            return entries, idx_map
 
     def _get_next_block_first_rec_id(self, next_block_idx: int) -> int:
         if next_block_idx >= len(self._key_blocks):
@@ -910,9 +940,12 @@ class _BaseMDictReader:
         return entries[0][0] if entries else -1
 
     def _candidate_key_blocks_for(self, target_low: str) -> list[int]:
-        """Return 1-3 key block indices that could contain ``target_low``."""
+        """Return 1-3 key block indices that could contain ``target_low``, short-circuiting out-of-range misses."""
         n = len(self._key_block_firsts)
         if n == 0:
+            return []
+        # Fast out-of-range rejection (e.g. English query against a Japanese MDX dict or vice versa)
+        if target_low < self._key_blocks[0][3] or target_low > self._key_blocks[-1][4]:
             return []
         idx = bisect.bisect_right(self._key_block_firsts, target_low) - 1
         cands: list[int] = []
@@ -920,11 +953,10 @@ class _BaseMDictReader:
             # Include previous block when boundary keys share lowercase prefix/ties
             if idx > 0 and self._key_blocks[idx - 1][4] >= target_low:
                 cands.append(idx - 1)
-            cands.append(idx)
-        if idx + 1 < n and self._key_blocks[idx + 1][3] <= target_low:
+            if self._key_blocks[idx][4] >= target_low:
+                cands.append(idx)
+        if idx + 1 < n and self._key_blocks[idx + 1][3] <= target_low <= self._key_blocks[idx + 1][4]:
             cands.append(idx + 1)
-        elif not cands:
-            cands.append(0)
         return cands
 
     def _find_ranges_on_demand(
@@ -933,7 +965,7 @@ class _BaseMDictReader:
         *,
         case_sensitive: bool = False,
     ) -> list[tuple[str, int, int]]:
-        """Locate ``(matched_kw, rec_start, rec_end)`` via key-block bisect."""
+        """Locate ``(matched_kw, rec_start, rec_end)`` via key-block bisect + O(1) block dict."""
         target = key.strip()
         if not target:
             return []
@@ -943,22 +975,21 @@ class _BaseMDictReader:
         ci_hits: list[tuple[str, int, int]] = []
 
         for b_idx in self._candidate_key_blocks_for(target_low):
-            entries = self._read_key_block_entries(b_idx)
+            entries, idx_map = self._get_key_block_lower_index(b_idx)
+            positions = idx_map.get(target_low)
+            if not positions:
+                continue
             total = len(entries)
-            for j, (rec_start, kw) in enumerate(entries):
+            for j in positions:
+                rec_start, kw = entries[j]
+                rec_end = (
+                    entries[j + 1][0]
+                    if j + 1 < total
+                    else self._get_next_block_first_rec_id(b_idx + 1)
+                )
                 if kw == target:
-                    rec_end = (
-                        entries[j + 1][0]
-                        if j + 1 < total
-                        else self._get_next_block_first_rec_id(b_idx + 1)
-                    )
                     exact_hits.append((kw, rec_start, rec_end))
-                elif not case_sensitive and kw.lower() == target_low:
-                    rec_end = (
-                        entries[j + 1][0]
-                        if j + 1 < total
-                        else self._get_next_block_first_rec_id(b_idx + 1)
-                    )
+                elif not case_sensitive:
                     ci_hits.append((kw, rec_start, rec_end))
 
         return exact_hits if exact_hits else ci_hits
@@ -1002,9 +1033,9 @@ class _BaseMDictReader:
                 return cached
 
             file_offset, comp_size, decomp_size = self._rec_blocks[block_idx]
-            with self.path.open("rb") as f:
-                f.seek(file_offset)
-                raw_block = f.read(comp_size)
+            fh = self._ensure_fh()
+            fh.seek(file_offset)
+            raw_block = fh.read(comp_size)
             data = _decompress_block(raw_block, decomp_size)
 
             self._block_cache[block_idx] = data

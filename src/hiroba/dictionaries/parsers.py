@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 import re
 import threading
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from hiroba.models import TermEntry
@@ -557,31 +558,54 @@ class DictionaryParserRegistry:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._parsers: list[DictionaryEntryParser] = []
+        self._parse_cache: OrderedDict[tuple[Any, ...], ParsedEntry] = OrderedDict()
 
     def register(self, parser: DictionaryEntryParser) -> None:
         with self._lock:
             self._parsers = [p for p in self._parsers if p.name != parser.name]
             self._parsers.append(parser)
             self._parsers.sort(key=lambda p: p.priority)
+            self._parse_cache.clear()
 
     def unregister(self, name: str) -> None:
         with self._lock:
             self._parsers = [p for p in self._parsers if p.name != name]
+            self._parse_cache.clear()
 
     def list_parsers(self) -> list[DictionaryEntryParser]:
         with self._lock:
             return list(self._parsers)
 
     def parse_entry(self, entry: TermEntry) -> ParsedEntry:
+        cache_key = (
+            entry.dictionary,
+            entry.expression,
+            entry.reading,
+            hash(entry.glossary_html or ""),
+            tuple((entry.glossary_text or ())[:4]),
+            tuple((entry.definition_tags or ())[:4]),
+        )
         with self._lock:
+            cached = self._parse_cache.get(cache_key)
+            if cached is not None:
+                self._parse_cache.move_to_end(cache_key)
+                return cached
             parsers = list(self._parsers)
+        parsed: ParsedEntry | None = None
         for parser in parsers:
             try:
                 if parser.matches(entry):
-                    return parser.parse(entry)
+                    parsed = parser.parse(entry)
+                    break
             except Exception:
                 continue
-        return GenericHtmlEntryParser().parse(entry)
+        if parsed is None:
+            parsed = GenericHtmlEntryParser().parse(entry)
+        with self._lock:
+            self._parse_cache[cache_key] = parsed
+            if len(self._parse_cache) > 512:
+                self._parse_cache.popitem(last=False)
+        return parsed
 
     def parse_entries(
         self,
