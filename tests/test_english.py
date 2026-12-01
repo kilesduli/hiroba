@@ -805,5 +805,27 @@ class TestEnglishSupport(unittest.TestCase):
             win.destroy()
 
 
+        # 5) Multi-word English prefix hover: "real things" must NOT hijack to MDX redirect "the real thing"
+        from hiroba.yomitan.lookup import _english_phrase_entry_matches_candidates
+
+        self.assertFalse(
+            _english_phrase_entry_matches_candidates("the real thing", ["real things", "real thing"])
+        )
+        self.assertTrue(
+            _english_phrase_entry_matches_candidates("the real thing", ["the real thing"])
+        )
+        self.assertTrue(
+            _english_phrase_entry_matches_candidates("take-off", ["took off", "take off"])
+        )
+        self.assertTrue(
+            _english_phrase_entry_matches_candidates("high-school", ["high schools", "high school"])
+        )
+        self.assertTrue(
+            _english_phrase_entry_matches_candidates(
+                "in terms of something | in… terms", ["in terms of"]
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -255,6 +255,48 @@ def _is_katakana_word(text: str) -> bool:
     return bool(text) and all(is_katakana_char(c) or c == "ー" for c in text)
 
 
+_EN_PHRASE_PLACEHOLDERS = frozenset(
+    {"something", "somebody", "sb", "sth", "oneself", "one"}
+)
+
+
+def _english_phrase_entry_matches_candidates(
+    entry_expression: str,
+    candidate_terms: list[str],
+) -> bool:
+    """Return True if a multi-word English dictionary headword genuinely matches a candidate.
+
+    Prevents MDX ``@@@LINK=`` redirects to longer idioms with extra leading words (e.g.
+    hovering ``real things`` -> ``real thing`` redirecting to ``the real thing``) from
+    hijacking normal word hover lookups, while still matching genuine phrases like
+    ``take off`` / ``take-off``, ``high school`` / ``high-school``, and ``in terms of something``.
+    """
+    cand_token_sets = [
+        tuple(re.findall(r"[a-z]+", c.lower()))
+        for c in candidate_terms
+        if c
+    ]
+    cand_token_sets = [t for t in cand_token_sets if t]
+    if not cand_token_sets:
+        return False
+
+    # Entries may list pipe-separated variants like "in terms of something | in… terms"
+    variants = [v.strip() for v in (entry_expression or "").split("|") if v.strip()]
+    for variant in variants:
+        tokens = tuple(re.findall(r"[a-z]+", variant.lower()))
+        if not tokens:
+            continue
+        if tokens in cand_token_sets:
+            return True
+        # Allow trailing dictionary placeholders like "something" / "somebody" (e.g. "in terms of something")
+        trimmed = list(tokens)
+        while len(trimmed) > 1 and trimmed[-1] in _EN_PHRASE_PLACEHOLDERS:
+            trimmed.pop()
+        if tuple(trimmed) in cand_token_sets:
+            return True
+    return False
+
+
 def _join_furigana_parts(parts: list[str]) -> str:
     """Join component furigana strings using Anki's bracket furigana spacing rule."""
     out: list[str] = []
@@ -615,6 +657,15 @@ class YomitanLookupEngine:
                 entries = self._resolve_candidates(
                     sp, span_cands[sp], expr_index, kana_index, max_results=20
                 )
+                # For multi-word prefix spans (e.g. "real things"), reject MDX @@@LINK redirects
+                # to different/longer idioms like "the real thing" that weren't in the text.
+                if entries and " " in sp:
+                    cand_terms = [c.term for c in span_cands[sp]]
+                    entries = [
+                        e
+                        for e in entries
+                        if _english_phrase_entry_matches_candidates(e.expression, cand_terms)
+                    ]
                 if entries:
                     ipa = ""
                     for entry in entries:
