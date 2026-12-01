@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -120,6 +121,7 @@ class MorphTokenizer:
         self._sudachi: Any = None
         self._sudachi_mode: Any = None
         self._fugashi: Any = None
+        self._fugashi_lock = threading.Lock()
         self._mecab_bin: str | None = None
         self.backend_name: str = "none"
         self.detail: str = ""
@@ -230,7 +232,9 @@ class MorphTokenizer:
 
     def _tokenize_fugashi(self, text: str) -> list[MorphToken]:
         tokens: list[MorphToken] = []
-        for word in self._fugashi(text):
+        with self._fugashi_lock:
+            words = list(self._fugashi(text))
+        for word in words:
             surface = str(word.surface)
             if not surface:
                 continue

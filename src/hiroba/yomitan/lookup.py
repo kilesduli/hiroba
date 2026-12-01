@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import re
+import threading
 from typing import Any
 
 from hiroba.models import (
@@ -322,16 +324,26 @@ class YomitanLookupEngine:
         self.use_morphological = bool(use_morphological)
         self._tokenizer: MorphTokenizer | None = tokenizer
         self._tokenizer_checked: bool = tokenizer is not None
+        self._tokenizer_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._lookup_cache: OrderedDict[tuple[Any, ...], LookupResult] = OrderedDict()
+
+    def clear_cache(self) -> None:
+        """Clear cached lookup results."""
+        with self._cache_lock:
+            self._lookup_cache.clear()
 
     @property
     def tokenizer(self) -> MorphTokenizer | None:
         if not self.use_morphological:
             return None
         if not self._tokenizer_checked:
-            self._tokenizer_checked = True
-            self._tokenizer = MorphTokenizer()
-            if self._tokenizer.is_available:
-                logger.debug("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
+            with self._tokenizer_lock:
+                if not self._tokenizer_checked:
+                    self._tokenizer = MorphTokenizer()
+                    self._tokenizer_checked = True
+                    if self._tokenizer.is_available:
+                        logger.debug("[形态素] 已启用外部日语分词引擎: %s", self._tokenizer.backend_name)
         return self._tokenizer
 
     def lookup(self, text: str, max_results: int = 20) -> LookupResult:
@@ -340,6 +352,25 @@ class YomitanLookupEngine:
         if not query:
             return LookupResult(query=text)
 
+        db_ver = getattr(self.db, "mutation_version", None)
+        cache_key: tuple[Any, ...] | None = None
+        if db_ver is not None:
+            cache_key = (int(db_ver), bool(self.use_morphological), query, int(max_results))
+            with self._cache_lock:
+                cached = self._lookup_cache.get(cache_key)
+                if cached is not None:
+                    self._lookup_cache.move_to_end(cache_key)
+                    return cached
+
+        res = self._lookup_uncached(query, max_results=max_results)
+        if cache_key is not None:
+            with self._cache_lock:
+                self._lookup_cache[cache_key] = res
+                if len(self._lookup_cache) > 256:
+                    self._lookup_cache.popitem(last=False)
+        return res
+
+    def _lookup_uncached(self, query: str, max_results: int = 20) -> LookupResult:
         from hiroba.language import (
             detect_language,
             extract_english_ipa_from_text,
@@ -593,6 +624,21 @@ class YomitanLookupEngine:
             return plain
         tok = self.tokenizer
         if tok is not None and tok.is_available:
+            morph_tokens = tok.tokenize(plain)
+            if morph_tokens:
+                parts: list[str] = []
+                all_resolved = True
+                for mt in morph_tokens:
+                    surf = mt.surface
+                    if not has_kanji(surf):
+                        parts.append(surf)
+                    elif mt.reading and not has_kanji(mt.reading):
+                        parts.append(build_furigana(surf, mt.reading))
+                    else:
+                        all_resolved = False
+                        break
+                if all_resolved:
+                    return _join_furigana_parts(parts)
             res = self._decompose_with_tokenizer(plain, tok)
             if res is not None and res.suggested_furigana:
                 return res.suggested_furigana
@@ -607,7 +653,72 @@ class YomitanLookupEngine:
         if "<b>" not in cleaned.lower():
             return self._annotate_plain_furigana(cleaned)
 
-        parts: list[str] = []
+        # Parse bold spans from the intact sentence so MeCab/Sudachi keeps full context
+        # across <b>...</b> boundaries without splitting words or querying full glossaries.
+        plain_chunks: list[str] = []
+        bold_spans: list[tuple[int, int]] = []
+        cursor = 0
+        for chunk in _BOLD_SPLIT_RE.split(cleaned):
+            if not chunk:
+                continue
+            low = chunk.lower()
+            if low.startswith("<b>") and low.endswith("</b>"):
+                inner = chunk[3:-4]
+                plain_chunks.append(inner)
+                bold_spans.append((cursor, cursor + len(inner)))
+                cursor += len(inner)
+            else:
+                plain_chunks.append(chunk)
+                cursor += len(chunk)
+        plain = "".join(plain_chunks)
+
+        tok = self.tokenizer
+        if tok is not None and tok.is_available and bold_spans:
+            morph_tokens = tok.tokenize(plain)
+            if morph_tokens:
+                # Verify token boundaries align with bold spans and all kanji tokens have readings
+                span_starts = {s for s, _e in bold_spans}
+                span_ends = {e for _s, e in bold_spans}
+                pos = 0
+                out_segments: list[tuple[bool, list[str]]] = []
+                in_bold = False
+                cur_parts: list[str] = []
+                aligned = True
+                for mt in morph_tokens:
+                    surf = mt.surface
+                    t_start = pos
+                    t_end = pos + len(surf)
+                    pos = t_end
+                    if not in_bold and t_start in span_starts:
+                        if cur_parts:
+                            out_segments.append((False, cur_parts))
+                            cur_parts = []
+                        in_bold = True
+                    # Reject if a bold boundary falls strictly inside a token
+                    if any(t_start < b < t_end for b in span_starts | span_ends):
+                        aligned = False
+                        break
+                    if not has_kanji(surf):
+                        cur_parts.append(surf)
+                    elif mt.reading and not has_kanji(mt.reading):
+                        cur_parts.append(build_furigana(surf, mt.reading))
+                    else:
+                        aligned = False
+                        break
+                    if in_bold and t_end in span_ends:
+                        out_segments.append((True, cur_parts))
+                        cur_parts = []
+                        in_bold = False
+                if aligned and pos == len(plain) and not in_bold:
+                    if cur_parts:
+                        out_segments.append((False, cur_parts))
+                    rendered: list[str] = []
+                    for is_b, seg_parts in out_segments:
+                        text_seg = _join_furigana_parts(seg_parts)
+                        rendered.append(f"<b>{text_seg}</b>" if is_b else text_seg)
+                    return "".join(rendered)
+
+        parts_fallback: list[str] = []
         for chunk in _BOLD_SPLIT_RE.split(cleaned):
             if not chunk:
                 continue
@@ -615,10 +726,10 @@ class YomitanLookupEngine:
             if low.startswith("<b>") and low.endswith("</b>"):
                 inner = chunk[3:-4]
                 annotated_inner = self._annotate_plain_furigana(inner)
-                parts.append(f"<b>{annotated_inner}</b>")
+                parts_fallback.append(f"<b>{annotated_inner}</b>")
             else:
-                parts.append(self._annotate_plain_furigana(chunk))
-        return "".join(parts)
+                parts_fallback.append(self._annotate_plain_furigana(chunk))
+        return "".join(parts_fallback)
 
     def lookup_sentence_prefix(self, sentence: str, offset: int = 0) -> LookupResult:
         """Look up the longest matching Japanese or English word/phrase starting at sentence[offset:]."""
@@ -822,7 +933,7 @@ class YomitanLookupEngine:
                     row["expression"],
                     row["reading"],
                     row["sequence"],
-                    row["glossary_json"],
+                    hash(row["glossary_json"]),
                 )
                 if dedup in seen_row_keys:
                     continue
@@ -851,7 +962,7 @@ class YomitanLookupEngine:
                         row["expression"],
                         row["reading"],
                         row["sequence"],
-                        row["glossary_json"],
+                        hash(row["glossary_json"]),
                     )
                     if dedup in seen_row_keys:
                         continue

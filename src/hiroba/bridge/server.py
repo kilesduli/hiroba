@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import threading
@@ -16,6 +17,26 @@ from hiroba.models import CapturePayload, LookupResult
 logger = logging.getLogger(__name__)
 
 _MAX_BODY_BYTES = 1024 * 1024  # 1 MiB safety limit for local JSON payloads
+_REQUEST_SOCKET_TIMEOUT = 10.0
+_ALLOWED_ORIGIN_SCHEMES = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_allowed_origin(origin: str) -> bool:
+    """Allow browser extension origins and loopback origins; reject external web pages."""
+    raw = (origin or "").strip()
+    if not raw:
+        return True
+    low = raw.lower()
+    if low.startswith(_ALLOWED_ORIGIN_SCHEMES):
+        return True
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _ALLOWED_LOOPBACK_HOSTS:
+            return True
+    except ValueError:
+        return False
+    return False
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -55,8 +76,8 @@ def _enrich_lookup_payload(
     sentence: str = "",
 ) -> dict[str, Any]:
     """Attach unified parser summaries & contextual POS so browser matches Hiroba 1:1."""
+    from hiroba.formatting import summarize_compound_result, summarize_entry_text
     from hiroba.language import detect_language, extract_english_pos_from_entries
-    from hiroba.ui.services import summarize_compound_result, summarize_entry_text
 
     sent = (sentence or "").strip()
     exact_dicts = payload.get("exact_entries")
@@ -98,7 +119,7 @@ def _enrich_lookup_payload(
 
 
 class BridgeServer:
-    """Background HTTP JSON bridge with full CORS support for browser extensions."""
+    """Background HTTP JSON bridge with strict Origin/token checks for browser extensions."""
 
     def __init__(
         self,
@@ -109,6 +130,7 @@ class BridgeServer:
         on_quick_add: Callable[[CapturePayload], dict[str, Any]] | None = None,
         lookup_prefix_fn: Callable[[str, int], LookupResult] | None = None,
         on_action: Callable[[str], bool] | None = None,
+        auth_token: str = "",
     ) -> None:
         self.host = host
         self._requested_port = int(port)
@@ -117,6 +139,7 @@ class BridgeServer:
         self.on_capture = on_capture
         self.on_quick_add = on_quick_add
         self.on_action = on_action
+        self.auth_token = (auth_token or "").strip()
 
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -144,21 +167,62 @@ class BridgeServer:
         class BridgeRequestHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                super().setup()
+                try:
+                    self.request.settimeout(_REQUEST_SOCKET_TIMEOUT)
+                except OSError:
+                    pass
+
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 logger.debug("bridge %s - " + format, self.address_string(), *args)
 
             def _send_cors_headers(self) -> None:
-                self.send_header("Access-Control-Allow-Origin", "*")
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and _is_allowed_origin(origin):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Hiroba-Token",
+                )
+
+            def _check_origin(self) -> bool:
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and not _is_allowed_origin(origin):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"ok": False, "error": "Origin not allowed."},
+                    )
+                    return False
+                return True
+
+            def _check_auth(self) -> bool:
+                expected = bridge.auth_token
+                if not expected:
+                    return True
+                token = (self.headers.get("X-Hiroba-Token") or "").strip()
+                if not token:
+                    auth_hdr = (self.headers.get("Authorization") or "").strip()
+                    if auth_hdr.lower().startswith("bearer "):
+                        token = auth_hdr[7:].strip()
+                if not token or not hmac.compare_digest(token, expected):
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"ok": False, "error": "Missing or invalid bridge token."},
+                    )
+                    return False
+                return True
 
             def _send_json(self, status: int, data: dict[str, Any]) -> None:
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+                self.close_connection = True
                 self.send_response(status)
                 self._send_cors_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -240,12 +304,18 @@ class BridgeServer:
                     )
 
             def do_OPTIONS(self) -> None:  # noqa: N802
+                if not self._check_origin():
+                    return
+                self.close_connection = True
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self._send_cors_headers()
                 self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
+                if not self._check_origin():
+                    return
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/") or "/"
 
@@ -257,6 +327,8 @@ class BridgeServer:
                     return
 
                 if path == "/api/lookup":
+                    if not self._check_auth():
+                        return
                     qs = parse_qs(parsed.query)
                     text = (qs.get("text") or [""])[0]
                     sentence = (qs.get("sentence") or [""])[0]
@@ -275,6 +347,10 @@ class BridgeServer:
                 )
 
             def do_POST(self) -> None:  # noqa: N802
+                if not self._check_origin():
+                    return
+                if not self._check_auth():
+                    return
                 parsed = urlparse(self.path)
                 path = parsed.path.rstrip("/") or "/"
 

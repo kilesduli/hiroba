@@ -8,8 +8,11 @@ so definitions, parts of speech, phonetics, and local MDD audio links stay 100% 
 from __future__ import annotations
 
 import html
+from html.parser import HTMLParser
 import re
+import threading
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from hiroba.models import TermEntry
@@ -203,6 +206,77 @@ class DictionaryEntryParser(ABC):
         """Parse ``entry`` into normalized ``ParsedEntry`` data."""
 
 
+class _OaldpeDefExtractor(HTMLParser):
+    """Extract `<span class="def">` text (including nested `<span>` and trailing `<deft>`) cleanly."""
+
+    def __init__(self, limit: int = 4) -> None:
+        super().__init__(convert_charrefs=True)
+        self._limit = limit
+        self.defs: list[str] = []
+        self._span_depth = 0
+        self._in_def = False
+        self._expect_deft = False
+        self._in_deft = False
+        self._buf: list[str] = []
+
+    def _flush_def(self) -> None:
+        txt = re.sub(r"\s+", " ", "".join(self._buf)).strip()
+        self._buf = []
+        if txt and txt not in self.defs and len(self.defs) < self._limit:
+            self.defs.append(txt)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if len(self.defs) >= self._limit:
+            return
+        t = tag.lower()
+        if self._expect_deft:
+            if t == "deft":
+                self._expect_deft = False
+                self._in_deft = True
+                self._buf.append(" ")
+                return
+            self._expect_deft = False
+            self._flush_def()
+        if self._in_def:
+            if t == "span":
+                self._span_depth += 1
+            return
+        if t == "span":
+            cls = ""
+            for k, v in attrs:
+                if k.lower() == "class" and v:
+                    cls = v
+                    break
+            if "def" in cls.split():
+                self._in_def = True
+                self._span_depth = 1
+                self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._in_deft and t == "deft":
+            self._in_deft = False
+            self._flush_def()
+            return
+        if self._in_def and t == "span":
+            self._span_depth -= 1
+            if self._span_depth <= 0:
+                self._in_def = False
+                self._expect_deft = True
+
+    def handle_data(self, data: str) -> None:
+        if self._in_def or self._in_deft:
+            self._buf.append(data)
+        elif self._expect_deft and data.strip():
+            self._expect_deft = False
+            self._flush_def()
+
+    def finish(self) -> list[str]:
+        if self._buf:
+            self._flush_def()
+        return self.defs
+
+
 class OaldpeEntryParser(DictionaryEntryParser):
     """Parser for Oxford Advanced Learner's Dictionary (OALDPE) MDX HTML entries."""
 
@@ -211,10 +285,6 @@ class OaldpeEntryParser(DictionaryEntryParser):
 
     _ENTRY_SPLIT_RE = re.compile(r'(?=<div\s+class="entry")', re.IGNORECASE)
     _POS_RE = re.compile(r'<span\s+class="pos"[^>]*>\s*([^<]+?)\s*</span>', re.IGNORECASE)
-    _DEF_RE = re.compile(
-        r'<span\s+class="def"[^>]*>.*?</span>(?:\s*<deft[^>]*>.*?</deft>)?',
-        re.IGNORECASE | re.DOTALL,
-    )
 
     def matches(self, entry: TermEntry) -> bool:
         g_html = entry.glossary_html or ""
@@ -237,8 +307,10 @@ class OaldpeEntryParser(DictionaryEntryParser):
                 sections_by_pos[pos] = POSSection(pos=pos, definitions=[], dictionary=dict_name)
                 order.append(pos)
             sec = sections_by_pos[pos]
-            for raw_def in self._DEF_RE.findall(chunk)[:4]:
-                d_clean = clean_html_fragment(raw_def)
+            extractor = _OaldpeDefExtractor(limit=4)
+            extractor.feed(chunk)
+            extractor.close()
+            for d_clean in extractor.finish():
                 if d_clean and d_clean not in sec.definitions and len(sec.definitions) < 4:
                     sec.definitions.append(d_clean)
 
@@ -484,27 +556,56 @@ class DictionaryParserRegistry:
     """Ordered registry of dictionary entry parsers (extensible at runtime)."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._parsers: list[DictionaryEntryParser] = []
+        self._parse_cache: OrderedDict[tuple[Any, ...], ParsedEntry] = OrderedDict()
 
     def register(self, parser: DictionaryEntryParser) -> None:
-        self._parsers = [p for p in self._parsers if p.name != parser.name]
-        self._parsers.append(parser)
-        self._parsers.sort(key=lambda p: p.priority)
+        with self._lock:
+            self._parsers = [p for p in self._parsers if p.name != parser.name]
+            self._parsers.append(parser)
+            self._parsers.sort(key=lambda p: p.priority)
+            self._parse_cache.clear()
 
     def unregister(self, name: str) -> None:
-        self._parsers = [p for p in self._parsers if p.name != name]
+        with self._lock:
+            self._parsers = [p for p in self._parsers if p.name != name]
+            self._parse_cache.clear()
 
     def list_parsers(self) -> list[DictionaryEntryParser]:
-        return list(self._parsers)
+        with self._lock:
+            return list(self._parsers)
 
     def parse_entry(self, entry: TermEntry) -> ParsedEntry:
-        for parser in self._parsers:
+        cache_key = (
+            entry.dictionary,
+            entry.expression,
+            entry.reading,
+            hash(entry.glossary_html or ""),
+            tuple((entry.glossary_text or ())[:4]),
+            tuple((entry.definition_tags or ())[:4]),
+        )
+        with self._lock:
+            cached = self._parse_cache.get(cache_key)
+            if cached is not None:
+                self._parse_cache.move_to_end(cache_key)
+                return cached
+            parsers = list(self._parsers)
+        parsed: ParsedEntry | None = None
+        for parser in parsers:
             try:
                 if parser.matches(entry):
-                    return parser.parse(entry)
+                    parsed = parser.parse(entry)
+                    break
             except Exception:
                 continue
-        return GenericHtmlEntryParser().parse(entry)
+        if parsed is None:
+            parsed = GenericHtmlEntryParser().parse(entry)
+        with self._lock:
+            self._parse_cache[cache_key] = parsed
+            if len(self._parse_cache) > 512:
+                self._parse_cache.popitem(last=False)
+        return parsed
 
     def parse_entries(
         self,

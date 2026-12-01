@@ -7,6 +7,7 @@ import logging
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -17,8 +18,16 @@ from urllib.parse import quote
 import requests
 
 from hiroba.config import AppConfig, get_cache_dir
+from hiroba.net import (
+    atomic_write_bytes,
+    create_http_session,
+    is_safe_public_http_url,
+    normalize_priority_order,
+)
 
 logger = logging.getLogger(__name__)
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
 
 
 class AudioError(Exception):
@@ -139,6 +148,16 @@ class RecordingSession:
     def is_recording(self) -> bool:
         return not self._stopped and self.process.poll() is None
 
+    def __enter__(self) -> "RecordingSession":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if not self._stopped:
+            try:
+                self.stop()
+            except AudioError:
+                pass
+
     def stop(self, timeout: float = 5.0) -> Path:
         """Stop recording gracefully so audio headers finalize, then return the file path."""
         if not self._stopped:
@@ -154,6 +173,11 @@ class RecordingSession:
                     except subprocess.TimeoutExpired:
                         self.process.kill()
                         self.process.wait(timeout=2.0)
+                except OSError:
+                    pass
+            if self.process.stderr is not None:
+                try:
+                    self.process.stderr.close()
                 except OSError:
                     pass
 
@@ -198,7 +222,7 @@ def detect_available_audio_sources(
                 timeout=timeout,
                 allow_redirects=True,
             )
-            ok = resp.status_code < 500
+            ok = 200 <= resp.status_code < 400
             return "jpod101", {
                 "id": "jpod101",
                 "available": ok,
@@ -246,7 +270,7 @@ def detect_available_audio_sources(
                 timeout=timeout,
                 allow_redirects=True,
             )
-            ok = resp.status_code < 500
+            ok = 200 <= resp.status_code < 400
             return "google_tts", {
                 "id": "google_tts",
                 "available": ok,
@@ -279,6 +303,19 @@ class AudioService:
         self.config = config
         self.timeout = timeout
         self.last_fetched_source: str | None = None
+        self._play_lock = threading.Lock()
+        self._active_player: subprocess.Popen[bytes] | None = None
+        self._session = create_http_session(pool_maxsize=4)
+
+    def _http_get(self, url: str, **kwargs: object) -> requests.Response:
+        if requests.get is not _ORIG_REQUESTS_GET:
+            return requests.get(url, **kwargs)  # type: ignore[arg-type]
+        return self._session.get(url, **kwargs)  # type: ignore[arg-type]
+
+    def _http_post(self, url: str, **kwargs: object) -> requests.Response:
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, **kwargs)  # type: ignore[arg-type]
+        return self._session.post(url, **kwargs)  # type: ignore[arg-type]
 
     def _get_audio_dir(self, output_dir: Path | None) -> Path:
         target_dir = Path(output_dir) if output_dir is not None else (get_cache_dir() / "audio")
@@ -296,7 +333,7 @@ class AudioService:
             params["kanji"] = expression.strip()
 
         try:
-            resp = requests.get(
+            resp = self._http_get(
                 "https://assets.languagepod101.com/dictionary/japanese/audiomp3.php",
                 params=params,
                 headers={"User-Agent": _USER_AGENT},
@@ -316,13 +353,13 @@ class AudioService:
         if _is_jpod101_placeholder(data):
             raise AudioError(f"JPod101 has no audio for '{expression}' ({kana}).")
 
-        out_path.write_bytes(data)
+        atomic_write_bytes(out_path, data)
         return out_path
 
     def _fetch_voicevox(self, expression: str, reading: str, target_dir: Path) -> Path:
         text = expression.strip() or reading.strip()
         speaker = int(self.config.voicevox_speaker)
-        out_path = target_dir / _cache_filename(f"voicevox_s{speaker}", text, reading, "wav")
+        out_path = target_dir / _cache_filename(f"voicevox_s{speaker}", text, "", "wav")
         if out_path.is_file() and out_path.stat().st_size > 256:
             return out_path
 
@@ -331,7 +368,7 @@ class AudioService:
             raise AudioError("VOICEVOX URL is not configured.")
 
         try:
-            q_resp = requests.post(
+            q_resp = self._http_post(
                 f"{base_url}/audio_query",
                 params={"text": text, "speaker": speaker},
                 timeout=min(self.timeout, 5.0),
@@ -348,7 +385,7 @@ class AudioService:
             raise AudioError(f"VOICEVOX returned invalid JSON: {exc}") from exc
 
         try:
-            s_resp = requests.post(
+            s_resp = self._http_post(
                 f"{base_url}/synthesis",
                 params={"speaker": speaker},
                 json=query_data,
@@ -362,7 +399,7 @@ class AudioService:
                 f"VOICEVOX /synthesis returned invalid audio (HTTP {s_resp.status_code})."
             )
 
-        out_path.write_bytes(s_resp.content)
+        atomic_write_bytes(out_path, s_resp.content)
         return out_path
 
     def _fetch_english_dict_audio(self, expression: str, _reading: str, target_dir: Path) -> Path:
@@ -376,7 +413,7 @@ class AudioService:
             return out_path
 
         try:
-            resp = requests.get(
+            resp = self._http_get(
                 f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(word)}",
                 headers={"User-Agent": _USER_AGENT},
                 timeout=min(self.timeout, 8.0),
@@ -396,7 +433,7 @@ class AudioService:
                 for entry in data:
                     for ph in (entry.get("phonetics") or []):
                         candidate = str(ph.get("audio") or "").strip()
-                        if not candidate.startswith(("http://", "https://")):
+                        if not is_safe_public_http_url(candidate):
                             continue
                         if not fallback_url:
                             fallback_url = candidate
@@ -415,14 +452,14 @@ class AudioService:
             raise AudioError(f"English dictionary has no audio URL for {word!r}.")
 
         try:
-            a_resp = requests.get(audio_url, headers={"User-Agent": _USER_AGENT}, timeout=self.timeout)
+            a_resp = self._http_get(audio_url, headers={"User-Agent": _USER_AGENT}, timeout=self.timeout)
         except requests.RequestException as exc:
             raise AudioError(f"Failed to download English pronunciation audio: {exc}") from exc
 
         if a_resp.status_code != 200 or len(a_resp.content) < 256:
             raise AudioError(f"Invalid English audio payload (HTTP {a_resp.status_code}).")
 
-        out_path.write_bytes(a_resp.content)
+        atomic_write_bytes(out_path, a_resp.content)
         return out_path
 
     def _fetch_google_tts(
@@ -446,7 +483,7 @@ class AudioService:
             return out_path
 
         try:
-            resp = requests.get(
+            resp = self._http_get(
                 "https://translate.google.com/translate_tts",
                 params={
                     "ie": "UTF-8",
@@ -467,7 +504,7 @@ class AudioService:
         if "text/html" in content_type or len(resp.content) < 256:
             raise AudioError("Google TTS returned invalid audio content.")
 
-        out_path.write_bytes(resp.content)
+        atomic_write_bytes(out_path, resp.content)
         return out_path
 
     def fetch_audio_with_source(
@@ -567,35 +604,76 @@ class AudioService:
         )
         return path
 
+    def stop_playback(self) -> None:
+        """Stop any currently playing audio subprocess cleanly."""
+        with self._play_lock:
+            proc = self._active_player
+            self._active_player = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+            except OSError:
+                pass
+
+    def _reap_player(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        finally:
+            with self._play_lock:
+                if self._active_player is proc:
+                    self._active_player = None
+
     def play_audio(self, path: Path | str) -> None:
         """Start non-blocking audio playback via mpv, pw-play, paplay, or ffplay."""
         audio_path = Path(path)
         if not audio_path.is_file():
             raise AudioError(f"Audio file not found: {audio_path}")
 
+        self.stop_playback()
+
         candidates: list[list[str]] = [
-            ["mpv", "--no-video", "--really-quiet", str(audio_path)],
+            ["mpv", "--no-video", "--really-quiet", "--", str(audio_path)],
             ["pw-play", str(audio_path)],
             ["paplay", str(audio_path)],
             ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(audio_path)],
         ]
 
+        last_err: OSError | None = None
         for cmd in candidates:
             executable = shutil.which(cmd[0])
             if executable:
                 full_cmd = [executable, *cmd[1:]]
                 try:
-                    subprocess.Popen(
+                    proc = subprocess.Popen(
                         full_cmd,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
+                    with self._play_lock:
+                        self._active_player = proc
+                    threading.Thread(
+                        target=self._reap_player,
+                        args=(proc,),
+                        name="hiroba-audio-reap",
+                        daemon=True,
+                    ).start()
                     return
                 except OSError as exc:
-                    raise AudioError(f"Failed to launch {cmd[0]}: {exc}") from exc
+                    last_err = exc
+                    logger.debug("Audio player %s failed to launch: %s", cmd[0], exc)
+                    continue
 
+        if last_err is not None:
+            raise AudioError(f"Failed to launch audio player: {last_err}") from last_err
         raise AudioError(
             "No supported audio player found (tried mpv, pw-play, paplay, ffplay)."
         )
@@ -638,7 +716,7 @@ class AudioService:
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
         except OSError as exc:
             raise AudioError(f"Failed to start {tool}: {exc}") from exc

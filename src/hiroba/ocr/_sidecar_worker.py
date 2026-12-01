@@ -8,6 +8,7 @@ Python 3.15+, while keeping ML memory isolated from the GUI process.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any
 
@@ -57,23 +58,36 @@ def main(argv: list[str]) -> int:
     backend = argv[1].strip().lower()
     engine: Any = None
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+    # Dedicate the original stdout FD exclusively to JSON-lines IPC and route any
+    # stray Python/C++ library stdout output to stderr so the protocol never desyncs.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+                image_path = str(req.get("image") or "").strip()
+                if not image_path:
+                    resp = {"text": "", "confidence": None, "error": "Missing image path"}
+                else:
+                    if engine is None:
+                        engine = _load_backend(backend)
+                    resp = _run_once(backend, engine, image_path)
+            except Exception as exc:  # noqa: BLE001
+                resp = {"text": "", "confidence": None, "error": str(exc)}
+            proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            proto_out.flush()
+    finally:
         try:
-            req = json.loads(line)
-            image_path = str(req.get("image") or "").strip()
-            if not image_path:
-                resp = {"text": "", "confidence": None, "error": "Missing image path"}
-            else:
-                if engine is None:
-                    engine = _load_backend(backend)
-                resp = _run_once(backend, engine, image_path)
-        except Exception as exc:  # noqa: BLE001
-            resp = {"text": "", "confidence": None, "error": str(exc)}
-        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+            proto_out.close()
+        except OSError:
+            pass
     return 0
 
 

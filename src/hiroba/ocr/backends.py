@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
+from collections import deque
 import importlib.util
 import json
 import logging
 import re
+import selectors
 import shutil
 import subprocess
 import tempfile
@@ -19,14 +22,40 @@ from PIL import Image, ImageOps
 from hiroba.config import AppConfig, get_data_dir
 from hiroba.llm import LLMClient
 from hiroba.models import OCRResult
+from hiroba.net import is_local_url as _is_local_url, normalize_priority_order
 
 logger = logging.getLogger(__name__)
 
 _MANGA_OCR_INSTANCE: Any = None
+_MANGA_OCR_LOCK = threading.Lock()
 _RAPID_OCR_INSTANCE: Any = None
+_RAPID_OCR_LOCK = threading.Lock()
 _SIDECAR_WORKERS: dict[str, "_SidecarOCRProcess"] = {}
 _SIDECAR_LOCK = threading.Lock()
 _SIDECAR_MODULES_CACHE: tuple[Path | None, float, set[str]] | None = None
+_SIDECAR_MODULES_LOCK = threading.Lock()
+_TESSERACT_LANGS_CACHE: tuple[str, float, list[str]] | None = None
+_TESSERACT_LANGS_LOCK = threading.Lock()
+_SIDECAR_INFER_TIMEOUT = 120.0
+
+
+def invalidate_sidecar_cache() -> None:
+    """Clear the cached OCR sidecar installed-module probe."""
+    global _SIDECAR_MODULES_CACHE
+    with _SIDECAR_MODULES_LOCK:
+        _SIDECAR_MODULES_CACHE = None
+
+
+def shutdown_sidecar_workers() -> None:
+    """Terminate all active OCR sidecar processes cleanly."""
+    with _SIDECAR_LOCK:
+        workers = list(_SIDECAR_WORKERS.values())
+        _SIDECAR_WORKERS.clear()
+    for worker in workers:
+        worker.close()
+
+
+atexit.register(shutdown_sidecar_workers)
 
 
 def get_ocr_sidecar_python() -> Path | None:
@@ -35,19 +64,36 @@ def get_ocr_sidecar_python() -> Path | None:
     return py if py.is_file() else None
 
 
+def _sidecar_site_packages_mtime(py: Path) -> float:
+    """Compute a freshness key covering site-packages inside the sidecar venv."""
+    venv_root = py.parent.parent
+    candidates = list((venv_root / "lib").glob("python*/site-packages"))
+    candidates.append(venv_root / "lib")
+    candidates.append(py)
+    latest = 0.0
+    for path in candidates:
+        try:
+            if path.exists():
+                latest = max(latest, path.stat().st_mtime)
+        except OSError:
+            continue
+    return latest
+
+
 def _sidecar_installed_modules() -> set[str]:
     """Probe which OCR packages are installed in the sidecar OCR venv (mtime-cached)."""
     global _SIDECAR_MODULES_CACHE
     py = get_ocr_sidecar_python()
     if py is None:
         return set()
-    try:
-        sp_dir = py.parent.parent / "lib"
-        mtime = sp_dir.stat().st_mtime if sp_dir.exists() else py.stat().st_mtime
-    except OSError:
-        mtime = 0.0
-    if _SIDECAR_MODULES_CACHE is not None and _SIDECAR_MODULES_CACHE[0] == py and _SIDECAR_MODULES_CACHE[1] == mtime:
-        return set(_SIDECAR_MODULES_CACHE[2])
+    mtime = _sidecar_site_packages_mtime(py)
+    with _SIDECAR_MODULES_LOCK:
+        if (
+            _SIDECAR_MODULES_CACHE is not None
+            and _SIDECAR_MODULES_CACHE[0] == py
+            and _SIDECAR_MODULES_CACHE[1] == mtime
+        ):
+            return set(_SIDECAR_MODULES_CACHE[2])
 
     probe_code = (
         "import importlib.util, json; "
@@ -69,24 +115,43 @@ def _sidecar_installed_modules() -> set[str]:
                 found = {str(x) for x in data}
     except Exception:
         found = set()
-    _SIDECAR_MODULES_CACHE = (py, mtime, set(found))
+    with _SIDECAR_MODULES_LOCK:
+        _SIDECAR_MODULES_CACHE = (py, mtime, set(found))
     return found
 
 
 class _SidecarOCRProcess:
     """Persistent JSON-lines subprocess running an OCR model inside the isolated OCR venv."""
 
-    def __init__(self, python_path: Path, backend: str) -> None:
+    def __init__(self, python_path: Path, backend: str, timeout: float = _SIDECAR_INFER_TIMEOUT) -> None:
         self.python_path = python_path
         self.backend = backend
+        self.timeout = float(timeout)
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
         self._lock = threading.Lock()
+
+    def _drain_stderr(self, stream: Any, buf: deque[str]) -> None:
+        try:
+            for line in stream:
+                stripped = line.rstrip()
+                if stripped:
+                    buf.append(stripped)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         worker_script = Path(__file__).with_name("_sidecar_worker.py")
-        self._proc = subprocess.Popen(
+        self._stderr_tail = deque(maxlen=64)
+        proc = subprocess.Popen(
             [str(self.python_path), str(worker_script), self.backend],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -94,7 +159,33 @@ class _SidecarOCRProcess:
             text=True,
             bufsize=1,
         )
-        return self._proc
+        self._proc = proc
+        if proc.stderr is not None:
+            t = threading.Thread(
+                target=self._drain_stderr,
+                args=(proc.stderr, self._stderr_tail),
+                name=f"hiroba-ocr-stderr-{self.backend}",
+                daemon=True,
+            )
+            self._stderr_thread = t
+            t.start()
+        return proc
+
+    def _readline_with_timeout(self, stream: Any, timeout: float) -> tuple[bool, str]:
+        """Read one line from ``stream`` with a wall-clock timeout using selectors."""
+        try:
+            fd = stream.fileno()
+        except Exception:
+            return True, stream.readline()
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(fd, selectors.EVENT_READ)
+            events = sel.select(timeout=timeout)
+            if not events:
+                return False, ""
+            return True, stream.readline()
+        finally:
+            sel.close()
 
     def infer(self, image_path: Path) -> OCRResult:
         with self._lock:
@@ -103,7 +194,7 @@ class _SidecarOCRProcess:
             try:
                 proc.stdin.write(json.dumps({"image": str(image_path)}, ensure_ascii=False) + "\n")
                 proc.stdin.flush()
-                line = proc.stdout.readline()
+                ready, line = self._readline_with_timeout(proc.stdout, self.timeout)
             except Exception as exc:  # noqa: BLE001
                 self._reset()
                 return OCRResult(
@@ -113,13 +204,18 @@ class _SidecarOCRProcess:
                     error=f"OCR sidecar communication failed: {exc}",
                 )
 
+            if not ready:
+                err_tail = "\n".join(self._stderr_tail)[-300:]
+                self._reset()
+                return OCRResult(
+                    text="",
+                    image_path=str(image_path),
+                    backend=self.backend,
+                    error=f"OCR sidecar timed out after {int(self.timeout)}s. {err_tail}".strip(),
+                )
+
             if not line:
-                err_tail = ""
-                try:
-                    if proc.stderr is not None:
-                        err_tail = (proc.stderr.read() or "").strip()[-300:]
-                except Exception:
-                    pass
+                err_tail = "\n".join(self._stderr_tail)[-300:]
                 self._reset()
                 return OCRResult(
                     text="",
@@ -131,6 +227,7 @@ class _SidecarOCRProcess:
             try:
                 data = json.loads(line)
             except ValueError as exc:
+                self._reset()
                 return OCRResult(
                     text="",
                     image_path=str(image_path),
@@ -146,12 +243,32 @@ class _SidecarOCRProcess:
             )
 
     def _reset(self) -> None:
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
-            self._proc = None
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+            else:
+                proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset()
 
 
 def _run_sidecar_ocr(backend: str, image_path: Path) -> OCRResult | None:
@@ -162,11 +279,15 @@ def _run_sidecar_ocr(backend: str, image_path: Path) -> OCRResult | None:
     needed = {"manga_ocr"} if backend == "manga_ocr" else {"rapidocr_onnxruntime", "rapidocr"}
     if not (mods & needed):
         return None
+    old_worker: _SidecarOCRProcess | None = None
     with _SIDECAR_LOCK:
         worker = _SIDECAR_WORKERS.get(backend)
         if worker is None or worker.python_path != py:
+            old_worker = worker
             worker = _SidecarOCRProcess(py, backend)
             _SIDECAR_WORKERS[backend] = worker
+    if old_worker is not None:
+        old_worker.close()
     return worker.infer(image_path)
 
 _CJK_INTER_SPACE_RE = re.compile(
@@ -182,23 +303,27 @@ _LANG_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _is_local_url(url: str) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").lower()
-    except ValueError:
-        return False
-    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
-
-
 def _vision_llm_configured(config: AppConfig) -> bool:
     return bool(config.llm_api_key.strip()) or _is_local_url(config.llm_base_url)
 
 
 def _get_tesseract_langs() -> list[str]:
-    """Return the list of installed Tesseract language codes."""
+    """Return the list of installed Tesseract language codes (cached by binary mtime)."""
+    global _TESSERACT_LANGS_CACHE
     tesseract = shutil.which("tesseract")
     if not tesseract:
         return []
+    try:
+        bin_mtime = Path(tesseract).stat().st_mtime
+    except OSError:
+        bin_mtime = 0.0
+    with _TESSERACT_LANGS_LOCK:
+        if (
+            _TESSERACT_LANGS_CACHE is not None
+            and _TESSERACT_LANGS_CACHE[0] == tesseract
+            and _TESSERACT_LANGS_CACHE[1] == bin_mtime
+        ):
+            return list(_TESSERACT_LANGS_CACHE[2])
     try:
         res = subprocess.run(
             [tesseract, "--list-langs"],
@@ -220,6 +345,8 @@ def _get_tesseract_langs() -> list[str]:
         if " " in item:
             continue
         langs.append(item)
+    with _TESSERACT_LANGS_LOCK:
+        _TESSERACT_LANGS_CACHE = (tesseract, bin_mtime, list(langs))
     return langs
 
 
@@ -335,16 +462,7 @@ DEFAULT_OCR_BACKEND_ORDER: tuple[str, ...] = (
 
 def normalize_ocr_order(order: list[str] | tuple[str, ...] | None) -> list[str]:
     """Return a deduplicated list containing all known OCR backends in priority order."""
-    known = set(DEFAULT_OCR_BACKEND_ORDER)
-    out: list[str] = []
-    for item in order or ():
-        key = str(item).strip().lower()
-        if key in known and key not in out:
-            out.append(key)
-    for item in DEFAULT_OCR_BACKEND_ORDER:
-        if item not in out:
-            out.append(item)
-    return out
+    return normalize_priority_order(order, DEFAULT_OCR_BACKEND_ORDER)
 
 
 def _resolve_ordered_candidates(config: AppConfig) -> list[str]:
@@ -383,37 +501,37 @@ def _run_manga_ocr(image_path: Path) -> OCRResult:
             error=f"manga_ocr is not installed ({exc}). Run: hiroba-setup --manga-ocr",
         )
 
-    if _MANGA_OCR_INSTANCE is None:
-        _MANGA_OCR_INSTANCE = MangaOcr()
-
-    text = str(_MANGA_OCR_INSTANCE(str(image_path)) or "").strip()
+    with _MANGA_OCR_LOCK:
+        if _MANGA_OCR_INSTANCE is None:
+            _MANGA_OCR_INSTANCE = MangaOcr()
+        text = str(_MANGA_OCR_INSTANCE(str(image_path)) or "").strip()
     return OCRResult(text=text, image_path=str(image_path), backend="manga_ocr")
 
 
 def _run_rapidocr(image_path: Path) -> OCRResult:
     global _RAPID_OCR_INSTANCE
-    if _RAPID_OCR_INSTANCE is None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-        except ImportError:
+    with _RAPID_OCR_LOCK:
+        if _RAPID_OCR_INSTANCE is None:
             try:
-                from rapidocr import RapidOCR  # type: ignore[import-not-found]
-            except ImportError as exc:
-                sidecar_res = _run_sidecar_ocr("rapidocr", image_path)
-                if sidecar_res is not None:
-                    return sidecar_res
-                return OCRResult(
-                    text="",
-                    image_path=str(image_path),
-                    backend="rapidocr",
-                    error=(
-                        f"rapidocr is not installed ({exc}). "
-                        "Run: hiroba-setup --ocr"
-                    ),
-                )
-        _RAPID_OCR_INSTANCE = RapidOCR()
-
-    output = _RAPID_OCR_INSTANCE(str(image_path))
+                from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+            except ImportError:
+                try:
+                    from rapidocr import RapidOCR  # type: ignore[import-not-found]
+                except ImportError as exc:
+                    sidecar_res = _run_sidecar_ocr("rapidocr", image_path)
+                    if sidecar_res is not None:
+                        return sidecar_res
+                    return OCRResult(
+                        text="",
+                        image_path=str(image_path),
+                        backend="rapidocr",
+                        error=(
+                            f"rapidocr is not installed ({exc}). "
+                            "Run: hiroba-setup --ocr"
+                        ),
+                    )
+            _RAPID_OCR_INSTANCE = RapidOCR()
+        output = _RAPID_OCR_INSTANCE(str(image_path))
     lines: list[str] = []
     scores: list[float] = []
 
@@ -561,6 +679,7 @@ def _prepare_tesseract_image(image_path: Path) -> tuple[Path, bool, Path | None]
 
     Returns ``(effective_path, is_vertical, temp_path_to_cleanup)``.
     """
+    tmp_path: Path | None = None
     try:
         with Image.open(image_path) as img:
             w, h = img.size
@@ -570,26 +689,26 @@ def _prepare_tesseract_image(image_path: Path) -> tuple[Path, bool, Path | None]
                 scale = 3 if minor < 32 else 2
                 rgb = img.convert("RGB")
                 fill = _estimate_border_color(rgb)
-                resized = rgb.resize(
-                    (w * scale, h * scale),
-                    Image.Resampling.LANCZOS,
-                )
-                padded = ImageOps.expand(resized, border=16, fill=fill)
-                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                    tmp_path = Path(tf.name)
-                padded.save(tmp_path, format="PNG")
-                return tmp_path, is_vertical, tmp_path
-            if minor < 220 and max(w, h) < 600:
-                # Tight crop with already-good resolution: add only a quiet matching border (no upscaling)
+                prepared = rgb.resize((w * scale, h * scale), Image.Resampling.LANCZOS)
+            elif minor < 220 and max(w, h) < 600:
+                # Tight crop with already-good resolution: add only a quiet matching border
                 rgb = img.convert("RGB")
                 fill = _estimate_border_color(rgb)
-                padded = ImageOps.expand(rgb, border=16, fill=fill)
-                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-                    tmp_path = Path(tf.name)
-                padded.save(tmp_path, format="PNG")
-                return tmp_path, is_vertical, tmp_path
-            return image_path, is_vertical, None
+                prepared = rgb
+            else:
+                return image_path, is_vertical, None
+
+            padded = ImageOps.expand(prepared, border=16, fill=fill)
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            padded.save(tmp_path, format="PNG")
+            return tmp_path, is_vertical, tmp_path
     except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return image_path, False, None
 
 

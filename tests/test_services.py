@@ -869,7 +869,8 @@ class TestAudioService(unittest.TestCase):
             service.play_audio(clip)
             cmd = mock_popen.call_args.args[0]
             self.assertEqual(cmd[:3], ["/usr/bin/mpv", "--no-video", "--really-quiet"])
-            self.assertEqual(cmd[3], str(clip))
+            self.assertIn("--", cmd)
+            self.assertEqual(cmd[-1], str(clip))
 
     @mock.patch("hiroba.audio.service.subprocess.Popen")
     @mock.patch("hiroba.audio.service.shutil.which")
@@ -948,18 +949,57 @@ class TestBridgeServer(unittest.TestCase):
     def test_health_and_cors_preflight(self) -> None:
         self.assertTrue(self.server.is_running)
 
-        r = requests.get(f"{self.base_url}/api/health", timeout=3)
+        ext_origin = "chrome-extension://abcdefghijklmnop"
+        r = requests.get(
+            f"{self.base_url}/api/health",
+            headers={"Origin": ext_origin},
+            timeout=3,
+        )
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), ext_origin)
+        self.assertIsNone(r.headers.get("Access-Control-Allow-Private-Network"))
         data = r.json()
         self.assertTrue(data["ok"])
         self.assertEqual(data["app"], "hiroba")
-        self.assertEqual(data["version"], "0.1.0")
+        self.assertEqual(data["version"], "0.2.0")
 
-        opt = requests.options(f"{self.base_url}/api/capture", timeout=3)
+        opt = requests.options(
+            f"{self.base_url}/api/capture",
+            headers={"Origin": ext_origin},
+            timeout=3,
+        )
         self.assertEqual(opt.status_code, 204)
-        self.assertEqual(opt.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertEqual(opt.headers.get("Access-Control-Allow-Origin"), ext_origin)
         self.assertIn("POST", opt.headers.get("Access-Control-Allow-Methods", ""))
+
+        # External web origins must be rejected with 403
+        evil = requests.post(
+            f"{self.base_url}/api/capture",
+            headers={"Origin": "https://evil.example"},
+            json={"expression": "test"},
+            timeout=3,
+        )
+        self.assertEqual(evil.status_code, 403)
+        self.assertIsNone(evil.headers.get("Access-Control-Allow-Origin"))
+
+        # Optional token enforcement
+        self.server.auth_token = "secret-token-123"
+        try:
+            unauth = requests.post(
+                f"{self.base_url}/api/capture",
+                json={"expression": "test"},
+                timeout=3,
+            )
+            self.assertEqual(unauth.status_code, 401)
+            authed = requests.post(
+                f"{self.base_url}/api/capture",
+                headers={"X-Hiroba-Token": "secret-token-123"},
+                json={"expression": "test"},
+                timeout=3,
+            )
+            self.assertEqual(authed.status_code, 200)
+        finally:
+            self.server.auth_token = ""
 
     def test_lookup_get_and_post_with_offset(self) -> None:
         r_get = requests.get(f"{self.base_url}/api/lookup", params={"text": "中国人"}, timeout=3)

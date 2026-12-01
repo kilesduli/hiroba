@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import html
+from html.parser import HTMLParser
 import logging
 import re
 import struct
@@ -131,38 +132,52 @@ def _fast_decrypt(data: bytes, key: bytes) -> bytes:
 # LZO decompression via system liblzo2.so.2 (ctypes) or python-lzo fallback
 # ---------------------------------------------------------------------------
 
+_PYTHON_LZO: Any = None
+_PYTHON_LZO_CHECKED = False
 _LIBLZO2: Any = None
 _LIBLZO2_CHECKED = False
+_LZO_INIT_LOCK = threading.Lock()
 
 
 def _decompress_lzo(comp_data: bytes, decomp_size: int) -> bytes:
     """Decompress MDict LZO1X block using python-lzo or system liblzo2.so.2."""
-    global _LIBLZO2, _LIBLZO2_CHECKED
+    global _PYTHON_LZO, _PYTHON_LZO_CHECKED, _LIBLZO2, _LIBLZO2_CHECKED
 
-    try:
-        import lzo  # type: ignore[import-not-found]
+    if not _PYTHON_LZO_CHECKED:
+        with _LZO_INIT_LOCK:
+            if not _PYTHON_LZO_CHECKED:
+                try:
+                    import lzo  # type: ignore[import-not-found]
 
-        return lzo.decompress(b"\xf0" + struct.pack(">I", decomp_size) + comp_data)
-    except ImportError:
-        pass
+                    _PYTHON_LZO = lzo
+                except ImportError:
+                    _PYTHON_LZO = None
+                _PYTHON_LZO_CHECKED = True
+
+    if _PYTHON_LZO is not None:
+        return _PYTHON_LZO.decompress(b"\xf0" + struct.pack(">I", decomp_size) + comp_data)
 
     if not _LIBLZO2_CHECKED:
-        _LIBLZO2_CHECKED = True
-        for name in ("liblzo2.so.2", "liblzo2.so", "libminilzo.so.0"):
-            try:
-                lib = ctypes.CDLL(name)
-                lib.lzo1x_decompress_safe.argtypes = [
-                    ctypes.c_char_p,
-                    ctypes.c_size_t,
-                    ctypes.c_char_p,
-                    ctypes.POINTER(ctypes.c_size_t),
-                    ctypes.c_void_p,
-                ]
-                lib.lzo1x_decompress_safe.restype = ctypes.c_int
-                _LIBLZO2 = lib
-                break
-            except OSError:
-                continue
+        with _LZO_INIT_LOCK:
+            if not _LIBLZO2_CHECKED:
+                found_lib: Any = None
+                for name in ("liblzo2.so.2", "liblzo2.so", "libminilzo.so.0"):
+                    try:
+                        lib = ctypes.CDLL(name)
+                        lib.lzo1x_decompress_safe.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.c_size_t,
+                            ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_size_t),
+                            ctypes.c_void_p,
+                        ]
+                        lib.lzo1x_decompress_safe.restype = ctypes.c_int
+                        found_lib = lib
+                        break
+                    except OSError:
+                        continue
+                _LIBLZO2 = found_lib
+                _LIBLZO2_CHECKED = True
 
     if _LIBLZO2 is None:
         raise MDXError("此 MDX 词典使用 LZO 压缩，但未找到 liblzo2 或 python-lzo 库。")
@@ -205,15 +220,266 @@ def _decompress_block(block: bytes, decomp_size: int) -> bytes:
 # HTML cleanup & Japanese reading extraction from MDX definitions
 # ---------------------------------------------------------------------------
 
-_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
-_STYLE_SCRIPT_RE = re.compile(r"<(script|style|iframe|object|embed|head)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_DOC_WRAPPER_RE = re.compile(r"</?(?:html|body|!DOCTYPE[^>]*)\b[^>]*>", re.IGNORECASE)
-_ON_EVENT_RE = re.compile(r'\s+on[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
-_LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
-_BLOCK_BREAK_RE = re.compile(r"</?(?:br|p|div|li|tr|h[1-6]|dt|dd)\b[^>]*>", re.IGNORECASE)
+_ATTR_RE = re.compile(r'(\w+)=(?:"([^"]*)"|\'([^\']*)\')')
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_RT_TAG_RE = re.compile(r"<rt\b[^>]*>.*?</rt>", re.IGNORECASE | re.DOTALL)
 _LINK_REDIRECT_RE = re.compile(r"^@@@LINK=(.+)$", re.IGNORECASE)
+
+_MDX_DROP_CONTENT_TAGS = frozenset({
+    "script",
+    "style",
+    "iframe",
+    "object",
+    "embed",
+    "head",
+    "svg",
+    "math",
+    "template",
+    "form",
+    "noscript",
+    "applet",
+    "audio",
+    "video",
+    "canvas",
+})
+_MDX_VOID_TAGS = frozenset({"br", "hr", "img", "wbr"})
+_MDX_ALLOWED_TAGS = frozenset({
+    "a",
+    "abbr",
+    "b",
+    "bdi",
+    "bdo",
+    "blockquote",
+    "br",
+    "caption",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "img",
+    "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "small",
+    "span",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "wbr",
+})
+_MDX_BLOCK_BREAK_TAGS = frozenset({
+    "br",
+    "p",
+    "div",
+    "li",
+    "tr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "dt",
+    "dd",
+    "blockquote",
+    "hr",
+})
+_MDX_GLOBAL_ALLOWED_ATTRS = frozenset({
+    "class",
+    "id",
+    "lang",
+    "dir",
+    "title",
+    "colspan",
+    "rowspan",
+    "align",
+    "color",
+    "size",
+})
+_MDX_UNSAFE_CSS_RE = re.compile(
+    r"(?:url\s*\(|expression\s*\(|javascript:|vbscript:|@import|behavior\s*:|-moz-binding)",
+    re.IGNORECASE,
+)
+_MDX_SAFE_DATA_IMG_RE = re.compile(
+    r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$",
+    re.IGNORECASE,
+)
+_MDX_CTRL_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
+
+
+def _sanitize_mdx_url(value: str, *, allow_sound_entry: bool = True) -> str:
+    raw = html.unescape(value or "").strip()
+    if not raw:
+        return ""
+    compact = _MDX_CTRL_WS_RE.sub("", raw).lower()
+    if compact.startswith(("javascript:", "vbscript:", "file:")):
+        return ""
+    if compact.startswith("data:"):
+        return raw if _MDX_SAFE_DATA_IMG_RE.match(raw) else ""
+    if ":" in compact.split("/", 1)[0]:
+        scheme = compact.split(":", 1)[0]
+        allowed = {"http", "https", "mailto"}
+        if allow_sound_entry:
+            allowed |= {"entry", "sound", "bword"}
+        if scheme not in allowed:
+            return ""
+    return raw
+
+
+def _sanitize_mdx_style(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw or _MDX_UNSAFE_CSS_RE.search(raw):
+        return ""
+    return raw
+
+
+class _MDXHTMLSanitizer(HTMLParser):
+    """Allowlist HTML sanitizer & plain-text extractor for untrusted MDX definitions."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._html_parts: list[str] = []
+        self._plain_parts: list[str] = []
+        self._drop_stack: list[str] = []
+        self._rt_depth: int = 0
+        self._open_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._drop_stack:
+            if t in _MDX_DROP_CONTENT_TAGS:
+                self._drop_stack.append(t)
+            return
+        if t in _MDX_DROP_CONTENT_TAGS:
+            self._drop_stack.append(t)
+            return
+        if t == "rt":
+            self._rt_depth += 1
+        if t in _MDX_BLOCK_BREAK_TAGS:
+            self._plain_parts.append("\n")
+        if t not in _MDX_ALLOWED_TAGS:
+            return
+
+        safe_attrs: list[str] = []
+        for attr_name, attr_val in attrs:
+            if not attr_name:
+                continue
+            k = attr_name.lower()
+            if k.startswith("on"):
+                continue
+            v = "" if attr_val is None else attr_val
+            if k in _MDX_GLOBAL_ALLOWED_ATTRS or (k.startswith("data-") and len(k) > 5):
+                safe_attrs.append(f'{k}="{html.escape(v, quote=True)}"')
+            elif k == "style":
+                clean_style = _sanitize_mdx_style(v)
+                if clean_style:
+                    safe_attrs.append(f'style="{html.escape(clean_style, quote=True)}"')
+            elif k == "href" and t == "a":
+                clean_url = _sanitize_mdx_url(v, allow_sound_entry=True)
+                if clean_url:
+                    safe_attrs.append(f'href="{html.escape(clean_url, quote=True)}"')
+            elif k == "src" and t == "img":
+                clean_url = _sanitize_mdx_url(v, allow_sound_entry=False)
+                if clean_url:
+                    safe_attrs.append(f'src="{html.escape(clean_url, quote=True)}"')
+            elif k == "alt" and t == "img":
+                safe_attrs.append(f'alt="{html.escape(v, quote=True)}"')
+
+        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
+        if t in _MDX_VOID_TAGS:
+            self._html_parts.append(f"<{t}{attr_str}>")
+        else:
+            self._html_parts.append(f"<{t}{attr_str}>")
+            self._open_tags.append(t)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _MDX_DROP_CONTENT_TAGS:
+            return
+        self.handle_starttag(tag, attrs)
+        if t not in _MDX_VOID_TAGS and self._open_tags and self._open_tags[-1] == t:
+            self._open_tags.pop()
+            self._html_parts.append(f"</{t}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._drop_stack:
+            if t in self._drop_stack:
+                while self._drop_stack:
+                    popped = self._drop_stack.pop()
+                    if popped == t:
+                        break
+            return
+        if t == "rt" and self._rt_depth > 0:
+            self._rt_depth -= 1
+        if t in _MDX_BLOCK_BREAK_TAGS:
+            self._plain_parts.append("\n")
+        if t in _MDX_ALLOWED_TAGS and t not in _MDX_VOID_TAGS and t in self._open_tags:
+            while self._open_tags:
+                popped = self._open_tags.pop()
+                self._html_parts.append(f"</{popped}>")
+                if popped == t:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._drop_stack or not data:
+            return
+        self._html_parts.append(html.escape(data, quote=False))
+        if self._rt_depth == 0:
+            self._plain_parts.append(data)
+
+    def finalize(self) -> tuple[list[str], str]:
+        while self._open_tags:
+            self._html_parts.append(f"</{self._open_tags.pop()}>")
+        cleaned_html = "".join(self._html_parts).strip()
+        plain_src = "".join(self._plain_parts)
+        lines: list[str] = []
+        for raw_line in plain_src.splitlines():
+            line = re.sub(r"\s+", " ", raw_line).strip()
+            if line:
+                lines.append(line)
+        safe_html = f'<div class="mdx-entry">{cleaned_html}</div>' if cleaned_html else ""
+        return lines, safe_html
 
 # Common Japanese dictionary reading patterns in MDX HTML/text
 _READING_HEAD_RE = re.compile(r"^([\u3040-\u309f\u30a0-\u30ffー・‐\-\s]{1,30})\s*[【〔《（「]")
@@ -252,27 +518,13 @@ def extract_mdx_reading(headword: str, raw_html: str, plain_text: str) -> str:
 
 
 def sanitize_mdx_html(raw_html: str) -> tuple[list[str], str]:
-    """Convert raw MDX entry HTML into (plain_lines, safe_html) for Lapis Glossary."""
-    cleaned = _STYLE_SCRIPT_RE.sub("", raw_html)
-    cleaned = _DOC_WRAPPER_RE.sub("", cleaned)
-    cleaned = _LINK_TAG_RE.sub("", cleaned)
-    cleaned = _ON_EVENT_RE.sub("", cleaned)
-    cleaned = re.sub(r'(?i)(href|src)\s*=\s*["\']\s*javascript:[^"\']*["\']', "", cleaned)
-
-    # Plain-text lines (drop <rt> furigana annotations so summaries stay readable)
-    plain_src = _RT_TAG_RE.sub("", cleaned)
-    plain_src = _BLOCK_BREAK_RE.sub("\n", plain_src)
-    plain_src = _HTML_TAG_RE.sub("", plain_src)
-    plain_src = html.unescape(plain_src)
-
-    lines: list[str] = []
-    for raw_line in plain_src.splitlines():
-        line = re.sub(r"\s+", " ", raw_line).strip()
-        if line:
-            lines.append(line)
-
-    safe_html = f'<div class="mdx-entry">{cleaned.strip()}</div>' if cleaned.strip() else ""
-    return lines, safe_html
+    """Convert raw MDX entry HTML into (plain_lines, safe_html) using an allowlist parser."""
+    if not raw_html:
+        return [], ""
+    parser = _MDXHTMLSanitizer()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.finalize()
 
 
 def _hiragana_to_katakana(text: str) -> str:
@@ -345,10 +597,12 @@ class _BaseMDictReader:
 
         self._is_mdd = is_mdd
         self._lock = threading.RLock()
+        self._fh: Any = None
         self._block_cache_size = max(4, block_cache_size)
         self._block_cache: OrderedDict[int, bytes] = OrderedDict()
         self._key_block_cache_size = max(4, key_block_cache_size)
         self._key_block_cache: OrderedDict[int, list[tuple[int, str]]] = OrderedDict()
+        self._key_block_index_cache: OrderedDict[int, dict[str, list[int]]] = OrderedDict()
 
         # Header & section layout
         self._version: float = 2.0
@@ -377,10 +631,22 @@ class _BaseMDictReader:
     def entry_count(self) -> int:
         return self.metadata.entry_count
 
+    def _ensure_fh(self) -> Any:
+        if self._fh is None or self._fh.closed:
+            self._fh = self.path.open("rb")
+        return self._fh
+
     def close(self) -> None:
         with self._lock:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+                self._fh = None
             self._block_cache.clear()
             self._key_block_cache.clear()
+            self._key_block_index_cache.clear()
 
     # ------------------------------------------------------------------
     # Structure & Index Parsing
@@ -467,7 +733,7 @@ class _BaseMDictReader:
 
     @staticmethod
     def _parse_header_attrs(header_xml: str) -> dict[str, str]:
-        return {k: v for k, v in _ATTR_RE.findall(header_xml)}
+        return {k: (v1 or v2) for k, v1, v2 in _ATTR_RE.findall(header_xml)}
 
     def _read_number(self, data: bytes, pos: int) -> tuple[int, int]:
         val = struct.unpack_from(self._number_format, data, pos)[0]
@@ -642,14 +908,30 @@ class _BaseMDictReader:
                 return cached
 
             file_off, comp_size, decomp_size, _f_low, _l_low = self._key_blocks[block_idx]
-            with self.path.open("rb") as f:
-                f.seek(file_off)
-                raw = f.read(comp_size)
+            fh = self._ensure_fh()
+            fh.seek(file_off)
+            raw = fh.read(comp_size)
             entries = self._split_key_block(_decompress_block(raw, decomp_size))
             self._key_block_cache[block_idx] = entries
             if len(self._key_block_cache) > self._key_block_cache_size:
-                self._key_block_cache.popitem(last=False)
+                evicted_idx, _ = self._key_block_cache.popitem(last=False)
+                self._key_block_index_cache.pop(evicted_idx, None)
             return entries
+
+    def _get_key_block_lower_index(self, block_idx: int) -> tuple[list[tuple[int, str]], dict[str, list[int]]]:
+        with self._lock:
+            entries = self._read_key_block_entries(block_idx)
+            idx_map = self._key_block_index_cache.get(block_idx)
+            if idx_map is not None:
+                self._key_block_index_cache.move_to_end(block_idx)
+                return entries, idx_map
+            idx_map = {}
+            for j, (_rec_start, kw) in enumerate(entries):
+                idx_map.setdefault(kw.lower(), []).append(j)
+            self._key_block_index_cache[block_idx] = idx_map
+            if len(self._key_block_index_cache) > self._key_block_cache_size:
+                self._key_block_index_cache.popitem(last=False)
+            return entries, idx_map
 
     def _get_next_block_first_rec_id(self, next_block_idx: int) -> int:
         if next_block_idx >= len(self._key_blocks):
@@ -658,9 +940,12 @@ class _BaseMDictReader:
         return entries[0][0] if entries else -1
 
     def _candidate_key_blocks_for(self, target_low: str) -> list[int]:
-        """Return 1-3 key block indices that could contain ``target_low``."""
+        """Return 1-3 key block indices that could contain ``target_low``, short-circuiting out-of-range misses."""
         n = len(self._key_block_firsts)
         if n == 0:
+            return []
+        # Fast out-of-range rejection (e.g. English query against a Japanese MDX dict or vice versa)
+        if target_low < self._key_blocks[0][3] or target_low > self._key_blocks[-1][4]:
             return []
         idx = bisect.bisect_right(self._key_block_firsts, target_low) - 1
         cands: list[int] = []
@@ -668,11 +953,10 @@ class _BaseMDictReader:
             # Include previous block when boundary keys share lowercase prefix/ties
             if idx > 0 and self._key_blocks[idx - 1][4] >= target_low:
                 cands.append(idx - 1)
-            cands.append(idx)
-        if idx + 1 < n and self._key_blocks[idx + 1][3] <= target_low:
+            if self._key_blocks[idx][4] >= target_low:
+                cands.append(idx)
+        if idx + 1 < n and self._key_blocks[idx + 1][3] <= target_low <= self._key_blocks[idx + 1][4]:
             cands.append(idx + 1)
-        elif not cands:
-            cands.append(0)
         return cands
 
     def _find_ranges_on_demand(
@@ -681,7 +965,7 @@ class _BaseMDictReader:
         *,
         case_sensitive: bool = False,
     ) -> list[tuple[str, int, int]]:
-        """Locate ``(matched_kw, rec_start, rec_end)`` via key-block bisect."""
+        """Locate ``(matched_kw, rec_start, rec_end)`` via key-block bisect + O(1) block dict."""
         target = key.strip()
         if not target:
             return []
@@ -691,22 +975,21 @@ class _BaseMDictReader:
         ci_hits: list[tuple[str, int, int]] = []
 
         for b_idx in self._candidate_key_blocks_for(target_low):
-            entries = self._read_key_block_entries(b_idx)
+            entries, idx_map = self._get_key_block_lower_index(b_idx)
+            positions = idx_map.get(target_low)
+            if not positions:
+                continue
             total = len(entries)
-            for j, (rec_start, kw) in enumerate(entries):
+            for j in positions:
+                rec_start, kw = entries[j]
+                rec_end = (
+                    entries[j + 1][0]
+                    if j + 1 < total
+                    else self._get_next_block_first_rec_id(b_idx + 1)
+                )
                 if kw == target:
-                    rec_end = (
-                        entries[j + 1][0]
-                        if j + 1 < total
-                        else self._get_next_block_first_rec_id(b_idx + 1)
-                    )
                     exact_hits.append((kw, rec_start, rec_end))
-                elif not case_sensitive and kw.lower() == target_low:
-                    rec_end = (
-                        entries[j + 1][0]
-                        if j + 1 < total
-                        else self._get_next_block_first_rec_id(b_idx + 1)
-                    )
+                elif not case_sensitive:
                     ci_hits.append((kw, rec_start, rec_end))
 
         return exact_hits if exact_hits else ci_hits
@@ -750,9 +1033,9 @@ class _BaseMDictReader:
                 return cached
 
             file_offset, comp_size, decomp_size = self._rec_blocks[block_idx]
-            with self.path.open("rb") as f:
-                f.seek(file_offset)
-                raw_block = f.read(comp_size)
+            fh = self._ensure_fh()
+            fh.seek(file_offset)
+            raw_block = fh.read(comp_size)
             data = _decompress_block(raw_block, decomp_size)
 
             self._block_cache[block_idx] = data

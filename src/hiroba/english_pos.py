@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections import OrderedDict
 from typing import Any, Callable
 
@@ -139,7 +140,7 @@ _EN_COMMON_FINITE_VERBS = frozenset(
         "enjoy", "enjoyed", "enjoys", "prefer", "preferred", "prefers",
         "run", "ran", "runs", "walk", "walked", "walks", "speak", "spoke", "speaks",
         "talk", "talked", "talks", "work", "worked", "works", "move", "moved", "moves",
-        "saw", "heard", "watched", "noticed", "remembered", "forgot", "chose", "sent",
+        "heard", "watched", "noticed", "remembered", "forgot", "chose", "sent",
     }
 )
 _NOUN_SUFFIXES = (
@@ -175,8 +176,10 @@ def _looks_like_noun_dictionary_free(tok: SentenceToken | None) -> bool:
         return False
     if low.endswith("ly") and len(low) > 4:
         return False
-    if low.endswith(_NOUN_SUFFIXES):
-        return True
+    if low in _EN_COMMON_FINITE_VERBS:
+        return False
+    if low.endswith(_VERB_SUFFIXES) and len(low) > 5:
+        return False
     return True
 
 
@@ -434,6 +437,7 @@ class EnglishPOSTagger:
         self._detail: str = ""
         self._nltk_tagger_fn = nltk_tagger_fn
         self._spacy_nlp = spacy_nlp
+        self._cache_lock = threading.Lock()
         self._infer_cache: OrderedDict[tuple[str, str, tuple[str, ...], bool], tuple[str | None, str]] = OrderedDict()
         self._detect_backend(backend_override=backend_override)
 
@@ -581,10 +585,11 @@ class EnglishPOSTagger:
             tuple(candidate_poses),
             bool(use_external),
         )
-        cached = self._infer_cache.get(cache_key)
-        if cached is not None:
-            self._infer_cache.move_to_end(cache_key)
-            return cached
+        with self._cache_lock:
+            cached = self._infer_cache.get(cache_key)
+            if cached is not None:
+                self._infer_cache.move_to_end(cache_key)
+                return cached
 
         idx = _find_target_token_index(tokens, word, sentence)
         if idx is None:
@@ -622,26 +627,30 @@ class EnglishPOSTagger:
                 )
             result = (rule_pos, "builtin")
 
-        self._infer_cache[cache_key] = result
-        if len(self._infer_cache) > 128:
-            self._infer_cache.popitem(last=False)
+        with self._cache_lock:
+            self._infer_cache[cache_key] = result
+            if len(self._infer_cache) > 128:
+                self._infer_cache.popitem(last=False)
         return result
 
 
 _DEFAULT_TAGGER: EnglishPOSTagger | None = None
+_DEFAULT_TAGGER_LOCK = threading.Lock()
 
 
 def get_english_pos_tagger() -> EnglishPOSTagger:
     """Return process-wide singleton EnglishPOSTagger (lazy initialized)."""
     global _DEFAULT_TAGGER
     if _DEFAULT_TAGGER is None:
-        _DEFAULT_TAGGER = EnglishPOSTagger()
+        with _DEFAULT_TAGGER_LOCK:
+            if _DEFAULT_TAGGER is None:
+                _DEFAULT_TAGGER = EnglishPOSTagger()
     return _DEFAULT_TAGGER
 
 
 def detect_english_pos_status() -> dict[str, Any]:
     """Return status metadata for Settings UI (matching detect_tokenizer_status())."""
-    tagger = EnglishPOSTagger()
+    tagger = get_english_pos_tagger()
     if tagger.backend_name == "spacy":
         name = "spaCy 英文词性标注引擎"
     elif tagger.backend_name == "nltk":

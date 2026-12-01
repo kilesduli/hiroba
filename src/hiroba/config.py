@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 def get_config_dir() -> Path:
@@ -83,6 +88,7 @@ class AppConfig:
     bridge_enabled: bool = True
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 18765
+    bridge_token: str = ""
 
     # Dictionary scan directories (path-mounted MDX folders) & tokenizer / POS engines
     mdx_folders: list[str] = field(default_factory=list)
@@ -135,17 +141,45 @@ class AppConfig:
             return cls()
         try:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Config root must be a JSON object")
             valid = {f for f in cls.__dataclass_fields__}
             filtered = {k: v for k, v in data.items() if k in valid}
             return cls(**filtered)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load config from %s: %s", cfg_path, exc)
+            try:
+                backup = cfg_path.with_name(f"{cfg_path.name}.corrupt.{int(time.time())}")
+                os.replace(cfg_path, backup)
+                logger.warning("Backed up unreadable config file to %s", backup)
+            except OSError:
+                pass
             return cls()
 
     def save(self, path: Path | None = None) -> Path:
         cfg_path = path or self.config_path()
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2),
-            encoding="utf-8",
+        payload = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{cfg_path.name}.",
+            suffix=".tmp",
+            dir=str(cfg_path.parent),
         )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, cfg_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return cfg_path

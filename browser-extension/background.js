@@ -35,14 +35,30 @@ function normalizeBridgeUrl(rawUrl) {
   }
 }
 
+let _preferLocalStorage = false;
+let _cachedSettings = null;
+const _lookupControllersByTab = new Map();
+
+if (EXT && EXT.storage && EXT.storage.onChanged) {
+  EXT.storage.onChanged.addListener(() => {
+    _cachedSettings = null;
+  });
+}
+
 function getStorageArea() {
   if (EXT && EXT.storage) {
+    if (_preferLocalStorage && EXT.storage.local) {
+      return EXT.storage.local;
+    }
     return EXT.storage.sync || EXT.storage.local;
   }
   return null;
 }
 
 function loadSettings() {
+  if (_cachedSettings) {
+    return Promise.resolve({ ..._cachedSettings });
+  }
   return new Promise((resolve) => {
     const area = getStorageArea();
     if (!area) {
@@ -53,15 +69,18 @@ function loadSettings() {
       area.get(DEFAULT_SETTINGS, (items) => {
         if (EXT.runtime && EXT.runtime.lastError) {
           if (EXT.storage.local && area !== EXT.storage.local) {
+            _preferLocalStorage = true;
             EXT.storage.local.get(DEFAULT_SETTINGS, (localItems) => {
-              resolve({ ...DEFAULT_SETTINGS, ...(localItems || {}) });
+              _cachedSettings = { ...DEFAULT_SETTINGS, ...(localItems || {}) };
+              resolve({ ..._cachedSettings });
             });
           } else {
             resolve({ ...DEFAULT_SETTINGS });
           }
           return;
         }
-        resolve({ ...DEFAULT_SETTINGS, ...(items || {}) });
+        _cachedSettings = { ...DEFAULT_SETTINGS, ...(items || {}) };
+        resolve({ ..._cachedSettings });
       });
     } catch (_) {
       resolve({ ...DEFAULT_SETTINGS });
@@ -99,11 +118,17 @@ function saveSettings(partial) {
         clean.autoEnableSites.push(trimmed);
       }
     }
+    _cachedSettings = null;
     try {
       area.set(clean, () => {
         if (EXT.runtime && EXT.runtime.lastError) {
           if (EXT.storage.local && area !== EXT.storage.local) {
+            _preferLocalStorage = true;
             EXT.storage.local.set(clean, () => {
+              if (EXT.runtime && EXT.runtime.lastError) {
+                reject(new Error(EXT.runtime.lastError.message));
+                return;
+              }
               loadSettings().then(resolve);
             });
           } else {
@@ -160,6 +185,14 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
+function buildBridgeHeaders(settings, extraHeaders) {
+  const headers = { ...(extraHeaders || {}) };
+  if (settings && typeof settings.bridgeToken === "string" && settings.bridgeToken.trim()) {
+    headers["X-Hiroba-Token"] = settings.bridgeToken.trim();
+  }
+  return headers;
+}
+
 async function callHealth(overrideUrl) {
   const settings = await loadSettings();
   const baseUrl = normalizeBridgeUrl(overrideUrl || settings.bridgeUrl);
@@ -172,7 +205,7 @@ async function callHealth(overrideUrl) {
   };
 }
 
-async function callLookup(text, offset, mode, sentence) {
+async function callLookup(text, offset, mode, sentence, tabKey) {
   const settings = await loadSettings();
   const baseUrl = normalizeBridgeUrl(settings.bridgeUrl);
   const payload = {
@@ -181,22 +214,47 @@ async function callLookup(text, offset, mode, sentence) {
     mode: mode === "prefix" ? "prefix" : "exact",
     sentence: typeof sentence === "string" ? sentence : "",
   };
-  let res = await fetchWithTimeout(
-    `${baseUrl}/api/lookup`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    },
-    4500
-  );
-  // Fallback to GET /api/lookup?text=... if server only accepts GET
-  if (!res.ok && res.status === 405) {
-    const q = encodeURIComponent(payload.text.slice(payload.offset));
-    const s = payload.sentence ? `&sentence=${encodeURIComponent(payload.sentence)}` : "";
-    res = await fetchWithTimeout(`${baseUrl}/api/lookup?text=${q}${s}`, { method: "GET" }, 4500);
+
+  let controller = null;
+  if (tabKey != null) {
+    const prev = _lookupControllersByTab.get(tabKey);
+    if (prev) {
+      try {
+        prev.abort();
+      } catch (_) {}
+    }
+    controller = new AbortController();
+    _lookupControllersByTab.set(tabKey, controller);
   }
-  return res;
+
+  try {
+    const headers = buildBridgeHeaders(settings, { "Content-Type": "application/json" });
+    const opts = {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    };
+    if (controller) {
+      opts.signal = controller.signal;
+    }
+    let res = await fetchWithTimeout(`${baseUrl}/api/lookup`, opts, 4500);
+    // Fallback to GET /api/lookup?text=... if server only accepts GET
+    if (!res.ok && res.status === 405) {
+      const q = encodeURIComponent(payload.text.slice(payload.offset));
+      const s = payload.sentence ? `&sentence=${encodeURIComponent(payload.sentence)}` : "";
+      const m = `&mode=${encodeURIComponent(payload.mode)}`;
+      res = await fetchWithTimeout(
+        `${baseUrl}/api/lookup?text=${q}${m}${s}`,
+        { method: "GET", headers: buildBridgeHeaders(settings) },
+        4500
+      );
+    }
+    return res;
+  } finally {
+    if (controller && _lookupControllersByTab.get(tabKey) === controller) {
+      _lookupControllersByTab.delete(tabKey);
+    }
+  }
 }
 
 async function callCapture(payload, endpoint) {
@@ -217,7 +275,7 @@ async function callCapture(payload, endpoint) {
     `${baseUrl}${path}`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildBridgeHeaders(settings, { "Content-Type": "application/json" }),
       body: JSON.stringify(body),
     },
     6000
@@ -360,8 +418,10 @@ if (EXT && EXT.runtime && EXT.runtime.onMessage) {
       switch (message.type) {
         case "LAPIS_HEALTH":
           return callHealth(message.bridgeUrl);
-        case "LAPIS_LOOKUP":
-          return callLookup(message.text, message.offset, message.mode, message.sentence);
+        case "LAPIS_LOOKUP": {
+          const tabKey = sender && sender.tab && typeof sender.tab.id === "number" ? sender.tab.id : null;
+          return callLookup(message.text, message.offset, message.mode, message.sentence, tabKey);
+        }
         case "LAPIS_CAPTURE":
           return callCapture(message.payload || {}, "capture");
         case "LAPIS_QUICK_ADD":

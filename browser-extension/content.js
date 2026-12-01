@@ -48,12 +48,13 @@
 
   let hoverTimer = null;
   let toastTimer = null;
+  let autoCloseTimer = null;
+  let mouseupTimer = null;
   let lastMouseX = 0;
   let lastMouseY = 0;
   let lastHoverKey = "";
   let activeLookupSeq = 0;
   let isPopupHovered = false;
-  let currentPopupState = null;
 
   // ---------------------------------------------------------------------------
   // Messaging & Settings
@@ -101,8 +102,22 @@
     });
   }
 
+  let cachedPageUrl = "";
+  let cachedPageState = null;
+
+  function invalidatePageActivationCache() {
+    cachedPageUrl = "";
+    cachedPageState = null;
+  }
+
   function getPageActivationState() {
-    return Scanner.isExtensionActiveForUrl(window.location.href, settings);
+    const href = window.location.href;
+    if (cachedPageState && cachedPageUrl === href) {
+      return cachedPageState;
+    }
+    cachedPageUrl = href;
+    cachedPageState = Scanner.isExtensionActiveForUrl(href, settings);
+    return cachedPageState;
   }
 
   function isPageActive() {
@@ -112,6 +127,7 @@
   let lastBadgeKey = "";
 
   function syncTabBadge() {
+    invalidatePageActivationCache();
     const state = getPageActivationState();
     const key = `${state.active}:${state.reason}`;
     if (key === lastBadgeKey) return;
@@ -583,7 +599,7 @@
     }
     hostEl = document.createElement("div");
     hostEl.id = "hiroba-root";
-    shadowRoot = hostEl.attachShadow({ mode: "open" });
+    shadowRoot = hostEl.attachShadow({ mode: "closed" });
 
     const style = document.createElement("style");
     style.textContent = SHADOW_CSS;
@@ -632,11 +648,14 @@
   }
 
   function hidePopup() {
+    if (autoCloseTimer) {
+      clearTimeout(autoCloseTimer);
+      autoCloseTimer = null;
+    }
     if (popupEl) {
       popupEl.classList.remove("lm-visible");
     }
     isPopupHovered = false;
-    currentPopupState = null;
     lastHoverKey = "";
   }
 
@@ -699,15 +718,12 @@
   }
 
   function flattenBlockWithOffsets(blockEl, startNode, startOffset, endNode, endOffset) {
-    if (!blockEl) {
+    if (!blockEl || !startNode || !blockEl.contains(startNode)) {
       const raw = startNode && startNode.nodeValue ? startNode.nodeValue : "";
       return { text: raw, start: startOffset || 0, end: endOffset || startOffset || 0 };
     }
 
-    let text = "";
-    let flatStart = -1;
-    let flatEnd = -1;
-
+    const MAX_WINDOW_SIDE = 320;
     const walker = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT, {
       acceptNode(n) {
         if (!n.nodeValue) return NodeFilter.FILTER_REJECT;
@@ -716,29 +732,65 @@
       },
     });
 
-    let current;
-    while ((current = walker.nextNode())) {
-      const len = current.nodeValue.length;
-      if (current === startNode) {
-        flatStart = text.length + Math.max(0, Math.min(startOffset, len));
+    // Anchor directly at startNode and expand outward within bounded character limits
+    // so huge <article>/<body> containers never get flattened completely.
+    walker.currentNode = startNode;
+    const startText = startNode.nodeValue || "";
+    const clampedStart = Math.max(0, Math.min(startOffset || 0, startText.length));
+
+    const beforeParts = [];
+    let beforeLen = 0;
+    let prev;
+    while (beforeLen < MAX_WINDOW_SIDE && (prev = walker.previousNode())) {
+      const val = prev.nodeValue || "";
+      if (!val) continue;
+      if (beforeLen + val.length > MAX_WINDOW_SIDE) {
+        const take = MAX_WINDOW_SIDE - beforeLen;
+        beforeParts.push(val.slice(val.length - take));
+        beforeLen += take;
+        break;
       }
-      if (current === endNode) {
-        flatEnd = text.length + Math.max(0, Math.min(endOffset, len));
+      beforeParts.push(val);
+      beforeLen += val.length;
+    }
+    beforeParts.reverse();
+    const prefix = beforeParts.join("");
+
+    walker.currentNode = startNode;
+    const parts = [prefix, startText];
+    const flatStart = prefix.length + clampedStart;
+    let flatEnd =
+      endNode === startNode
+        ? prefix.length + Math.max(0, Math.min(endOffset != null ? endOffset : clampedStart, startText.length))
+        : -1;
+    let afterLen = startText.length - clampedStart;
+
+    let next;
+    while ((flatEnd === -1 || afterLen < MAX_WINDOW_SIDE) && (next = walker.nextNode())) {
+      const val = next.nodeValue || "";
+      if (!val) continue;
+      const offsetBase = prefix.length + startText.length + (afterLen - (startText.length - clampedStart));
+      if (next === endNode) {
+        const clampedEnd = Math.max(0, Math.min(endOffset != null ? endOffset : val.length, val.length));
+        flatEnd = offsetBase + clampedEnd;
       }
-      text += current.nodeValue;
+      if (afterLen >= MAX_WINDOW_SIDE && flatEnd !== -1) {
+        parts.push(val.slice(0, Math.max(0, endOffset || 0)));
+        break;
+      }
+      parts.push(val);
+      afterLen += val.length;
+      if (afterLen > MAX_WINDOW_SIDE * 2 && flatEnd === -1) {
+        break;
+      }
     }
 
-    if (flatStart === -1) {
-      const fallback = startNode && startNode.nodeValue ? startNode.nodeValue : "";
-      return { text: fallback, start: startOffset || 0, end: endOffset || startOffset || 0 };
-    }
+    const text = parts.join("");
     if (flatEnd === -1) {
       flatEnd = flatStart + 1;
     }
     if (flatEnd < flatStart) {
-      const tmp = flatStart;
-      flatStart = flatEnd;
-      flatEnd = tmp;
+      return { text, start: flatEnd, end: flatStart };
     }
     return { text, start: flatStart, end: flatEnd };
   }
@@ -890,7 +942,9 @@
         triggerBtn.textContent = "✓ 已发送";
       }
       if (settings.autoCloseAfterCapture) {
-        setTimeout(() => {
+        if (autoCloseTimer) clearTimeout(autoCloseTimer);
+        autoCloseTimer = setTimeout(() => {
+          autoCloseTimer = null;
           hidePopup();
           hideSelectionPill();
         }, 420);
@@ -946,13 +1000,6 @@
     const summary = isOk
       ? Scanner.summarizeLookupResult(lookupResponse.data, queryText)
       : Scanner.summarizeLookupResult(null, queryText);
-
-    currentPopupState = {
-      summary,
-      sentence: sentence || queryText,
-      anchorX,
-      anchorY,
-    };
 
     // Header
     const header = document.createElement("div");
@@ -1283,9 +1330,11 @@
     (event) => {
       lastMouseX = event.clientX;
       lastMouseY = event.clientY;
-      if (!isPageActive()) return;
-      if (isEventInsideHost(event) || isPopupHovered) return;
+      // Cheapest check first: skip all work on normal pointer movement when modifier isn't held
       if (!Scanner.matchesModifier(event, settings.hoverModifier)) return;
+      if (isPopupHovered) return;
+      if (!isPageActive()) return;
+      if (isEventInsideHost(event)) return;
 
       clearTimeout(hoverTimer);
       const x = event.clientX;
@@ -1299,6 +1348,7 @@
 
   // Trigger immediately when user already hovers over text and presses the modifier key
   document.addEventListener("keydown", (event) => {
+    if (event.repeat) return;
     if (event.key === "Escape") {
       hidePopup();
       hideSelectionPill();
@@ -1426,7 +1476,11 @@
       hideSelectionPill();
       return;
     }
-    setTimeout(refreshSelectionPill, 25);
+    if (mouseupTimer) clearTimeout(mouseupTimer);
+    mouseupTimer = setTimeout(() => {
+      mouseupTimer = null;
+      refreshSelectionPill();
+    }, 25);
   });
 
   document.addEventListener("mousedown", (event) => {

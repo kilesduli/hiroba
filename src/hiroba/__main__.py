@@ -57,10 +57,13 @@ def _dispatch_remote_action(action: str) -> bool:
     try:
         cfg = AppConfig.load()
         if cfg.bridge_enabled:
+            headers = {"Content-Type": "application/json"}
+            if cfg.bridge_token:
+                headers["X-Hiroba-Token"] = cfg.bridge_token
             req = urllib.request.Request(
                 f"http://{cfg.bridge_host}:{cfg.bridge_port}/api/action",
                 data=json.dumps({"action": action}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=2) as resp:

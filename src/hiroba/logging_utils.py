@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from collections import deque
 from typing import Callable
@@ -12,6 +13,18 @@ LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 LOG_DATE_FORMAT = "%H:%M:%S"
 
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on", "debug"})
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.IGNORECASE), r"\1***"),
+    (re.compile(r'("(?:api[_-]?key|token|authorization)"\s*:\s*")([^"]{6,})(")', re.IGNORECASE), r"\1***\3"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask bearer tokens and JSON API keys in formatted log lines."""
+    out = text
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
 
 
 def resolve_log_level(default: int = logging.INFO) -> int:
@@ -39,19 +52,41 @@ class HirobaLogBuffer(logging.Handler):
         self._listeners: list[Callable[[str], None]] = []
         self.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def handle(self, record: logging.LogRecord) -> bool:
+        """Append record under Handler.lock, then notify listeners outside Handler.lock."""
+        rv = self.filter(record)
+        if not rv:
+            return False
+        line: str | None = None
+        listeners: list[Callable[[str], None]] = []
+        self.acquire()
         try:
-            line = self.format(record)
-        except Exception:
-            return
-        with self._lock:
-            self._lines.append(line)
-            listeners = list(self._listeners)
+            try:
+                line = redact_secrets(self.format(record))
+            except Exception:
+                self.handleError(record)
+                return True
+            with self._lock:
+                self._lines.append(line)
+                listeners = list(self._listeners)
+        finally:
+            self.release()
+
         for cb in listeners:
             try:
                 cb(line)
             except Exception:
                 pass
+        return True
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = redact_secrets(self.format(record))
+        except Exception:
+            self.handleError(record)
+            return
+        with self._lock:
+            self._lines.append(line)
 
     def get_lines(self) -> list[str]:
         with self._lock:
@@ -86,7 +121,7 @@ def setup_logging(level: int | None = None) -> HirobaLogBuffer:
     global _SETUP_DONE
     eff_level = resolve_log_level() if level is None else level
     root = logging.getLogger()
-    if not _SETUP_DONE:
+    if not _SETUP_DONE or _GLOBAL_LOG_BUFFER not in root.handlers:
         if not root.handlers:
             stream_handler = logging.StreamHandler()
             stream_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
@@ -94,8 +129,8 @@ def setup_logging(level: int | None = None) -> HirobaLogBuffer:
         if _GLOBAL_LOG_BUFFER not in root.handlers:
             root.addHandler(_GLOBAL_LOG_BUFFER)
         _SETUP_DONE = True
-    root.setLevel(eff_level)
+    # Keep third-party libraries at WARNING when HIROBA_DEBUG=1 so they don't flood the ring buffer
+    root.setLevel(max(eff_level, logging.WARNING))
     logging.getLogger("hiroba").setLevel(eff_level)
-    # Keep noisy third-party HTTP libraries quiet at WARNING
     logging.getLogger("urllib3").setLevel(logging.WARNING)
     return _GLOBAL_LOG_BUFFER

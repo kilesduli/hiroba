@@ -162,7 +162,7 @@
       summary.components.forEach((c) => {
         const chip = document.createElement("span");
         chip.className = "comp-chip";
-        chip.textContent = c.reading ? `${c.text} [${c.reading}]` : c.text;
+        chip.textContent = c.reading && c.reading !== c.text ? `${c.text} [${c.reading}]` : c.text;
         resComponents.appendChild(chip);
       });
       resComponents.hidden = false;
@@ -171,21 +171,29 @@
     }
 
     resPills.textContent = "";
-    for (const p of summary.pitches.slice(0, 3)) {
+    const seenPitch = new Set();
+    for (const p of summary.pitches.slice(0, 6)) {
       const label = Scanner.formatPitchLabel(p.position, p.reading || summary.reading);
-      if (!label) continue;
+      if (!label || seenPitch.has(label)) continue;
+      seenPitch.add(label);
       const el = document.createElement("span");
       el.className = "pill";
       el.textContent = label;
       resPills.appendChild(el);
+      if (seenPitch.size >= 3) break;
     }
-    for (const f of summary.frequencies.slice(0, 2)) {
+    const seenFreq = new Set();
+    for (const f of summary.frequencies.slice(0, 4)) {
       const val = f.display_value || (f.value != null ? String(f.value) : "");
       if (!val) continue;
+      const textVal = f.dictionary ? `${f.dictionary}: ${val}` : val;
+      if (seenFreq.has(textVal)) continue;
+      seenFreq.add(textVal);
       const el = document.createElement("span");
       el.className = "pill";
-      el.textContent = f.dictionary ? `${f.dictionary}: ${val}` : val;
+      el.textContent = textVal;
       resPills.appendChild(el);
+      if (seenFreq.size >= 2) break;
     }
     resPills.hidden = resPills.childElementCount === 0;
 
@@ -201,7 +209,15 @@
           row.appendChild(badge);
         }
         const txt = document.createElement("span");
-        txt.textContent = Array.isArray(e.glossary_text) ? e.glossary_text.slice(0, 3).join("; ") : "";
+        let lines = [];
+        if (Array.isArray(e.clean_lines) && e.clean_lines.length > 0) {
+          lines = e.clean_lines;
+        } else if (typeof e.summary === "string" && e.summary.trim()) {
+          lines = e.summary.split(/\r?\n/).filter(Boolean);
+        } else if (Array.isArray(e.glossary_text)) {
+          lines = Scanner.filterCleanGlossaryLines(e.glossary_text, e.expression || summary.expression);
+        }
+        txt.textContent = lines.slice(0, 3).join("; ");
         row.appendChild(txt);
         resDefs.appendChild(row);
       }
@@ -215,7 +231,7 @@
     } else {
       const row = document.createElement("div");
       row.className = "def-item";
-      row.textContent = "词典未命中，仍可直接发送到 Lapis 桌面端制卡。";
+      row.textContent = "词典未命中，仍可直接发送到 Hiroba 桌面端制卡。";
       resDefs.appendChild(row);
     }
 

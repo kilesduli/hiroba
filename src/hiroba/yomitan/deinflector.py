@@ -342,6 +342,10 @@ def _build_rules() -> list[_Rule]:
 
 
 _RULES: list[_Rule] = _build_rules()
+_RULES_BY_LAST_CHAR: dict[str, list[_Rule]] = {}
+for _r in _RULES:
+    if _r.kana_in:
+        _RULES_BY_LAST_CHAR.setdefault(_r.kana_in[-1], []).append(_r)
 
 
 def deinflect(text: str, max_depth: int = 5) -> list[DeinflectionCandidate]:
@@ -357,7 +361,6 @@ def deinflect(text: str, max_depth: int = 5) -> list[DeinflectionCandidate]:
         DeinflectionCandidate(term=text, rules=frozenset(), reasons=[])
     ]
     seen_states: set[tuple[str, frozenset[str]]] = {(text, frozenset())}
-    seen_output: set[tuple[str, frozenset[str]]] = {(text, frozenset())}
 
     queue: deque[tuple[str, frozenset[str], list[str], int]] = deque(
         [(text, frozenset(), [], 0)]
@@ -365,10 +368,10 @@ def deinflect(text: str, max_depth: int = 5) -> list[DeinflectionCandidate]:
 
     while queue:
         cur_term, cur_rules, cur_reasons, depth = queue.popleft()
-        if depth >= max_depth:
+        if depth >= max_depth or not cur_term:
             continue
 
-        for rule in _RULES:
+        for rule in _RULES_BY_LAST_CHAR.get(cur_term[-1], ()):
             # Rule applicability:
             # - If cur_rules is empty (initial surface form), any rule can start.
             # - Otherwise, the rule's expected input condition must overlap cur_rules.
@@ -399,15 +402,13 @@ def deinflect(text: str, max_depth: int = 5) -> list[DeinflectionCandidate]:
 
             new_reasons = cur_reasons + [rule.reason]
             if rule.rules_out & DICT_RULES:
-                if state not in seen_output:
-                    seen_output.add(state)
-                    results.append(
-                        DeinflectionCandidate(
-                            term=new_term,
-                            rules=rule.rules_out & DICT_RULES,
-                            reasons=new_reasons,
-                        )
+                results.append(
+                    DeinflectionCandidate(
+                        term=new_term,
+                        rules=rule.rules_out & DICT_RULES,
+                        reasons=new_reasons,
                     )
+                )
 
             queue.append((new_term, rule.rules_out, new_reasons, depth + 1))
 
