@@ -59,22 +59,44 @@
   // Messaging & Settings
   // ---------------------------------------------------------------------------
 
+  function normalizeRuntimeError(rawError) {
+    const msg = String(rawError || "");
+    const low = msg.toLowerCase();
+    if (
+      low.includes("extension context invalidated") ||
+      low.includes("extension runtime unavailable") ||
+      low.includes("receiving end does not exist") ||
+      low.includes("message port closed")
+    ) {
+      return "未连接（插件已重载，请刷新当前网页后重试）";
+    }
+    return msg || "未连接到 Hiroba 桌面端，请确认桌面应用已启动。";
+  }
+
   function sendBgMessage(msg) {
     return new Promise((resolve) => {
       if (!EXT || !EXT.runtime || !EXT.runtime.sendMessage) {
-        resolve({ ok: false, error: "Extension runtime unavailable" });
+        resolve({ ok: false, offline: true, error: normalizeRuntimeError("Extension runtime unavailable") });
         return;
       }
       try {
         EXT.runtime.sendMessage(msg, (response) => {
-          if (EXT.runtime.lastError) {
-            resolve({ ok: false, error: EXT.runtime.lastError.message });
+          if (EXT.runtime && EXT.runtime.lastError) {
+            resolve({
+              ok: false,
+              offline: true,
+              error: normalizeRuntimeError(EXT.runtime.lastError.message),
+            });
             return;
           }
-          resolve(response || { ok: false, error: "Empty response" });
+          resolve(response || { ok: false, offline: true, error: "未连接到 Hiroba 桌面端，请确认桌面应用已启动。" });
         });
       } catch (err) {
-        resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+        resolve({
+          ok: false,
+          offline: true,
+          error: normalizeRuntimeError(err && err.message ? err.message : err),
+        });
       }
     });
   }

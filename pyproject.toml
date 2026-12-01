@@ -51,3 +51,6 @@ hiroba-setup = "hiroba.setup_deps:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"hiroba.ui" = ["*.css"]

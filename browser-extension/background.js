@@ -152,8 +152,8 @@ async function fetchWithTimeout(url, options, timeoutMs) {
       status: 0,
       offline: true,
       error: isAbort
-        ? "连接 Hiroba 超时，请确认桌面应用已启动。"
-        : "无法连接到 Hiroba 桌面端，请确认桌面应用已启动且监听端口正确。",
+        ? "未连接到 Hiroba 桌面端（连接超时，请确认桌面应用已启动）。"
+        : "未连接到 Hiroba 桌面端，请确认桌面应用已启动且监听端口正确。",
     };
   } finally {
     clearTimeout(timer);
