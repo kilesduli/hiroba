@@ -245,7 +245,7 @@ class MainWindowLayoutMixin:
         self.audio_clear_btn.add_css_class("flat")
         self.audio_clear_btn.add_css_class("tiny-btn")
         self.audio_clear_btn.set_tooltip_text("移除音频附件")
-        self.audio_clear_btn.connect("clicked", lambda *_: self.set_audio_attachment(None))
+        self.audio_clear_btn.connect("clicked", lambda *_: self._on_clear_audio_clicked())
         self.audio_badge_box.append(self.audio_badge_label)
         self.audio_badge_box.append(self.audio_clear_btn)
 

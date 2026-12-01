@@ -16,7 +16,11 @@ from gi.repository import Adw, Gio, GLib
 from hiroba.config import AppConfig
 from hiroba.models import CapturePayload, CardType, LookupResult
 from hiroba.services.card_builder import build_quick_add_draft, is_llm_configured
-from hiroba.services.enrichment import enrich_note_pitch
+from hiroba.services.enrichment import (
+    attach_audio_to_anki_note,
+    enrich_note_pitch,
+    resolve_word_audio_file,
+)
 from hiroba.ui.main_window import MainWindow, load_css
 from hiroba.ui.services import UIServices
 
@@ -439,6 +443,8 @@ class HirobaApplication(Adw.Application):
             anki = services.anki if services is not None else None
             lookup_engine = services.lookup_engine if services is not None else None
             llm = services.llm if services is not None else None
+            audio_service = services.audio if services is not None else None
+            db = services.db if services is not None else None
 
         if services is None or anki is None:
             return {"ok": False, "error": "AnkiConnect 未初始化"}
@@ -447,7 +453,13 @@ class HirobaApplication(Adw.Application):
         if not expr:
             return {"ok": False, "error": "词条为空"}
 
-        draft = build_quick_add_draft(payload, cfg, lookup_engine=lookup_engine)
+        exact_entries: list[Any] = []
+        draft = build_quick_add_draft(
+            payload,
+            cfg,
+            lookup_engine=lookup_engine,
+            exact_entries_out=exact_entries,
+        )
         try:
             note_id = anki.add_lapis_note(draft)
             if (
@@ -480,6 +492,57 @@ class HirobaApplication(Adw.Application):
                         logger.warning("[声调补充] 快捷卡片 #%d 失败: %s", note_id, exc)
 
                 threading.Thread(target=_enrich, daemon=True).start()
+
+            # Background word audio enrichment for quick-add cards
+            cfg_audio_src = (cfg.audio_source or "auto").strip().lower()
+            audio_enabled = cfg_audio_src != "none" and not (
+                cfg_audio_src == "auto" and not getattr(cfg, "audio_enabled_sources", ["jpod101"])
+            )
+            if (
+                audio_enabled
+                and draft.card_type != CardType.SENTENCE
+                and hasattr(anki, "store_media_file_from_path")
+                and hasattr(anki, "update_note_fields")
+                and (audio_service is not None or db is not None)
+            ):
+                pref_accent = getattr(cfg, "english_accent", "us") if draft.language == "en" else ""
+
+                def _enrich_audio() -> None:
+                    try:
+                        audio_path, actual_src, _eff_r = resolve_word_audio_file(
+                            expr,
+                            reading=draft.expression_reading,
+                            language=draft.language,
+                            source=cfg_audio_src,
+                            try_mdx=True,
+                            db=db,
+                            lookup_engine=lookup_engine,
+                            audio_service=audio_service,
+                            entries=exact_entries or None,
+                            preferred_accent=pref_accent,
+                        )
+                        if audio_path is not None:
+                            attached = attach_audio_to_anki_note(
+                                anki,
+                                note_id,
+                                audio_path,
+                                model_name=draft.model_name,
+                                language=draft.language,
+                            )
+                            if attached is not None:
+                                audio_field, stored = attached
+                                logger.info(
+                                    "[音频补充] 已为快捷卡片 #%d (%s) 回写音频: %s=[sound:%s] (%s)",
+                                    note_id,
+                                    expr,
+                                    audio_field,
+                                    stored,
+                                    actual_src or "audio",
+                                )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[音频补充] 快捷卡片 #%d (%s) 失败: %s", note_id, expr, exc)
+
+                threading.Thread(target=_enrich_audio, daemon=True).start()
             return {"ok": True, "note_id": note_id}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}

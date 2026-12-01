@@ -30,6 +30,7 @@ from hiroba.ui.main import (
     CARD_TYPE_ITEMS,
     QUICK_AUDIO_SOURCES,
     _CONCRETE_AUDIO_SOURCE_IDS,
+    _InFlightAudioFetch,
     MainWindowAnkiWorkflowMixin,
     MainWindowAudioMixin,
     MainWindowLayoutMixin,
@@ -102,6 +103,9 @@ class MainWindow(
         self._last_audio_key: tuple[str, str, str] | None = None
         self._current_audio_source: str = self._default_concrete_audio_source()
         self._audio_source_overridden: bool = False
+        self._audio_fetch_gen: int = 0
+        self._inflight_audio_fetch: _InFlightAudioFetch | None = None
+        self._audio_cleared_by_user: bool = False
         self._recording_session: Any | None = None
         self._picture_path: str | None = None
         self._pitch_position_html: str = ""
@@ -377,6 +381,13 @@ class MainWindow(
 
     def _on_expression_changed(self, _entry: Gtk.Entry) -> None:
         expr = self.expression_entry.get_text().strip()
+        if self._audio_attached_expr and expr != self._audio_attached_expr:
+            if self._current_audio_source != "local":
+                self.set_audio_attachment(None)
+        if self._inflight_audio_fetch is not None and self._inflight_audio_fetch.expr != expr:
+            self._audio_fetch_gen += 1
+            self._inflight_audio_fetch = None
+        self._audio_cleared_by_user = False
         if not expr:
             self._furigana_manual = False
             self.reset_furigana_btn.set_visible(False)
@@ -539,6 +550,9 @@ class MainWindow(
         self.freq_badge.set_visible(False)
         self.dup_badge.set_visible(False)
         self.lookup_revealer.set_reveal_child(False)
+        self._audio_fetch_gen += 1
+        self._inflight_audio_fetch = None
+        self._audio_cleared_by_user = False
         self.set_audio_attachment(None)
         self._recorded_audio_path = None
         self._audio_source_overridden = False

@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hiroba.formatting import (
-    extract_local_mdx_audio,
     safe_format_pitch_fields,
     safe_parse_pitch_hint,
 )
 from hiroba.services.card_builder import is_sentence_heuristic
+from hiroba.services.enrichment import resolve_word_audio_file
 
 logger = logging.getLogger(__name__)
 
@@ -219,46 +219,24 @@ def backfill_hiroba_pitch_and_audio(
         got_audio = False
         if needs_audio:
             try:
-                audio_path: Path | None = None
                 entries = list(getattr(lres, "exact_entries", None) or [])
-                if db is not None:
-                    try:
-                        en_accent = (
-                            getattr(getattr(audio_service, "config", None), "english_accent", "us")
-                            if lang == "en"
-                            else ""
-                        )
-                        audio_path = extract_local_mdx_audio(
-                            db,
-                            lookup_engine,
-                            expr,
-                            entries=entries,
-                            preferred_accent=en_accent,
-                        )
-                    except Exception:
-                        audio_path = None
-                if audio_path is None and audio_service is not None:
-                    if hasattr(audio_service, "fetch_audio_with_source"):
-                        try:
-                            audio_path, _src = audio_service.fetch_audio_with_source(
-                                expr,
-                                reading=eff_reading,
-                                lang=lang,
-                            )
-                        except TypeError:
-                            audio_path, _src = audio_service.fetch_audio_with_source(
-                                expr,
-                                reading=eff_reading,
-                            )
-                    elif hasattr(audio_service, "fetch_audio"):
-                        try:
-                            audio_path = audio_service.fetch_audio(
-                                expr,
-                                reading=eff_reading,
-                                lang=lang,
-                            )
-                        except TypeError:
-                            audio_path = audio_service.fetch_audio(expr, reading=eff_reading)
+                en_accent = (
+                    getattr(getattr(audio_service, "config", None), "english_accent", "us")
+                    if lang == "en"
+                    else ""
+                )
+                audio_path, _src, _r = resolve_word_audio_file(
+                    expr,
+                    reading=eff_reading,
+                    language=lang,
+                    source="auto",
+                    try_mdx=True,
+                    db=db,
+                    lookup_engine=lookup_engine,
+                    audio_service=audio_service,
+                    entries=entries,
+                    preferred_accent=en_accent,
+                )
                 if audio_path is not None and Path(audio_path).is_file():
                     stored = anki.store_media_file_from_path(audio_path)
                     updates[audio_field] = f"[sound:{stored}]"

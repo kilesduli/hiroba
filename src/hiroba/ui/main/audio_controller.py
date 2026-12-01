@@ -25,10 +25,12 @@ from hiroba.models import (
     apply_bold_span,
     strip_bold_tags,
 )
+from hiroba.services.enrichment import resolve_word_audio_file
 from hiroba.ui.main.helpers import (
     CARD_TYPE_ITEMS,
     QUICK_AUDIO_SOURCES,
     _CONCRETE_AUDIO_SOURCE_IDS,
+    _InFlightAudioFetch,
     _get_text,
     _set_text,
 )
@@ -49,6 +51,14 @@ logger = logging.getLogger(__name__)
 class MainWindowAudioMixin:
     """Audio source selector, local MDD/online fetch, playback, and microphone recording."""
 
+    def _on_clear_audio_clicked(self) -> None:
+        """User explicitly removed the audio attachment via the badge close button."""
+        self._audio_fetch_gen += 1
+        self._inflight_audio_fetch = None
+        self._audio_cleared_by_user = True
+        self._tasks.invalidate("audio")
+        self.set_audio_attachment(None)
+
     def set_audio_attachment(self, path: str | Path | None) -> None:
         if path is None:
             self._audio_path = None
@@ -58,6 +68,7 @@ class MainWindowAudioMixin:
             self._last_audio_key = None
             self.audio_badge_box.set_visible(False)
             return
+        self._audio_cleared_by_user = False
         p = Path(path)
         self._audio_path = str(p)
         self.audio_badge_label.set_text("♪ 已就绪")
@@ -341,67 +352,81 @@ class MainWindowAudioMixin:
         if not auto_triggered:
             self._set_busy(True, "正在获取音频...")
 
-        lang_snapshot = self._language_mode
-        overridden_snapshot = self._audio_source_overridden
-        cur_src_snapshot = self._current_audio_source
+        self._audio_cleared_by_user = False
+        self._audio_fetch_gen += 1
+        fetch_gen = self._audio_fetch_gen
+        fetch_lang = self._language_mode
+        try_mdx = bool(expr) and (
+            req_source == "mdx"
+            or (source_override is None and not self._audio_source_overridden)
+        )
+        entries_snapshot = (
+            list(self._last_lookup.exact_entries)
+            if (
+                self._last_lookup is not None
+                and self._last_lookup.exact_entries
+                and (self._last_lookup.query or "").strip().lower() == expr.strip().lower()
+            )
+            else None
+        )
+        pref_accent = (
+            getattr(self.config, "english_accent", "us") if fetch_lang == "en" else ""
+        )
+        online_req = "auto" if req_source == "mdx" else req_source
+        fallback_source = (
+            online_req
+            if online_req in _CONCRETE_AUDIO_SOURCE_IDS
+            else self._current_audio_source
+        )
+        inflight = _InFlightAudioFetch(
+            gen=fetch_gen,
+            expr=expr,
+            reading=reading,
+            language=fetch_lang,
+            req_source=req_source,
+        )
+        self._inflight_audio_fetch = inflight
 
         def _work() -> tuple[Path, str, str]:
-            eff_reading = reading
-            # Prefer embedded local MDX/MDD audio first (or when explicitly selected as 'mdx')
-            try_mdx = bool(expr) and (
-                req_source == "mdx"
-                or (source_override is None and not overridden_snapshot)
-            )
-            if try_mdx:
-                try:
-                    mdd_path = self._try_extract_local_mdx_audio(expr)
-                    if mdd_path is not None:
-                        return mdd_path, "mdx", eff_reading
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("[音频:MDD] 本地词典音频提取失败，回退在线音源: %s", exc)
-
-            online_req = "auto" if req_source == "mdx" else req_source
-
-            # JPod101 requires kana reading; if user hasn't filled reading yet, resolve via local dictionary
-            if not eff_reading and expr and self.services.lookup_engine is not None:
-                try:
-                    lres = self.services.lookup_engine.lookup(expr)
-                    if lres.suggested_reading:
-                        eff_reading = lres.suggested_reading.strip()
-                        logger.debug("[音频] 自动补全读音用于拉取音频: %r -> %r", expr, eff_reading)
-                except Exception:
-                    pass
-
-            if hasattr(audio, "fetch_audio_with_source"):
-                try:
-                    p, actual = audio.fetch_audio_with_source(
-                        expr or eff_reading,
-                        reading=eff_reading,
-                        source=online_req,
-                        lang=lang_snapshot,
-                    )
-                except TypeError:
-                    p, actual = audio.fetch_audio_with_source(
-                        expr or eff_reading,
-                        reading=eff_reading,
-                        source=online_req,
-                    )
-                return p, actual, eff_reading
             try:
-                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading, lang=lang_snapshot)
-            except TypeError:
-                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
-            actual = getattr(audio, "last_fetched_source", None) or (
-                online_req if online_req in _CONCRETE_AUDIO_SOURCE_IDS else cur_src_snapshot
-            )
-            return p, actual, eff_reading
+                p, actual, eff_reading = resolve_word_audio_file(
+                    expr,
+                    reading=reading,
+                    language=fetch_lang,
+                    source=req_source,
+                    try_mdx=try_mdx,
+                    db=self.services.db,
+                    lookup_engine=self.services.lookup_engine,
+                    audio_service=audio,
+                    entries=entries_snapshot,
+                    preferred_accent=pref_accent,
+                )
+                if p is None:
+                    raise RuntimeError("未找到可用的音频源")
+                actual_src = actual or fallback_source
+                inflight.path = p
+                inflight.actual_source = actual_src
+                inflight.eff_reading = eff_reading
+                return p, actual_src, eff_reading
+            except Exception as exc:
+                inflight.error = exc
+                raise
+            finally:
+                inflight.done.set()
 
         def _ok(res: tuple[Path, str, str]) -> None:
             from hiroba.audio.service import get_audio_source_spec
 
+            if self._inflight_audio_fetch is inflight:
+                self._inflight_audio_fetch = None
             path, actual_source, eff_reading = res
             if not auto_triggered:
                 self._set_busy(False)
+            if fetch_gen != self._audio_fetch_gen or self._destroyed:
+                return
+            cur_expr = self.expression_entry.get_text().strip()
+            if expr and cur_expr != expr:
+                return
             enabled_ids = {s[0] for s in self._get_enabled_audio_sources()}
             if actual_source in enabled_ids or actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
                 self._current_audio_source = actual_source
@@ -422,16 +447,25 @@ class MainWindowAudioMixin:
                 self.trigger_play_audio()
 
         def _err(exc: Exception) -> None:
+            if self._inflight_audio_fetch is inflight:
+                self._inflight_audio_fetch = None
             if not auto_triggered:
                 self._set_busy(False, "音频获取失败")
-                self.show_toast(f"音频获取失败: {exc}")
+                if fetch_gen == self._audio_fetch_gen and not self._destroyed:
+                    self.show_toast(f"音频获取失败: {exc}")
+
+        def _discard() -> None:
+            if self._inflight_audio_fetch is inflight:
+                self._inflight_audio_fetch = None
+            if not auto_triggered:
+                self._set_busy(False)
 
         self._tasks.submit(
             _work,
             _ok,
             _err,
             key="audio",
-            on_discard=(lambda: self._set_busy(False)) if not auto_triggered else None,
+            on_discard=_discard,
         )
 
     def trigger_play_audio(self) -> None:

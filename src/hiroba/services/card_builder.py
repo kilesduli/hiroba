@@ -113,6 +113,8 @@ def build_quick_add_draft(
     payload: CapturePayload,
     config: AppConfig,
     lookup_engine: Any | None = None,
+    *,
+    exact_entries_out: list[Any] | None = None,
 ) -> LapisNoteDraft:
     """Build a fully enriched ``LapisNoteDraft`` from a browser-extension capture payload."""
     from hiroba.language import detect_language, extract_english_pos_from_entries
@@ -136,6 +138,8 @@ def build_quick_add_draft(
     if lookup_engine is not None and expr:
         try:
             res = lookup_engine.lookup(expr)
+            if exact_entries_out is not None and res.exact_entries:
+                exact_entries_out.extend(res.exact_entries)
             if not reading and res.suggested_reading:
                 reading = res.suggested_reading
             if not definition:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import gi
@@ -60,5 +62,21 @@ def _get_text(text_view: Gtk.TextView) -> str:
 def _set_text(text_view: Gtk.TextView, text: str) -> None:
     buf = text_view.get_buffer()
     buf.set_text(text or "")
+
+
+@dataclass
+class _InFlightAudioFetch:
+    """Tracks an active background word-audio fetch so a fast Add can reuse its result."""
+
+    gen: int
+    expr: str
+    reading: str
+    language: str
+    req_source: str
+    done: threading.Event = field(default_factory=threading.Event)
+    path: Path | None = None
+    actual_source: str = ""
+    eff_reading: str = ""
+    error: Exception | None = None
 
 

@@ -15,8 +15,11 @@ from hiroba.services.card_builder import (
     resolve_note_schema,
 )
 from hiroba.services.enrichment import (
+    attach_audio_to_anki_note,
     enrich_note_pitch,
     enrich_note_sentence_translation,
+    resolve_audio_field_name,
+    resolve_word_audio_file,
 )
 
 __all__ = [
@@ -24,6 +27,7 @@ __all__ = [
     "HIROBA_ENGLISH_SCHEMA",
     "LAPIS_SCHEMA",
     "NoteModelSchema",
+    "attach_audio_to_anki_note",
     "backfill_hiroba_pitch_accents",
     "backfill_hiroba_pitch_and_audio",
     "build_quick_add_draft",
@@ -31,5 +35,7 @@ __all__ = [
     "enrich_note_sentence_translation",
     "is_llm_configured",
     "is_sentence_heuristic",
+    "resolve_audio_field_name",
     "resolve_note_schema",
+    "resolve_word_audio_file",
 ]

@@ -22,6 +22,11 @@ from hiroba.services.backfill import (
     backfill_hiroba_pitch_accents,
     backfill_hiroba_pitch_and_audio,
 )
+from hiroba.services.enrichment import (
+    attach_audio_to_anki_note,
+    resolve_audio_field_name,
+    resolve_word_audio_file,
+)
 from hiroba.ui.protocols import (
     AnkiClientProtocol,
     AudioServiceProtocol,
@@ -32,6 +37,7 @@ from hiroba.ui.protocols import (
 
 __all__ = [
     "UIServices",
+    "attach_audio_to_anki_note",
     "backfill_hiroba_pitch_accents",
     "backfill_hiroba_pitch_and_audio",
     "default_capture_screenshot",
@@ -42,6 +48,8 @@ __all__ = [
     "default_run_async",
     "default_run_ocr",
     "extract_local_mdx_audio",
+    "resolve_audio_field_name",
+    "resolve_word_audio_file",
     "safe_build_furigana",
     "safe_format_frequency_fields",
     "safe_format_glossary_html",
