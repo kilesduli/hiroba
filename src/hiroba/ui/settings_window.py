@@ -930,8 +930,8 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         # Audio Group (same drag-priority + enable/disable logic as OCR)
         self.audio_group = Adw.PreferencesGroup(
-            title="日语发音音频",
-            description="拖动重新排列顺序，按从上到下依次尝试已启用的音源",
+            title="单词发音音频",
+            description="配置英文口音偏好与日语在线音源优先级（拖动重新排列顺序）",
         )
 
         self.audio_auto_play_row = Adw.SwitchRow(
@@ -940,6 +940,18 @@ class SettingsWindow(Adw.PreferencesWindow):
         )
         self.audio_auto_play_row.set_active(bool(self.config.audio_auto_play_on_fetch))
         self.audio_group.add(self.audio_auto_play_row)
+
+        self._english_accent_codes: list[str] = ["us", "gb"]
+        self.english_accent_row = Adw.ComboRow(
+            title="英文发音口音偏好",
+            subtitle="本地 MDX/MDD 词典及在线英文发音同时包含美式与英式发音时的优先选择",
+        )
+        self.english_accent_row.set_model(
+            Gtk.StringList.new(["美式发音 (US)", "英式发音 (UK / GB)"])
+        )
+        cur_accent = (getattr(self.config, "english_accent", "us") or "us").strip().lower()
+        self.english_accent_row.set_selected(1 if cur_accent in ("gb", "uk") else 0)
+        self.audio_group.add(self.english_accent_row)
 
         from hiroba.audio.service import DEFAULT_AUDIO_SOURCE_ORDER, normalize_audio_order
 
@@ -1666,6 +1678,12 @@ class SettingsWindow(Adw.PreferencesWindow):
             sid for sid in self._audio_order if sid in self._audio_enabled
         ]
         self.config.audio_auto_play_on_fetch = bool(self.audio_auto_play_row.get_active())
+        acc_idx = self.english_accent_row.get_selected()
+        self.config.english_accent = (
+            self._english_accent_codes[acc_idx]
+            if 0 <= acc_idx < len(self._english_accent_codes)
+            else "us"
+        )
         self.config.voicevox_url = (
             self._voicevox_url_value.strip() or "http://127.0.0.1:50021"
         )

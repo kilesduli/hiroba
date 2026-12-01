@@ -275,6 +275,8 @@ def extract_local_mdx_audio(
     lookup_engine: Any | None,
     expr: str,
     entries: list[Any] | None = None,
+    *,
+    preferred_accent: str = "",
 ) -> Path | None:
     """Extract word pronunciation directly from sibling ``.mdd`` files (zero network calls)."""
     import hashlib
@@ -297,7 +299,11 @@ def extract_local_mdx_audio(
     if not eff_entries:
         return None
 
-    audio_refs = extract_audio_refs_from_entries(eff_entries, limit=4)
+    audio_refs = extract_audio_refs_from_entries(
+        eff_entries,
+        limit=4,
+        preferred_accent=preferred_accent,
+    )
     if not audio_refs:
         return None
 
@@ -551,7 +557,18 @@ def backfill_hiroba_pitch_and_audio(
                 entries = list(getattr(lres, "exact_entries", None) or [])
                 if db is not None:
                     try:
-                        audio_path = extract_local_mdx_audio(db, lookup_engine, expr, entries=entries)
+                        en_accent = (
+                            getattr(getattr(audio_service, "config", None), "english_accent", "us")
+                            if lang == "en"
+                            else ""
+                        )
+                        audio_path = extract_local_mdx_audio(
+                            db,
+                            lookup_engine,
+                            expr,
+                            entries=entries,
+                            preferred_accent=en_accent,
+                        )
                     except Exception:
                         audio_path = None
                 if audio_path is None and audio_service is not None:

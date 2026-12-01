@@ -748,6 +748,62 @@ class TestEnglishSupport(unittest.TestCase):
         finally:
             win.destroy()
 
+    def test_english_accent_preference_and_language_scoped_audio_sources(self) -> None:
+        from hiroba.audio.service import get_audio_sources_for_language
+        from hiroba.dictionaries.parsers import extract_audio_refs_from_entries
+
+        entry = TermEntry(
+            expression="pretend",
+            reading="",
+            dictionary="OALDPE",
+            glossary_html=(
+                '<div class="entry">'
+                '<a href="sound://pretend__gb_1.mp3">UK</a>'
+                '<a href="sound://pretend__us_1.mp3">US</a>'
+                '<span class="pos">verb</span><span class="def">to behave falsely</span>'
+                "</div>"
+            ),
+        )
+        # Prefer US vs GB accent
+        us_refs = extract_audio_refs_from_entries([entry], preferred_accent="us")
+        gb_refs = extract_audio_refs_from_entries([entry], preferred_accent="gb")
+        self.assertEqual(us_refs[0].accent, "us")
+        self.assertEqual(gb_refs[0].accent, "gb")
+
+        # Decoupled audio catalog: English excludes jpod101 & voicevox, keeps mdx + google_tts
+        cfg = AppConfig()
+        en_ids = [s.id for s in get_audio_sources_for_language("en", cfg)]
+        ja_ids = [s.id for s in get_audio_sources_for_language("ja", cfg)]
+        self.assertEqual(en_ids, ["mdx", "google_tts"])
+        self.assertNotIn("jpod101", en_ids)
+        self.assertNotIn("voicevox", en_ids)
+        self.assertIn("jpod101", ja_ids)
+
+        # UI: MainWindow audio popover switches cleanly between JA and EN; SettingsWindow persists accent
+        services = UIServices(
+            config=cfg,
+            audio_detect_fn=lambda _c: {},
+            run_async=lambda fn, ok=None, err=None: ok(fn()) if ok else fn(),
+        )
+        win = MainWindow(services=services, auto_refresh_anki=False)
+        try:
+            win.set_language_mode("ja")
+            self.assertIn("jpod101", win._audio_source_checks)
+            win.set_language_mode("en")
+            self.assertNotIn("jpod101", win._audio_source_checks)
+            self.assertEqual(list(win._audio_source_checks.keys()), ["mdx", "google_tts"])
+
+            sw = SettingsWindow(services=services, transient_for=win)
+            try:
+                self.assertEqual(sw.english_accent_row.get_selected(), 0)
+                sw.english_accent_row.set_selected(1)
+                sw.apply_to_config()
+                self.assertEqual(cfg.english_accent, "gb")
+            finally:
+                sw.destroy()
+        finally:
+            win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

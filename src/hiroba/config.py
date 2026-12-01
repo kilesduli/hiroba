@@ -75,6 +75,7 @@ class AppConfig:
         default_factory=lambda: ["jpod101", "voicevox", "google_tts"]
     )
     audio_auto_play_on_fetch: bool = False
+    english_accent: str = "us"  # "us" | "gb"
     voicevox_url: str = "http://127.0.0.1:50021"
     voicevox_speaker: int = 1
 

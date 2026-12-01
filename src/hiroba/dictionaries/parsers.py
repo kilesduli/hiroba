@@ -570,6 +570,24 @@ def parse_term_entries(entries: list[TermEntry], *, limit: int = 6) -> tuple[lis
     return _DEFAULT_REGISTRY.parse_entries(entries, limit=limit)
 
 
-def extract_audio_refs_from_entries(entries: list[TermEntry], *, limit: int = 4) -> list[AudioRef]:
+def extract_audio_refs_from_entries(
+    entries: list[TermEntry],
+    *,
+    limit: int = 4,
+    preferred_accent: str = "",
+) -> list[AudioRef]:
     _sections, audio_refs, _phonetic = _DEFAULT_REGISTRY.parse_entries(entries, limit=limit)
+    pref = (preferred_accent or "").strip().lower()
+    if pref == "uk":
+        pref = "gb"
+    if pref in ("us", "gb") and len(audio_refs) > 1:
+        def _rank(ref: AudioRef) -> int:
+            acc = (ref.accent or "").strip().lower()
+            if acc == pref:
+                return 0
+            if not acc:
+                return 1
+            return 2
+
+        audio_refs = sorted(audio_refs, key=_rank)
     return audio_refs

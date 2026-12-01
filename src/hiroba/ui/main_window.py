@@ -1226,24 +1226,14 @@ class MainWindow(Adw.ApplicationWindow):
         return True
 
     def _get_enabled_audio_sources(self) -> list[tuple[str, str, str]]:
-        """Return enabled concrete audio sources in the user's configured priority order."""
-        meta = {sid: (sid, short, desc) for sid, short, desc in QUICK_AUDIO_SOURCES}
-        if (self.config.audio_source or "auto").strip().lower() == "none":
-            return []
-        enabled_raw = getattr(self.config, "audio_enabled_sources", None)
-        enabled = set(meta.keys()) if enabled_raw is None else {str(x) for x in enabled_raw}
-        order_raw = getattr(self.config, "audio_source_order", None) or [s[0] for s in QUICK_AUDIO_SOURCES]
-        ordered: list[tuple[str, str, str]] = []
-        seen: set[str] = set()
-        for sid in order_raw:
-            if sid in meta and sid in enabled and sid not in seen:
-                ordered.append(meta[sid])
-                seen.add(sid)
-        for sid, short, desc in QUICK_AUDIO_SOURCES:
-            if sid in enabled and sid not in seen:
-                ordered.append((sid, short, desc))
-                seen.add(sid)
-        return ordered
+        """Return enabled audio sources for the active language mode via the decoupled audio catalog."""
+        from hiroba.audio.service import get_audio_sources_for_language
+
+        lang = getattr(self, "_language_mode", "ja")
+        return [
+            (spec.id, spec.short_label, spec.label)
+            for spec in get_audio_sources_for_language(lang, self.config)
+        ]
 
     def _build_audio_source_popover(self) -> None:
         self._audio_source_popover = Gtk.Popover()
@@ -1258,20 +1248,23 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_audio_source_button()
 
     def _default_concrete_audio_source(self) -> str:
-        cfg_src = (self.config.audio_source or "auto").strip().lower()
-        if cfg_src in _CONCRETE_AUDIO_SOURCE_IDS:
-            return cfg_src
         enabled_list = self._get_enabled_audio_sources()
+        enabled_ids = {s[0] for s in enabled_list}
+        cfg_src = (self.config.audio_source or "auto").strip().lower()
+        if cfg_src in enabled_ids:
+            return cfg_src
         if enabled_list:
             return enabled_list[0][0]
         return "none"
 
     def _sync_audio_source_button(self) -> None:
+        from hiroba.audio.service import get_audio_source_spec
+
         enabled_list = self._get_enabled_audio_sources()
         enabled_ids = {s[0] for s in enabled_list}
         has_local = bool(self._recorded_audio_path) or self._current_audio_source == "local"
 
-        # If current online source was disabled in Settings, fall back cleanly to first enabled source
+        # If current source is not valid for the active language/settings, fall back cleanly
         cur = self._current_audio_source
         if cur == "local":
             pass
@@ -1287,7 +1280,7 @@ class MainWindow(Adw.ApplicationWindow):
                 cur = "none"
                 self._current_audio_source = "none"
 
-        # Rebuild popover strictly with enabled online sources (+ local recording if present)
+        # Rebuild popover strictly with active-language enabled sources (+ local recording if present)
         self._clear_box(self._audio_source_popover_box)
         self._audio_source_checks.clear()
 
@@ -1338,23 +1331,9 @@ class MainWindow(Adw.ApplicationWindow):
             empty_lbl.set_margin_end(6)
             self._audio_source_popover_box.append(empty_lbl)
 
-        if cur == "local":
-            short_lbl = "本地"
-            full_desc = "本地录音（麦克风录制）"
-        elif cur == "mdx":
-            short_lbl = "词典"
-            full_desc = "本地 MDX/MDD 词典内置音频"
-        elif cur == "none":
-            short_lbl = "已关"
-            full_desc = "所有在线音源已关闭（可在设置中开启或使用麦克风录音）"
-        else:
-            short_lbl = "JPod"
-            full_desc = "选择音频来源"
-            for src_id, short, desc in QUICK_AUDIO_SOURCES:
-                if src_id == cur:
-                    short_lbl = short
-                    full_desc = desc
-                    break
+        spec = get_audio_source_spec(cur, self._language_mode)
+        short_lbl = spec.short_label if spec else "音源"
+        full_desc = spec.label if spec else "选择音频来源"
 
         self.audio_source_btn.set_label(short_lbl)
         self.audio_source_btn.set_tooltip_text(f"当前音频来源：{full_desc}（点击切换其他音源）")
@@ -1371,7 +1350,8 @@ class MainWindow(Adw.ApplicationWindow):
                     self.trigger_play_audio()
             return
 
-        if source_id not in _CONCRETE_AUDIO_SOURCE_IDS:
+        valid_ids = {s[0] for s in self._get_enabled_audio_sources()} | _CONCRETE_AUDIO_SOURCE_IDS
+        if source_id not in valid_ids:
             return
         self._current_audio_source = source_id
         self._audio_source_overridden = True
@@ -2524,11 +2504,15 @@ class MainWindow(Adw.ApplicationWindow):
             and (self._last_lookup.query or "").strip().lower() == expr.strip().lower()
         ):
             entries = list(self._last_lookup.exact_entries)
+        pref_accent = (
+            getattr(self.config, "english_accent", "us") if self._language_mode == "en" else ""
+        )
         return extract_local_mdx_audio(
             self.services.db,
             self.services.lookup_engine,
             expr,
             entries=entries,
+            preferred_accent=pref_accent,
         )
 
     def trigger_fetch_audio(
@@ -2591,14 +2575,20 @@ class MainWindow(Adw.ApplicationWindow):
 
         def _work() -> tuple[Path, str, str]:
             eff_reading = reading
-            # Prefer embedded local MDX/MDD audio first (zero network latency & traffic)
-            if source_override is None and not self._audio_source_overridden and expr:
+            # Prefer embedded local MDX/MDD audio first (or when explicitly selected as 'mdx')
+            try_mdx = bool(expr) and (
+                req_source == "mdx"
+                or (source_override is None and not self._audio_source_overridden)
+            )
+            if try_mdx:
                 try:
                     mdd_path = self._try_extract_local_mdx_audio(expr)
                     if mdd_path is not None:
                         return mdd_path, "mdx", eff_reading
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("[音频:MDD] 本地词典音频提取失败，回退在线音源: %s", exc)
+
+            online_req = "auto" if req_source == "mdx" else req_source
 
             # JPod101 requires kana reading; if user hasn't filled reading yet, resolve via local dictionary
             if not eff_reading and expr and self.services.lookup_engine is not None:
@@ -2615,14 +2605,14 @@ class MainWindow(Adw.ApplicationWindow):
                     p, actual = audio.fetch_audio_with_source(
                         expr or eff_reading,
                         reading=eff_reading,
-                        source=req_source,
+                        source=online_req,
                         lang=self._language_mode,
                     )
                 except TypeError:
                     p, actual = audio.fetch_audio_with_source(
                         expr or eff_reading,
                         reading=eff_reading,
-                        source=req_source,
+                        source=online_req,
                     )
                 return p, actual, eff_reading
             try:
@@ -2630,23 +2620,25 @@ class MainWindow(Adw.ApplicationWindow):
             except TypeError:
                 p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
             actual = getattr(audio, "last_fetched_source", None) or (
-                req_source if req_source in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
+                online_req if online_req in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
             )
             return p, actual, eff_reading
 
         def _ok(res: tuple[Path, str, str]) -> None:
+            from hiroba.audio.service import get_audio_source_spec
+
             path, actual_source, eff_reading = res
             if not auto_triggered:
                 self._set_busy(False)
-            if actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
+            enabled_ids = {s[0] for s in self._get_enabled_audio_sources()}
+            if actual_source in enabled_ids or actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
                 self._current_audio_source = actual_source
                 self._sync_audio_source_button()
-            elif actual_source == "mdx":
-                self.audio_source_btn.set_label("词典")
-                self.audio_source_btn.set_tooltip_text("当前音频来源：本地 MDX/MDD 词典内置音频（零网络请求）")
-            elif actual_source == "en_dict":
-                self.audio_source_btn.set_label("英音")
-                self.audio_source_btn.set_tooltip_text("当前音频来源：英文词典真人发音")
+            else:
+                spec = get_audio_source_spec(actual_source, self._language_mode)
+                if spec is not None:
+                    self.audio_source_btn.set_label(spec.short_label)
+                    self.audio_source_btn.set_tooltip_text(f"当前音频来源：{spec.label}")
             self._audio_attached_source = actual_source or self._current_audio_source
             self._audio_attached_expr = expr
             self._audio_attached_reading = eff_reading
@@ -3078,6 +3070,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.set_selected_deck(target_deck)
         self.tags_entry.set_text(" ".join(self.config.default_tags or ["hiroba"]))
         self.picture_attach_check.set_active(bool(self.config.ocr_attach_screenshot))
+        self._last_audio_key = None
         if not self._audio_source_overridden:
             self._current_audio_source = self._default_concrete_audio_source()
         self._sync_audio_source_button()

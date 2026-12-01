@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
@@ -29,6 +30,76 @@ _JPOD101_INVALID_MD5 = "7e2c2f954ef6051373ba916f000168dc"
 _JPOD101_INVALID_SIZE = 52288
 
 DEFAULT_AUDIO_SOURCE_ORDER: tuple[str, ...] = ("jpod101", "voicevox", "google_tts")
+
+
+@dataclass(frozen=True)
+class AudioSourceSpec:
+    """Declarative metadata for a selectable audio source in a given language mode."""
+
+    id: str
+    short_label: str
+    label: str
+    languages: tuple[str, ...]
+
+
+_JA_AUDIO_SOURCE_SPECS: dict[str, AudioSourceSpec] = {
+    "jpod101": AudioSourceSpec("jpod101", "JPod", "JapanesePod101 真人日语发音", ("ja",)),
+    "voicevox": AudioSourceSpec("voicevox", "VVX", "VOICEVOX 本地语音合成", ("ja",)),
+    "google_tts": AudioSourceSpec("google_tts", "TTS", "Google Translate 日语 TTS", ("ja",)),
+}
+
+_EN_AUDIO_SOURCE_SPECS: tuple[AudioSourceSpec, ...] = (
+    AudioSourceSpec("mdx", "词典", "本地词典发音 (MDX/MDD)", ("en",)),
+    AudioSourceSpec("google_tts", "TTS", "Google Translate 英文 TTS", ("en",)),
+)
+
+_EXTRA_AUDIO_SOURCE_SPECS: dict[str, AudioSourceSpec] = {
+    "mdx": AudioSourceSpec("mdx", "词典", "本地 MDX/MDD 词典内置音频", ("ja", "en")),
+    "en_dict": AudioSourceSpec("en_dict", "英音", "英文词典真人发音", ("en",)),
+    "local": AudioSourceSpec("local", "本地", "本地录音（麦克风录制）", ("ja", "en")),
+    "none": AudioSourceSpec("none", "已关", "所有在线音源已关闭（可在设置中开启或使用麦克风录音）", ("ja", "en")),
+}
+
+
+def normalize_english_accent(accent: str | None) -> str:
+    """Normalize English pronunciation accent preference to ``'us'`` or ``'gb'``."""
+    val = (accent or "us").strip().lower()
+    if val in ("gb", "uk", "br", "british"):
+        return "gb"
+    return "us"
+
+
+def get_audio_sources_for_language(lang: str, config: AppConfig) -> list[AudioSourceSpec]:
+    """Return selectable audio sources for ``lang`` in priority order (decoupled from UI)."""
+    if (config.audio_source or "auto").strip().lower() == "none":
+        return []
+    if (lang or "ja").strip().lower() == "en":
+        return list(_EN_AUDIO_SOURCE_SPECS)
+
+    enabled_raw = getattr(config, "audio_enabled_sources", None)
+    enabled = (
+        set(_JA_AUDIO_SOURCE_SPECS.keys())
+        if enabled_raw is None
+        else {str(x).strip().lower() for x in enabled_raw}
+    )
+    ordered_ids = normalize_audio_order(getattr(config, "audio_source_order", None))
+    return [
+        _JA_AUDIO_SOURCE_SPECS[sid]
+        for sid in ordered_ids
+        if sid in _JA_AUDIO_SOURCE_SPECS and sid in enabled
+    ]
+
+
+def get_audio_source_spec(source_id: str, lang: str = "ja") -> AudioSourceSpec | None:
+    """Look up display metadata for ``source_id`` under ``lang``."""
+    sid = (source_id or "").strip().lower()
+    if (lang or "ja").strip().lower() == "en":
+        for spec in _EN_AUDIO_SOURCE_SPECS:
+            if spec.id == sid:
+                return spec
+    if sid in _JA_AUDIO_SOURCE_SPECS:
+        return _JA_AUDIO_SOURCE_SPECS[sid]
+    return _EXTRA_AUDIO_SOURCE_SPECS.get(sid)
 
 
 def normalize_audio_order(order: list[str] | tuple[str, ...] | None) -> list[str]:
@@ -299,7 +370,8 @@ class AudioService:
         word = expression.strip().lower()
         if not word or " " in word:
             raise AudioError("English dictionary audio supports single words only.")
-        out_path = target_dir / _cache_filename("en_dict", word, "", "mp3")
+        accent = normalize_english_accent(getattr(self.config, "english_accent", "us"))
+        out_path = target_dir / _cache_filename(f"en_dict_{accent}", word, "", "mp3")
         if out_path.is_file() and out_path.stat().st_size > 256:
             return out_path
 
@@ -315,20 +387,27 @@ class AudioService:
         if resp.status_code != 200:
             raise AudioError(f"English dictionary has no audio for {word!r}.")
 
+        preferred_tokens = ("-uk.", "-gb.") if accent == "gb" else ("-us.",)
         audio_url = ""
         try:
             data = resp.json()
             if isinstance(data, list):
+                fallback_url = ""
                 for entry in data:
                     for ph in (entry.get("phonetics") or []):
                         candidate = str(ph.get("audio") or "").strip()
-                        if candidate.startswith(("http://", "https://")):
+                        if not candidate.startswith(("http://", "https://")):
+                            continue
+                        if not fallback_url:
+                            fallback_url = candidate
+                        low_cand = candidate.lower()
+                        if any(tok in low_cand for tok in preferred_tokens):
                             audio_url = candidate
-                            # Prefer US/UK standard mp3 if available
-                            if "-us." in candidate or "-uk." in candidate:
-                                break
+                            break
                     if audio_url:
                         break
+                if not audio_url:
+                    audio_url = fallback_url
         except ValueError as exc:
             raise AudioError(f"Invalid JSON from English dictionary API: {exc}") from exc
 
@@ -355,9 +434,14 @@ class AudioService:
         lang: str = "ja",
     ) -> Path:
         text = expression.strip() or reading.strip()
-        tl = "en" if lang == "en" else "ja"
-        cache_tag = f"google_tts_{tl}" if tl != "ja" else "google_tts"
-        out_path = target_dir / _cache_filename(cache_tag, text, "" if tl == "en" else reading, "mp3")
+        if lang == "en":
+            accent = normalize_english_accent(getattr(self.config, "english_accent", "us"))
+            tl = "en-GB" if accent == "gb" else "en"
+            cache_tag = f"google_tts_{tl.lower()}"
+        else:
+            tl = "ja"
+            cache_tag = "google_tts"
+        out_path = target_dir / _cache_filename(cache_tag, text, "" if lang == "en" else reading, "mp3")
         if out_path.is_file() and out_path.stat().st_size > 256:
             return out_path
 
