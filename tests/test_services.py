@@ -1183,13 +1183,27 @@ class NewFeaturesTest(unittest.TestCase):
         self.assertEqual(res_ja["other_readings"], ["かぜ"])
 
     def test_setup_deps_inspect_environment(self) -> None:
-        from hiroba.setup_deps import inspect_environment
+        from hiroba.setup_deps import find_compatible_ocr_python, inspect_environment
 
         info = inspect_environment()
         self.assertIn("python", info)
         self.assertIn("core", info)
         self.assertIn("python_optional", info)
         self.assertIn("system_tools", info)
+        # On systems with python3.11-3.13 installed, find_compatible_ocr_python returns a valid path
+        compat = find_compatible_ocr_python()
+        if compat is not None:
+            self.assertTrue(Path(compat).is_file())
+
+    def test_sidecar_ocr_detection_and_dispatch(self) -> None:
+        from hiroba.ocr import backends as ob
+
+        with mock.patch.object(ob, "_sidecar_installed_modules", return_value={"rapidocr_onnxruntime", "manga_ocr"}):
+            with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
+                detected = {b["id"]: b for b in ob.detect_available_backends(AppConfig())}
+                self.assertTrue(detected["rapidocr"]["available"])
+                self.assertTrue(detected["manga_ocr"]["available"])
+                self.assertIn("isolated OCR venv", detected["rapidocr"]["detail"])
 
 
 if __name__ == "__main__":

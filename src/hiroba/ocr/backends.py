@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from PIL import Image, ImageOps
 
-from hiroba.config import AppConfig
+from hiroba.config import AppConfig, get_data_dir
 from hiroba.llm import LLMClient
 from hiroba.models import OCRResult
 
@@ -22,6 +24,150 @@ logger = logging.getLogger(__name__)
 
 _MANGA_OCR_INSTANCE: Any = None
 _RAPID_OCR_INSTANCE: Any = None
+_SIDECAR_WORKERS: dict[str, "_SidecarOCRProcess"] = {}
+_SIDECAR_LOCK = threading.Lock()
+_SIDECAR_MODULES_CACHE: tuple[Path | None, float, set[str]] | None = None
+
+
+def get_ocr_sidecar_python() -> Path | None:
+    """Return the Python binary inside Hiroba's dedicated OCR sidecar venv if present."""
+    py = get_data_dir() / "ocr-venv" / "bin" / "python"
+    return py if py.is_file() else None
+
+
+def _sidecar_installed_modules() -> set[str]:
+    """Probe which OCR packages are installed in the sidecar OCR venv (mtime-cached)."""
+    global _SIDECAR_MODULES_CACHE
+    py = get_ocr_sidecar_python()
+    if py is None:
+        return set()
+    try:
+        sp_dir = py.parent.parent / "lib"
+        mtime = sp_dir.stat().st_mtime if sp_dir.exists() else py.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    if _SIDECAR_MODULES_CACHE is not None and _SIDECAR_MODULES_CACHE[0] == py and _SIDECAR_MODULES_CACHE[1] == mtime:
+        return set(_SIDECAR_MODULES_CACHE[2])
+
+    probe_code = (
+        "import importlib.util, json; "
+        "mods=['manga_ocr','rapidocr_onnxruntime','rapidocr']; "
+        "print(json.dumps([m for m in mods if importlib.util.find_spec(m) is not None]))"
+    )
+    found: set[str] = set()
+    try:
+        res = subprocess.run(
+            [str(py), "-c", probe_code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout.strip())
+            if isinstance(data, list):
+                found = {str(x) for x in data}
+    except Exception:
+        found = set()
+    _SIDECAR_MODULES_CACHE = (py, mtime, set(found))
+    return found
+
+
+class _SidecarOCRProcess:
+    """Persistent JSON-lines subprocess running an OCR model inside the isolated OCR venv."""
+
+    def __init__(self, python_path: Path, backend: str) -> None:
+        self.python_path = python_path
+        self.backend = backend
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        worker_script = Path(__file__).with_name("_sidecar_worker.py")
+        self._proc = subprocess.Popen(
+            [str(self.python_path), str(worker_script), self.backend],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def infer(self, image_path: Path) -> OCRResult:
+        with self._lock:
+            proc = self._ensure_started()
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(json.dumps({"image": str(image_path)}, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+            except Exception as exc:  # noqa: BLE001
+                self._reset()
+                return OCRResult(
+                    text="",
+                    image_path=str(image_path),
+                    backend=self.backend,
+                    error=f"OCR sidecar communication failed: {exc}",
+                )
+
+            if not line:
+                err_tail = ""
+                try:
+                    if proc.stderr is not None:
+                        err_tail = (proc.stderr.read() or "").strip()[-300:]
+                except Exception:
+                    pass
+                self._reset()
+                return OCRResult(
+                    text="",
+                    image_path=str(image_path),
+                    backend=self.backend,
+                    error=err_tail or "OCR sidecar worker exited unexpectedly.",
+                )
+
+            try:
+                data = json.loads(line)
+            except ValueError as exc:
+                return OCRResult(
+                    text="",
+                    image_path=str(image_path),
+                    backend=self.backend,
+                    error=f"Invalid JSON from OCR sidecar: {exc}",
+                )
+            return OCRResult(
+                text=str(data.get("text") or "").strip(),
+                image_path=str(image_path),
+                backend=self.backend,
+                confidence=data.get("confidence"),
+                error=data.get("error"),
+            )
+
+    def _reset(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+            self._proc = None
+
+
+def _run_sidecar_ocr(backend: str, image_path: Path) -> OCRResult | None:
+    py = get_ocr_sidecar_python()
+    if py is None:
+        return None
+    mods = _sidecar_installed_modules()
+    needed = {"manga_ocr"} if backend == "manga_ocr" else {"rapidocr_onnxruntime", "rapidocr"}
+    if not (mods & needed):
+        return None
+    with _SIDECAR_LOCK:
+        worker = _SIDECAR_WORKERS.get(backend)
+        if worker is None or worker.python_path != py:
+            worker = _SidecarOCRProcess(py, backend)
+            _SIDECAR_WORKERS[backend] = worker
+    return worker.infer(image_path)
 
 _CJK_INTER_SPACE_RE = re.compile(
     r"(?<=[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef])[ \t]+"
@@ -97,8 +243,12 @@ def detect_available_backends(config: AppConfig) -> list[dict[str, Any]]:
         }
     )
 
+    sidecar_mods = _sidecar_installed_modules()
+
     # 2. MangaOCR
-    manga_available = importlib.util.find_spec("manga_ocr") is not None
+    manga_in_proc = importlib.util.find_spec("manga_ocr") is not None
+    manga_in_sidecar = "manga_ocr" in sidecar_mods
+    manga_available = manga_in_proc or manga_in_sidecar
     results.append(
         {
             "id": "manga_ocr",
@@ -106,17 +256,23 @@ def detect_available_backends(config: AppConfig) -> list[dict[str, Any]]:
             "available": manga_available,
             "detail": (
                 "Installed (offline Japanese manga/game OCR)."
-                if manga_available
-                else "Not installed. Install with: pip install manga-ocr"
+                if manga_in_proc
+                else (
+                    "Installed in isolated OCR venv (offline Japanese manga/game OCR)."
+                    if manga_in_sidecar
+                    else "Not installed. Run: hiroba-setup --manga-ocr"
+                )
             ),
         }
     )
 
     # 3. RapidOCR
-    rapid_available = (
+    rapid_in_proc = (
         importlib.util.find_spec("rapidocr_onnxruntime") is not None
         or importlib.util.find_spec("rapidocr") is not None
     )
+    rapid_in_sidecar = bool({"rapidocr_onnxruntime", "rapidocr"} & sidecar_mods)
+    rapid_available = rapid_in_proc or rapid_in_sidecar
     results.append(
         {
             "id": "rapidocr",
@@ -124,8 +280,12 @@ def detect_available_backends(config: AppConfig) -> list[dict[str, Any]]:
             "available": rapid_available,
             "detail": (
                 "Installed (fast offline ONNX OCR)."
-                if rapid_available
-                else "Not installed. Install with: pip install rapidocr-onnxruntime"
+                if rapid_in_proc
+                else (
+                    "Installed in isolated OCR venv (fast offline ONNX OCR)."
+                    if rapid_in_sidecar
+                    else "Not installed. Run: hiroba-setup --ocr"
+                )
             ),
         }
     )
@@ -213,11 +373,14 @@ def _run_manga_ocr(image_path: Path) -> OCRResult:
     try:
         from manga_ocr import MangaOcr  # type: ignore[import-not-found]
     except ImportError as exc:
+        sidecar_res = _run_sidecar_ocr("manga_ocr", image_path)
+        if sidecar_res is not None:
+            return sidecar_res
         return OCRResult(
             text="",
             image_path=str(image_path),
             backend="manga_ocr",
-            error=f"manga_ocr is not installed ({exc}). Install with: pip install manga-ocr",
+            error=f"manga_ocr is not installed ({exc}). Run: hiroba-setup --manga-ocr",
         )
 
     if _MANGA_OCR_INSTANCE is None:
@@ -236,13 +399,16 @@ def _run_rapidocr(image_path: Path) -> OCRResult:
             try:
                 from rapidocr import RapidOCR  # type: ignore[import-not-found]
             except ImportError as exc:
+                sidecar_res = _run_sidecar_ocr("rapidocr", image_path)
+                if sidecar_res is not None:
+                    return sidecar_res
                 return OCRResult(
                     text="",
                     image_path=str(image_path),
                     backend="rapidocr",
                     error=(
                         f"rapidocr is not installed ({exc}). "
-                        "Install with: pip install rapidocr-onnxruntime"
+                        "Run: hiroba-setup --ocr"
                     ),
                 )
         _RAPID_OCR_INSTANCE = RapidOCR()

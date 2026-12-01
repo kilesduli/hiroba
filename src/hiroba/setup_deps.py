@@ -60,13 +60,106 @@ def _check_nltk_tagger() -> bool:
         return False
 
 
+def get_ocr_venv_dir() -> Path:
+    """Return the dedicated sidecar venv path for heavy ML OCR backends (RapidOCR / MangaOCR)."""
+    from hiroba.config import get_data_dir
+
+    return get_data_dir() / "ocr-venv"
+
+
+def get_ocr_venv_python() -> Path | None:
+    py = get_ocr_venv_dir() / "bin" / "python"
+    return py if py.is_file() else None
+
+
+def find_compatible_ocr_python(override: str | None = None) -> str | None:
+    """Find a Python 3.11-3.13 interpreter compatible with ``onnxruntime`` & ``torch`` wheels."""
+    candidates: list[str] = []
+    if override:
+        candidates.append(override)
+    for name in ("python3.12", "python3.13", "python3.11"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+        sys_path = Path("/usr/bin") / name
+        if sys_path.is_file():
+            candidates.append(str(sys_path))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            proc = subprocess.run(
+                [cand, "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode != 0:
+                continue
+            ver_parts = proc.stdout.strip().split(".")
+            if len(ver_parts) == 2:
+                maj, minor = int(ver_parts[0]), int(ver_parts[1])
+                if maj == 3 and 10 <= minor <= 13:
+                    return cand
+        except Exception:
+            continue
+    return None
+
+
+def ensure_ocr_venv(python_bin: str | None = None) -> Path | None:
+    """Create or reuse ``~/.local/share/hiroba/ocr-venv`` with a compatible Python 3.11-3.13."""
+    existing = get_ocr_venv_python()
+    if existing is not None:
+        return existing
+
+    py = find_compatible_ocr_python(python_bin)
+    if not py:
+        print(
+            "[hiroba-setup] ✗ 未找到兼容 onnxruntime/torch 的 Python 3.11–3.13 解释器。\n"
+            "  当前主环境为 Python "
+            f"{sys.version_info.major}.{sys.version_info.minor}，PyPI 暂未提供该版本的 onnxruntime/torch 预编译包。\n"
+            "  请安装 python3.11 或 python3.12（例如 Fedora: sudo dnf install python3.11），\n"
+            "  然后重新运行: hiroba-setup --ocr --manga-ocr"
+        )
+        return None
+
+    venv_dir = get_ocr_venv_dir()
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        cmd = [uv_bin, "venv", "--python", py, str(venv_dir)]
+    else:
+        cmd = [py, "-m", "venv", str(venv_dir)]
+    print(f"[hiroba-setup] 创建独立 OCR 虚拟环境 ({py}): {' '.join(cmd)}")
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        print("[hiroba-setup] ✗ 创建 OCR 虚拟环境失败。")
+        return None
+    return get_ocr_venv_python()
+
+
 def inspect_environment() -> dict[str, Any]:
     """Collect status of Python interpreter, core deps, optional Python deps, and system binaries."""
+    from hiroba.ocr.backends import _sidecar_installed_modules
+
     gtk_ok, gtk_detail = _check_gtk4()
+    sidecar_py = get_ocr_venv_python()
+    sidecar_mods = _sidecar_installed_modules() if sidecar_py is not None else set()
+
+    rapid_in_proc = _has_module("rapidocr_onnxruntime") or _has_module("rapidocr")
+    rapid_in_sidecar = bool({"rapidocr_onnxruntime", "rapidocr"} & sidecar_mods)
+    manga_in_proc = _has_module("manga_ocr")
+    manga_in_sidecar = "manga_ocr" in sidecar_mods
+
     return {
         "python": sys.executable,
         "version": sys.version.split()[0],
         "in_venv": _in_venv(),
+        "ocr_sidecar_python": str(sidecar_py) if sidecar_py is not None else None,
         "core": {
             "gtk4_adw": {"ok": gtk_ok, "detail": gtk_detail},
             "pillow": {"ok": _has_module("PIL"), "detail": "Pillow"},
@@ -78,9 +171,13 @@ def inspect_environment() -> dict[str, Any]:
             "sudachipy": {"ok": _has_module("sudachipy")},
             "fugashi": {"ok": _has_module("fugashi")},
             "rapidocr": {
-                "ok": _has_module("rapidocr_onnxruntime") or _has_module("rapidocr"),
+                "ok": rapid_in_proc or rapid_in_sidecar,
+                "sidecar": rapid_in_sidecar and not rapid_in_proc,
             },
-            "manga_ocr": {"ok": _has_module("manga_ocr")},
+            "manga_ocr": {
+                "ok": manga_in_proc or manga_in_sidecar,
+                "sidecar": manga_in_sidecar and not manga_in_proc,
+            },
         },
         "system_tools": {
             "mecab": shutil.which("mecab"),
@@ -95,11 +192,14 @@ def inspect_environment() -> dict[str, Any]:
 
 
 def _build_pip_install_cmd(packages: list[str], *, python_exe: str | None = None) -> list[str]:
-    """Choose the best package installer for the active environment (`uv pip` or `python -m pip`)."""
+    """Choose the best package installer for the target Python (`uv pip` or `python -m pip`)."""
     exe = python_exe or sys.executable
-    # If running inside a uv-managed venv (often without pip installed), use `uv pip install --python`
-    has_pip = importlib.util.find_spec("pip") is not None
     uv_bin = shutil.which("uv")
+    if python_exe is not None and python_exe != sys.executable:
+        if uv_bin:
+            return [uv_bin, "pip", "install", "--python", exe, *packages]
+        return [exe, "-m", "pip", "install", *packages]
+    has_pip = importlib.util.find_spec("pip") is not None
     if not has_pip and uv_bin:
         return [uv_bin, "pip", "install", "--python", exe, *packages]
     if uv_bin and _in_venv():
@@ -170,7 +270,11 @@ def print_status_report(env: dict[str, Any] | None = None) -> None:
         ("manga_ocr", "MangaOCR (本地漫画日语 OCR)"),
     ):
         ok = bool(opt[key]["ok"])
-        print(f"  {'✓' if ok else '·'} {label}: {'已安装' if ok else '未安装'}")
+        in_sidecar = bool(opt[key].get("sidecar"))
+        status_txt = "已安装 (独立 OCR 环境)" if (ok and in_sidecar) else ("已安装" if ok else "未安装")
+        print(f"  {'✓' if ok else '·'} {label}: {status_txt}")
+    if info.get("ocr_sidecar_python"):
+        print(f"  ℹ 独立 OCR 虚拟环境: {info['ocr_sidecar_python']}")
 
     print("\n[系统二进制工具]")
     for key, path in info["system_tools"].items():
@@ -235,6 +339,11 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="安装全部常用 Python 可选依赖（nltk + rapidocr + manga-ocr）。",
     )
+    parser.add_argument(
+        "--ocr-python",
+        default=None,
+        help="指定用于独立 OCR 虚拟环境的 Python 3.11–3.13 路径（主环境为 Python 3.14+ 时自动探测）。",
+    )
     args = parser.parse_args(argv)
 
     if args.check:
@@ -242,12 +351,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     env = inspect_environment()
-    packages: list[str] = []
+    main_packages: list[str] = []
+    ocr_packages: list[str] = []
 
     if not env["core"]["pillow"]["ok"]:
-        packages.append("Pillow>=10.0")
+        main_packages.append("Pillow>=10.0")
     if not env["core"]["requests"]["ok"]:
-        packages.append("requests>=2.31")
+        main_packages.append("requests>=2.31")
 
     want_en = args.with_en or args.with_all
     want_ja = args.with_ja
@@ -255,22 +365,46 @@ def main(argv: list[str] | None = None) -> int:
     want_manga = args.with_manga_ocr or args.with_all
 
     if want_en and not env["python_optional"]["nltk"]["ok"]:
-        packages.extend(OPTIONAL_GROUPS["en"])
+        main_packages.extend(OPTIONAL_GROUPS["en"])
     if want_ja and not env["python_optional"]["fugashi"]["ok"]:
-        packages.extend(OPTIONAL_GROUPS["ja"])
+        main_packages.extend(OPTIONAL_GROUPS["ja"])
     if want_ocr and not env["python_optional"]["rapidocr"]["ok"]:
-        packages.extend(OPTIONAL_GROUPS["ocr"])
+        ocr_packages.extend(OPTIONAL_GROUPS["ocr"])
     if want_manga and not env["python_optional"]["manga_ocr"]["ok"]:
-        packages.extend(OPTIONAL_GROUPS["manga-ocr"])
+        ocr_packages.extend(OPTIONAL_GROUPS["manga-ocr"])
 
     ok = True
-    if packages:
-        ok = install_python_packages(packages)
-    else:
+    if main_packages:
+        ok = install_python_packages(main_packages)
+    if ok and ocr_packages:
+        use_sidecar = (
+            sys.version_info >= (3, 14)
+            or bool(args.ocr_python)
+            or get_ocr_venv_python() is not None
+        )
+        if use_sidecar:
+            if sys.version_info >= (3, 14):
+                print(
+                    f"[hiroba-setup] 检测到主环境为 Python {sys.version_info.major}.{sys.version_info.minor}，"
+                    "onnxruntime / torch 暂未提供该版本预编译包，改用独立 OCR 虚拟环境安装。"
+                )
+            sidecar_py = ensure_ocr_venv(args.ocr_python)
+            if sidecar_py is None:
+                ok = False
+            else:
+                ok = install_python_packages(ocr_packages, python_exe=str(sidecar_py))
+        else:
+            ok = install_python_packages(ocr_packages)
+    elif not main_packages:
         print("[hiroba-setup] 所有选定的 Python 包均已安装，无需重复下载。")
 
     if ok and want_en:
         ok = ensure_nltk_tagger_data() and ok
+
+    # Clear cached sidecar module probe so the final status report reflects newly installed OCR packages
+    import hiroba.ocr.backends as _ocr_backends
+
+    _ocr_backends._SIDECAR_MODULES_CACHE = None
 
     print("")
     print_status_report()
