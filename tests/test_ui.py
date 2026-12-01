@@ -1017,6 +1017,210 @@ class TestHirobaUI(unittest.TestCase):
         finally:
             sw.destroy()
 
+    def test_post_add_background_audio_reuses_inflight_fetch_and_patches_anki(self) -> None:
+        import threading
+
+        stored_files: list[Path] = []
+        updated_calls: list[tuple[int, dict[str, str], str | None]] = []
+        patch_done = threading.Event()
+        audio_started = threading.Event()
+        release_audio = threading.Event()
+
+        def fake_store(path: Path | str, filename: str | None = None) -> str:
+            p = Path(path)
+            stored_files.append(p)
+            return filename or p.name
+
+        def fake_update(note_id: int, fields: dict[str, str], model_name: str | None = None) -> None:
+            updated_calls.append((note_id, dict(fields), model_name))
+            patch_done.set()
+
+        orig_fetch = self.audio.fetch_audio_with_source
+        fetch_count = 0
+
+        def slow_fetch(
+            expression: str,
+            reading: str = "",
+            output_dir: Path | None = None,
+            source: str | None = None,
+            lang: str = "ja",
+        ) -> tuple[Path, str]:
+            nonlocal fetch_count
+            fetch_count += 1
+            audio_started.set()
+            self.assertTrue(release_audio.wait(timeout=5.0))
+            return orig_fetch(expression, reading=reading, output_dir=output_dir, source=source)
+
+        self.anki.store_media_file_from_path = fake_store  # type: ignore[attr-defined]
+        self.anki.update_note_fields = fake_update  # type: ignore[attr-defined]
+        self.anki.duplicates = []
+        self.audio.fetch_audio_with_source = slow_fetch  # type: ignore[method-assign]
+        self.config.audio_auto_play_on_fetch = True
+
+        # Use a real threaded async runner for audio & post-add tasks while keeping add_note synchronous
+        spawned: list[threading.Thread] = []
+
+        def hybrid_run_async(fn, on_success=None, on_error=None):
+            name = getattr(fn, "__qualname__", "")
+            if "trigger_fetch_audio" in name or "_maybe_post_add_audio" in name:
+                def _worker() -> None:
+                    try:
+                        res = fn()
+                    except Exception as exc:  # noqa: BLE001
+                        if on_error is not None:
+                            GLib.idle_add(lambda e=exc: (on_error(e), False)[1])
+                    else:
+                        if on_success is not None:
+                            GLib.idle_add(lambda r=res: (on_success(r), False)[1])
+
+                t = threading.Thread(target=_worker, daemon=True)
+                spawned.append(t)
+                t.start()
+                return
+            self._run_sync(fn, on_success, on_error)
+
+        self.services.run_async = hybrid_run_async
+
+        # 1) Start auto-fetching audio for 学生, then immediately submit BEFORE audio finishes!
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.VOCAB)
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        self.window.trigger_fetch_audio(auto_triggered=True)
+        self.assertTrue(audio_started.wait(timeout=3.0))
+        self.assertIsNone(self.window._audio_path)
+
+        # Click Add while audio is still loading
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), 1)
+        added_draft, _ = self.anki.added_notes[0]
+        self.assertIsNone(added_draft.expression_audio_path)
+        self.assertEqual(self.window.expression_entry.get_text(), "")
+
+        # Now let the in-flight audio request finish
+        release_audio.set()
+        self.assertTrue(patch_done.wait(timeout=5.0))
+        for t in spawned:
+            t.join(timeout=3.0)
+        _flush_gtk_events()
+
+        # Reused the in-flight fetch (only 1 fetch total!), patched Anki note, and did NOT pollute cleared form
+        self.assertEqual(fetch_count, 1)
+        self.assertEqual(len(stored_files), 1)
+        self.assertEqual(len(updated_calls), 1)
+        nid, patched, model_name = updated_calls[0]
+        self.assertEqual(nid, 1700000001)
+        self.assertEqual(model_name, "Lapis")
+        self.assertEqual(patched, {"ExpressionAudio": f"[sound:{stored_files[0].name}]"})
+        self.assertIsNone(self.window._audio_path)
+        self.assertEqual(self.audio.played, [])
+
+    def test_post_add_background_audio_fast_submit_english_and_skips(self) -> None:
+        stored_files: list[Path] = []
+        updated_calls: list[tuple[int, dict[str, str], str | None]] = []
+
+        def fake_store(path: Path | str, filename: str | None = None) -> str:
+            p = Path(path)
+            stored_files.append(p)
+            return filename or p.name
+
+        def fake_update(note_id: int, fields: dict[str, str], model_name: str | None = None) -> None:
+            updated_calls.append((note_id, dict(fields), model_name))
+
+        self.anki.store_media_file_from_path = fake_store  # type: ignore[attr-defined]
+        self.anki.update_note_fields = fake_update  # type: ignore[attr-defined]
+        self.anki.duplicates = []
+
+        # 1) English fast submit (no audio preloaded yet) -> backfills WordAudio for Hiroba English
+        self.window.clear_fields()
+        self.window.set_language_mode("en")
+        self.window.set_card_type(CardType.VOCAB)
+        self.window.expression_entry.set_text("ephemeral")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(updated_calls), 1)
+        nid, patched, model_name = updated_calls[0]
+        self.assertEqual(model_name, "Hiroba English")
+        self.assertIn("WordAudio", patched)
+        self.assertTrue(patched["WordAudio"].startswith("[sound:ephemeral_"))
+
+        # 2) Already has audio attached -> skips post-add audio patch
+        self.window.clear_fields()
+        self.window.set_language_mode("ja")
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        self.window.trigger_fetch_audio(auto_triggered=True)
+        self.assertIsNotNone(self.window._audio_path)
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(updated_calls), 1)
+
+        # 3) User explicitly clicked audio clear button -> skips post-add audio patch
+        self.window.clear_fields()
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        self.window.trigger_fetch_audio(auto_triggered=True)
+        self.assertIsNotNone(self.window._audio_path)
+        self.window._on_clear_audio_clicked()
+        self.assertIsNone(self.window._audio_path)
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(updated_calls), 1)
+
+        # 4) Switching expression clears stale fetched audio so word B never gets word A's audio
+        self.window.clear_fields()
+        self.window.expression_entry.set_text("学生")
+        self.window.reading_entry.set_text("がくせい")
+        self.window.trigger_fetch_audio(auto_triggered=True)
+        self.assertIsNotNone(self.window._audio_path)
+        self.window.expression_entry.set_text("先生")
+        self.assertIsNone(self.window._audio_path)
+
+        # 5) Pure sentence card -> skips word audio backfill
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.SENTENCE)
+        _set_text(self.window.sentence_view, "私は学生です。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(updated_calls), 1)
+
+        # 6) Audio disabled in config (audio_source == "none") -> skips backfill
+        self.config.audio_source = "none"
+        self.window.clear_fields()
+        self.window.set_card_type(CardType.VOCAB)
+        self.window.expression_entry.set_text("日本")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(updated_calls), 1)
+
+    def test_quick_add_enriches_audio_in_background(self) -> None:
+        import threading
+
+        updated_calls: list[tuple[int, dict[str, str], str | None]] = []
+        done = threading.Event()
+
+        def fake_store(path: Path | str, filename: str | None = None) -> str:
+            return filename or Path(path).name
+
+        def fake_update(note_id: int, fields: dict[str, str], model_name: str | None = None) -> None:
+            updated_calls.append((note_id, dict(fields), model_name))
+            done.set()
+
+        self.anki.store_media_file_from_path = fake_store  # type: ignore[attr-defined]
+        self.anki.update_note_fields = fake_update  # type: ignore[attr-defined]
+        app = HirobaApplication(config=self.config, services=self.services)
+        res = app._bridge_on_quick_add(
+            CapturePayload(
+                expression="中国人",
+                sentence="私は中国人です。",
+                title="Test Page",
+                url="https://example.com",
+            )
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(done.wait(timeout=3.0))
+        self.assertEqual(len(updated_calls), 1)
+        nid, patched, model_name = updated_calls[0]
+        self.assertEqual(nid, res["note_id"])
+        self.assertEqual(model_name, "Lapis")
+        self.assertIn("ExpressionAudio", patched)
+        self.assertTrue(patched["ExpressionAudio"].startswith("[sound:中国人_"))
+
     @staticmethod
     def _run_sync(fn, ok=None, err=None):
         try:

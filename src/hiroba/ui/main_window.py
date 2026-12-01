@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,8 @@ from hiroba.models import (
 )
 from hiroba.ui.services import (
     UIServices,
+    attach_audio_to_anki_note,
+    resolve_word_audio_file,
     safe_build_furigana,
     safe_format_frequency_fields,
     safe_format_glossary_html,
@@ -87,6 +91,22 @@ def _set_text(text_view: Gtk.TextView, text: str) -> None:
     buf.set_text(text or "")
 
 
+@dataclass
+class _InFlightAudioFetch:
+    """Tracks an active background word-audio fetch so a fast Add can reuse its result."""
+
+    gen: int
+    expr: str
+    reading: str
+    language: str
+    req_source: str
+    done: threading.Event = field(default_factory=threading.Event)
+    path: Path | None = None
+    actual_source: str = ""
+    eff_reading: str = ""
+    error: Exception | None = None
+
+
 class MainWindow(Adw.ApplicationWindow):
     """Compact Anki Lapis card creation window (~460x640, min ~380x500)."""
 
@@ -121,6 +141,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._last_audio_key: tuple[str, str, str] | None = None
         self._current_audio_source: str = self._default_concrete_audio_source()
         self._audio_source_overridden: bool = False
+        self._audio_fetch_gen: int = 0
+        self._inflight_audio_fetch: _InFlightAudioFetch | None = None
+        self._audio_cleared_by_user: bool = False
         self._recording_session: Any | None = None
         self._picture_path: str | None = None
         self._pitch_position_html: str = ""
@@ -368,7 +391,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.audio_clear_btn.add_css_class("flat")
         self.audio_clear_btn.add_css_class("tiny-btn")
         self.audio_clear_btn.set_tooltip_text("移除音频附件")
-        self.audio_clear_btn.connect("clicked", lambda *_: self.set_audio_attachment(None))
+        self.audio_clear_btn.connect("clicked", lambda *_: self._on_clear_audio_clicked())
         self.audio_badge_box.append(self.audio_badge_label)
         self.audio_badge_box.append(self.audio_clear_btn)
 
@@ -963,6 +986,13 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_expression_changed(self, _entry: Gtk.Entry) -> None:
         expr = self.expression_entry.get_text().strip()
+        if self._audio_attached_expr and expr != self._audio_attached_expr:
+            if self._current_audio_source != "local":
+                self.set_audio_attachment(None)
+        if self._inflight_audio_fetch is not None and self._inflight_audio_fetch.expr != expr:
+            self._audio_fetch_gen += 1
+            self._inflight_audio_fetch = None
+        self._audio_cleared_by_user = False
         if not expr:
             self._furigana_manual = False
             self.reset_furigana_btn.set_visible(False)
@@ -1185,6 +1215,13 @@ class MainWindow(Adw.ApplicationWindow):
     # Media Attachments
     # ------------------------------------------------------------------
 
+    def _on_clear_audio_clicked(self) -> None:
+        """User explicitly removed the audio attachment via the badge close button."""
+        self._audio_fetch_gen += 1
+        self._inflight_audio_fetch = None
+        self._audio_cleared_by_user = True
+        self.set_audio_attachment(None)
+
     def set_audio_attachment(self, path: str | Path | None) -> None:
         if path is None:
             self._audio_path = None
@@ -1194,6 +1231,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._last_audio_key = None
             self.audio_badge_box.set_visible(False)
             return
+        self._audio_cleared_by_user = False
         p = Path(path)
         self._audio_path = str(p)
         self.audio_badge_label.set_text("♪ 已就绪")
@@ -1793,6 +1831,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.freq_badge.set_visible(False)
         self.dup_badge.set_visible(False)
         self.lookup_revealer.set_reveal_child(False)
+        self._audio_fetch_gen += 1
+        self._inflight_audio_fetch = None
+        self._audio_cleared_by_user = False
         self.set_audio_attachment(None)
         self._recorded_audio_path = None
         self._audio_source_overridden = False
@@ -2573,63 +2614,81 @@ class MainWindow(Adw.ApplicationWindow):
         if not auto_triggered:
             self._set_busy(True, "正在获取音频...")
 
+        self._audio_cleared_by_user = False
+        self._audio_fetch_gen += 1
+        fetch_gen = self._audio_fetch_gen
+        fetch_lang = self._language_mode
+        try_mdx = bool(expr) and (
+            req_source == "mdx"
+            or (source_override is None and not self._audio_source_overridden)
+        )
+        entries_snapshot = (
+            list(self._last_lookup.exact_entries)
+            if (
+                self._last_lookup is not None
+                and self._last_lookup.exact_entries
+                and (self._last_lookup.query or "").strip().lower() == expr.strip().lower()
+            )
+            else None
+        )
+        pref_accent = (
+            getattr(self.config, "english_accent", "us") if fetch_lang == "en" else ""
+        )
+        online_req = "auto" if req_source == "mdx" else req_source
+        fallback_source = (
+            online_req
+            if online_req in _CONCRETE_AUDIO_SOURCE_IDS
+            else self._current_audio_source
+        )
+        inflight = _InFlightAudioFetch(
+            gen=fetch_gen,
+            expr=expr,
+            reading=reading,
+            language=fetch_lang,
+            req_source=req_source,
+        )
+        self._inflight_audio_fetch = inflight
+
         def _work() -> tuple[Path, str, str]:
-            eff_reading = reading
-            # Prefer embedded local MDX/MDD audio first (or when explicitly selected as 'mdx')
-            try_mdx = bool(expr) and (
-                req_source == "mdx"
-                or (source_override is None and not self._audio_source_overridden)
-            )
-            if try_mdx:
-                try:
-                    mdd_path = self._try_extract_local_mdx_audio(expr)
-                    if mdd_path is not None:
-                        return mdd_path, "mdx", eff_reading
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("[音频:MDD] 本地词典音频提取失败，回退在线音源: %s", exc)
-
-            online_req = "auto" if req_source == "mdx" else req_source
-
-            # JPod101 requires kana reading; if user hasn't filled reading yet, resolve via local dictionary
-            if not eff_reading and expr and self.services.lookup_engine is not None:
-                try:
-                    lres = self.services.lookup_engine.lookup(expr)
-                    if lres.suggested_reading:
-                        eff_reading = lres.suggested_reading.strip()
-                        logger.debug("[音频] 自动补全读音用于拉取音频: %r -> %r", expr, eff_reading)
-                except Exception:
-                    pass
-
-            if hasattr(audio, "fetch_audio_with_source"):
-                try:
-                    p, actual = audio.fetch_audio_with_source(
-                        expr or eff_reading,
-                        reading=eff_reading,
-                        source=online_req,
-                        lang=self._language_mode,
-                    )
-                except TypeError:
-                    p, actual = audio.fetch_audio_with_source(
-                        expr or eff_reading,
-                        reading=eff_reading,
-                        source=online_req,
-                    )
-                return p, actual, eff_reading
             try:
-                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading, lang=self._language_mode)
-            except TypeError:
-                p = audio.fetch_audio(expr or eff_reading, reading=eff_reading)
-            actual = getattr(audio, "last_fetched_source", None) or (
-                online_req if online_req in _CONCRETE_AUDIO_SOURCE_IDS else self._current_audio_source
-            )
-            return p, actual, eff_reading
+                p, actual, eff_reading = resolve_word_audio_file(
+                    expr,
+                    reading=reading,
+                    language=fetch_lang,
+                    source=req_source,
+                    try_mdx=try_mdx,
+                    db=self.services.db,
+                    lookup_engine=self.services.lookup_engine,
+                    audio_service=audio,
+                    entries=entries_snapshot,
+                    preferred_accent=pref_accent,
+                )
+                if p is None:
+                    raise RuntimeError("未找到可用的音频源")
+                actual_src = actual or fallback_source
+                inflight.path = p
+                inflight.actual_source = actual_src
+                inflight.eff_reading = eff_reading
+                return p, actual_src, eff_reading
+            except Exception as exc:
+                inflight.error = exc
+                raise
+            finally:
+                inflight.done.set()
 
         def _ok(res: tuple[Path, str, str]) -> None:
             from hiroba.audio.service import get_audio_source_spec
 
+            if self._inflight_audio_fetch is inflight:
+                self._inflight_audio_fetch = None
             path, actual_source, eff_reading = res
             if not auto_triggered:
                 self._set_busy(False)
+            if fetch_gen != self._audio_fetch_gen or self._destroyed:
+                return
+            cur_expr = self.expression_entry.get_text().strip()
+            if expr and cur_expr != expr:
+                return
             enabled_ids = {s[0] for s in self._get_enabled_audio_sources()}
             if actual_source in enabled_ids or actual_source in _CONCRETE_AUDIO_SOURCE_IDS:
                 self._current_audio_source = actual_source
@@ -2650,9 +2709,12 @@ class MainWindow(Adw.ApplicationWindow):
                 self.trigger_play_audio()
 
         def _err(exc: Exception) -> None:
+            if self._inflight_audio_fetch is inflight:
+                self._inflight_audio_fetch = None
             if not auto_triggered:
                 self._set_busy(False, "音频获取失败")
-                self.show_toast(f"音频获取失败: {exc}")
+                if fetch_gen == self._audio_fetch_gen and not self._destroyed:
+                    self.show_toast(f"音频获取失败: {exc}")
 
         self.services.run_async(_work, _ok, _err)
 
@@ -2799,11 +2861,63 @@ class MainWindow(Adw.ApplicationWindow):
         effective_allow_dup = bool(force_duplicate or self._duplicate_allow_auto)
         self._submit_draft_to_anki(draft, allow_duplicate=effective_allow_dup)
 
+    def _capture_pending_audio_context(self, draft: LapisNoteDraft) -> dict[str, Any]:
+        """Snapshot audio-fetch state before submission clears the form."""
+        expr = (draft.expression or "").strip()
+        reading = (draft.expression_reading or "").strip()
+        inflight = self._inflight_audio_fetch
+        if inflight is not None:
+            same_lang = inflight.language == draft.language
+            same_target = (
+                (bool(expr) and inflight.expr == expr)
+                or (not expr and bool(reading) and inflight.reading == reading)
+            )
+            if not (same_lang and same_target):
+                inflight = None
+
+        req_source = (
+            self._current_audio_source
+            if self._audio_source_overridden
+            else (self.config.audio_source or "auto").strip().lower()
+        )
+        entries_snapshot = (
+            list(self._last_lookup.exact_entries)
+            if (
+                self._last_lookup is not None
+                and self._last_lookup.exact_entries
+                and expr
+                and (self._last_lookup.query or "").strip().lower() == expr.lower()
+            )
+            else None
+        )
+        return {
+            "inflight": inflight,
+            "cleared_by_user": bool(self._audio_cleared_by_user),
+            "req_source": req_source,
+            "source_overridden": bool(self._audio_source_overridden),
+            "entries": entries_snapshot,
+            "preferred_accent": (
+                getattr(self.config, "english_accent", "us") if draft.language == "en" else ""
+            ),
+        }
+
     def _submit_draft_to_anki(self, draft: LapisNoteDraft, *, allow_duplicate: bool = False) -> None:
         anki = self.services.anki
         if anki is None:
             self.show_toast("AnkiConnect 客户端未初始化")
             return
+
+        # If audio finished loading while e.g. a duplicate dialog was open, attach it right away.
+        if (
+            not draft.expression_audio_path
+            and not self._audio_cleared_by_user
+            and self._audio_path
+            and Path(self._audio_path).is_file()
+            and (not self._audio_attached_expr or self._audio_attached_expr == draft.expression)
+        ):
+            draft.expression_audio_path = self._audio_path
+
+        pending_audio_ctx = self._capture_pending_audio_context(draft)
 
         self.add_btn.set_sensitive(False)
         self._set_busy(True, "正在添加到 Anki...")
@@ -2826,6 +2940,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self.status_label.set_text(f"已添加 #{note_id}（已保留例句，可继续点选下一个词）")
             else:
                 self.clear_fields()
+            self._maybe_post_add_audio(note_id, draft, pending_audio_ctx)
             self._maybe_post_add_llm_pitch(note_id, draft)
             self._maybe_post_add_llm_sentence_translation(note_id, draft)
 
@@ -2841,6 +2956,121 @@ class MainWindow(Adw.ApplicationWindow):
                 self.set_anki_status(False, detail=msg)
             self._set_busy(False, "添加失败")
             self.show_toast(f"添加失败: {msg}", timeout=5)
+
+        self.services.run_async(_work, _ok, _err)
+
+    def _maybe_post_add_audio(
+        self,
+        note_id: int,
+        draft: LapisNoteDraft,
+        ctx: dict[str, Any] | None = None,
+    ) -> None:
+        """Asynchronously wait for or fetch word audio and patch the newly added Anki note."""
+        if draft.expression_audio_path or (draft.expression_audio or "").strip():
+            return
+
+        info = ctx or {}
+        if info.get("cleared_by_user"):
+            return
+
+        inflight: _InFlightAudioFetch | None = info.get("inflight")
+        req_source = str(info.get("req_source") or (self.config.audio_source or "auto")).strip().lower()
+        source_overridden = bool(info.get("source_overridden", False))
+        if req_source == "local":
+            return
+
+        expr = (draft.expression or "").strip()
+        reading = (draft.expression_reading or "").strip()
+        if not expr and not reading:
+            return
+
+        # Skip pure sentence cards unless an explicit audio fetch was already running for it
+        if inflight is None and (
+            draft.card_type == CardType.SENTENCE or (expr and self._is_sentence_text(expr))
+        ):
+            return
+
+        cfg_source = (self.config.audio_source or "auto").strip().lower()
+        auto_disabled = (cfg_source == "none") or (
+            cfg_source == "auto" and not getattr(self.config, "audio_enabled_sources", ["jpod101"])
+        )
+        if auto_disabled and inflight is None and not source_overridden:
+            return
+
+        anki = self.services.anki
+        if anki is None:
+            return
+        if not hasattr(anki, "store_media_file_from_path") or not hasattr(anki, "update_note_fields"):
+            return
+
+        audio_service = self.services.audio
+        db = self.services.db
+        lookup_engine = self.services.lookup_engine
+        if inflight is None and audio_service is None and db is None:
+            return
+
+        entries_snapshot = info.get("entries")
+        pref_accent = str(info.get("preferred_accent") or "")
+        try_mdx = bool(expr) and (req_source == "mdx" or not source_overridden)
+
+        def _work() -> tuple[str, str, str] | None:
+            audio_path: Path | None = None
+            actual_source = ""
+            if inflight is not None:
+                inflight.done.wait(timeout=30.0)
+                if inflight.path is not None and Path(inflight.path).is_file():
+                    audio_path = Path(inflight.path)
+                    actual_source = inflight.actual_source
+
+            if audio_path is None:
+                resolved, src, _eff_r = resolve_word_audio_file(
+                    expr,
+                    reading=reading,
+                    language=draft.language,
+                    source=req_source if req_source != "none" else "auto",
+                    try_mdx=try_mdx,
+                    db=db,
+                    lookup_engine=lookup_engine,
+                    audio_service=audio_service,
+                    entries=entries_snapshot,
+                    preferred_accent=pref_accent,
+                )
+                if resolved is not None and Path(resolved).is_file():
+                    audio_path = Path(resolved)
+                    actual_source = src
+
+            if audio_path is None:
+                return None
+
+            attached = attach_audio_to_anki_note(
+                anki,
+                note_id,
+                audio_path,
+                model_name=draft.model_name,
+                language=draft.language,
+            )
+            if attached is None:
+                return None
+            audio_field, stored = attached
+            return audio_field, stored, actual_source
+
+        def _ok(res: tuple[str, str, str] | None) -> None:
+            if not res:
+                return
+            audio_field, stored, actual_source = res
+            logger.info(
+                "[音频补充] 已为卡片 #%d (%s) 回写音频: %s=[sound:%s] (%s)",
+                note_id,
+                expr or reading,
+                audio_field,
+                stored,
+                actual_source or "audio",
+            )
+            if not self._destroyed:
+                self.show_toast(f"✓ 已为「{expr or reading}」自动补充发音")
+
+        def _err(exc: Exception) -> None:
+            logger.warning("[音频补充] 卡片 #%d (%s) 音频获取或回写失败: %s", note_id, expr or reading, exc)
 
         self.services.run_async(_work, _ok, _err)
 
