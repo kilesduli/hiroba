@@ -23,11 +23,18 @@
   const resDefs = document.getElementById("res-defs");
   const resCaptureBtn = document.getElementById("res-capture-btn");
 
+  const extensionEnabledToggle = document.getElementById("extension-enabled-toggle");
+  const currentSiteHost = document.getElementById("current-site-host");
+  const currentSiteState = document.getElementById("current-site-state");
+  const toggleSiteRuleBtn = document.getElementById("toggle-site-rule-btn");
+
   const modifierButtons = Array.from(document.querySelectorAll("#modifier-group .seg-btn"));
   const selectionPillToggle = document.getElementById("selection-pill-toggle");
   const openOptionsBtn = document.getElementById("open-options-btn");
 
   let currentSummary = null;
+  let currentSettings = { ...Scanner.DEFAULT_SETTINGS };
+  let activeTabInfo = { id: null, url: "", title: "", hostname: "" };
 
   function sendBg(msg) {
     return new Promise((resolve) => {
@@ -77,13 +84,71 @@
     }
   }
 
-  async function loadSettings() {
-    const res = await sendBg({ type: "LAPIS_GET_SETTINGS" });
-    if (res && res.ok && res.data) {
-      bridgeUrlLabel.textContent = res.data.bridgeUrl || Scanner.DEFAULT_BRIDGE_URL;
-      highlightModifier(res.data.hoverModifier);
-      selectionPillToggle.checked = Boolean(res.data.enableSelectionPill);
+  function renderActivationState() {
+    extensionEnabledToggle.checked = currentSettings.enabled !== false;
+    const url = activeTabInfo.url || "";
+    const host = activeTabInfo.hostname || "";
+    const state = url
+      ? Scanner.isExtensionActiveForUrl(url, currentSettings)
+      : { active: currentSettings.enabled !== false, reason: currentSettings.enabled !== false ? "global" : "disabled", matchedRule: null };
+
+    if (!host) {
+      currentSiteHost.textContent = "特殊页面（不支持注入）";
+      currentSiteState.textContent = state.active ? "已启用" : "已关闭";
+      currentSiteState.className = `site-state-pill ${state.active ? "" : "is-off"}`;
+      toggleSiteRuleBtn.disabled = true;
+      toggleSiteRuleBtn.textContent = "+ 本站自动启用";
+      toggleSiteRuleBtn.classList.remove("is-matched");
+      return;
     }
+
+    currentSiteHost.textContent = host;
+    toggleSiteRuleBtn.disabled = false;
+
+    if (state.reason === "site_rule") {
+      currentSiteState.textContent = "自动匹配启用";
+      currentSiteState.className = "site-state-pill is-auto";
+    } else if (state.active) {
+      currentSiteState.textContent = "已启用";
+      currentSiteState.className = "site-state-pill";
+    } else {
+      currentSiteState.textContent = "已暂停";
+      currentSiteState.className = "site-state-pill is-off";
+    }
+
+    if (state.matchedRule) {
+      toggleSiteRuleBtn.textContent = "✓ 本站自动启用";
+      toggleSiteRuleBtn.title = `当前匹配规则：${state.matchedRule}（点击移除）`;
+      toggleSiteRuleBtn.classList.add("is-matched");
+    } else {
+      toggleSiteRuleBtn.textContent = "+ 本站自动启用";
+      toggleSiteRuleBtn.title = `将 ${host} 加入自动启用列表（即使全局开关关闭，访问本站也会自动启用）`;
+      toggleSiteRuleBtn.classList.remove("is-matched");
+    }
+
+    if (typeof activeTabInfo.id === "number") {
+      sendBg({
+        type: "LAPIS_UPDATE_TAB_BADGE",
+        tabId: activeTabInfo.id,
+        active: state.active,
+        reason: state.reason,
+      });
+    }
+  }
+
+  async function loadSettings() {
+    const [res, tabMeta] = await Promise.all([
+      sendBg({ type: "LAPIS_GET_SETTINGS" }),
+      getActiveTabMeta(),
+    ]);
+    activeTabInfo = tabMeta;
+    if (res && res.ok && res.data) {
+      currentSettings = { ...Scanner.DEFAULT_SETTINGS, ...res.data };
+      bridgeUrlLabel.textContent = currentSettings.bridgeUrl || Scanner.DEFAULT_BRIDGE_URL;
+      highlightModifier(currentSettings.hoverModifier);
+      selectionPillToggle.checked = Boolean(currentSettings.enableSelectionPill);
+    }
+    renderActivationState();
   }
 
   function renderResult(summary) {
@@ -176,14 +241,26 @@
   async function getActiveTabMeta() {
     return new Promise((resolve) => {
       if (!EXT || !EXT.tabs || !EXT.tabs.query) {
-        resolve({ url: "", title: "" });
+        resolve({ id: null, url: "", title: "", hostname: "" });
         return;
       }
       EXT.tabs.query({ active: true, currentWindow: true }, (tabs) => {
         const tab = Array.isArray(tabs) && tabs[0];
+        const url = (tab && tab.url) || "";
+        let hostname = "";
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            hostname = parsed.hostname || "";
+          }
+        } catch (_) {
+          hostname = "";
+        }
         resolve({
-          url: (tab && tab.url) || "",
+          id: tab && typeof tab.id === "number" ? tab.id : null,
+          url,
           title: (tab && tab.title) || "",
+          hostname,
         });
       });
     });
@@ -236,6 +313,41 @@
       definition: currentSummary.definition,
       isSentence: false,
     });
+  });
+
+  extensionEnabledToggle.addEventListener("change", async () => {
+    const enabled = extensionEnabledToggle.checked;
+    const res = await sendBg({ type: "LAPIS_SAVE_SETTINGS", settings: { enabled } });
+    if (res && res.ok && res.data) {
+      currentSettings = { ...Scanner.DEFAULT_SETTINGS, ...res.data };
+    } else {
+      currentSettings.enabled = enabled;
+    }
+    renderActivationState();
+  });
+
+  toggleSiteRuleBtn.addEventListener("click", async () => {
+    const host = activeTabInfo.hostname;
+    const url = activeTabInfo.url;
+    if (!host || !url) return;
+    const existing = Scanner.parseSiteRules(currentSettings.autoEnableSites);
+    const state = Scanner.isExtensionActiveForUrl(url, currentSettings);
+    let updated;
+    if (state.matchedRule) {
+      updated = existing.filter((r) => r !== state.matchedRule && r.toLowerCase() !== host.toLowerCase());
+    } else {
+      updated = [...existing, host];
+    }
+    const res = await sendBg({
+      type: "LAPIS_SAVE_SETTINGS",
+      settings: { autoEnableSites: updated },
+    });
+    if (res && res.ok && res.data) {
+      currentSettings = { ...Scanner.DEFAULT_SETTINGS, ...res.data };
+    } else {
+      currentSettings.autoEnableSites = updated;
+    }
+    renderActivationState();
   });
 
   modifierButtons.forEach((btn) => {

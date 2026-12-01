@@ -97,7 +97,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Enable DEBUG logging (equivalent to HIROBA_DEBUG=1).",
     )
+    parser.add_argument(
+        "--setup-deps",
+        action="store_true",
+        help="Run the one-click Python dependency & NLTK data installer (`hiroba-setup`).",
+    )
     args, remaining = parser.parse_known_args(raw_argv)
+
+    if args.setup_deps:
+        from hiroba.setup_deps import main as setup_main
+
+        return int(setup_main(remaining))
 
     if args.trigger:
         if _dispatch_remote_action(args.trigger):

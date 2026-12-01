@@ -100,7 +100,8 @@
     input[type="url"],
     input[type="text"],
     input[type="number"],
-    select {
+    select,
+    textarea {
       width: 100%;
       padding: 8px 11px;
       border: 1px solid var(--border);
@@ -109,6 +110,14 @@
       color: var(--text);
       font-size: 13.5px;
       font-family: inherit;
+    }
+
+    textarea {
+      min-height: 108px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.45;
     }
 
     .checkbox-row {
@@ -198,6 +207,27 @@
         </div>
         <p class="help">需与 Hiroba 桌面端设置的本地 HTTP Bridge 端口一致（默认 http://127.0.0.1:18765）。</p>
         <div id="test-status" class="banner" hidden></div>
+      </div>
+
+      <div class="field">
+        <label class="checkbox-row">
+          <input type="checkbox" id="extension-enabled" checked>
+          <span>
+            <strong>默认全局启用 Hiroba 插件</strong>
+            <div class="help">关闭全局开关后，插件在普通网页上保持静默，仅在下方「符合网站自动启用」规则匹配的网页中自动启用。</div>
+          </span>
+        </label>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="auto-enable-sites">符合网站自动启用规则（每行一条）</label>
+        <textarea
+          id="auto-enable-sites"
+          placeholder="nhk.or.jp&#10;*.syosetu.com&#10;youtube.com/watch*&#10;/^https:\/\/.*\.jp\//"
+        ></textarea>
+        <p class="help">
+          即使上方「全局启用」关闭，访问匹配以下任一规则的页面时也会自动启用取词与划词功能。支持域名（自动含子域，如 <code>nhk.or.jp</code>）、通配符（<code>*.syosetu.com</code>、<code>youtube.com/watch*</code>）以及正则（<code>/regex/</code>），<code>#</code> 开头为注释。
+        </p>
       </div>
 
       <div class="field">

@@ -9,6 +9,8 @@ const EXT = typeof browser !== "undefined" ? browser : chrome;
 
 const DEFAULT_SETTINGS = {
   bridgeUrl: "http://127.0.0.1:18765",
+  enabled: true,
+  autoEnableSites: [],
   hoverModifier: "shift",
   enableSelectionPill: true,
   autoCloseAfterCapture: true,
@@ -77,6 +79,25 @@ function saveSettings(partial) {
     const clean = { ...(partial || {}) };
     if ("bridgeUrl" in clean) {
       clean.bridgeUrl = normalizeBridgeUrl(clean.bridgeUrl);
+    }
+    if ("enabled" in clean) {
+      clean.enabled = Boolean(clean.enabled);
+    }
+    if ("autoEnableSites" in clean) {
+      const rawList = Array.isArray(clean.autoEnableSites)
+        ? clean.autoEnableSites
+        : typeof clean.autoEnableSites === "string"
+          ? clean.autoEnableSites.split(/\r?\n/)
+          : [];
+      const seen = new Set();
+      clean.autoEnableSites = [];
+      for (const item of rawList) {
+        if (typeof item !== "string") continue;
+        const trimmed = item.trim();
+        if (!trimmed || trimmed.startsWith("#") || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        clean.autoEnableSites.push(trimmed);
+      }
     }
     try {
       area.set(clean, () => {
@@ -313,8 +334,29 @@ if (EXT && EXT.contextMenus && EXT.contextMenus.onClicked) {
   });
 }
 
+function updateTabBadge(tabId, active, reason) {
+  if (!EXT || !EXT.action || typeof tabId !== "number") return;
+  try {
+    if (!active) {
+      EXT.action.setBadgeText({ tabId, text: "OFF" });
+      if (EXT.action.setBadgeBackgroundColor) {
+        EXT.action.setBadgeBackgroundColor({ tabId, color: "#64748b" });
+      }
+    } else if (reason === "site_rule") {
+      EXT.action.setBadgeText({ tabId, text: "AUTO" });
+      if (EXT.action.setBadgeBackgroundColor) {
+        EXT.action.setBadgeBackgroundColor({ tabId, color: "#16a34a" });
+      }
+    } else {
+      EXT.action.setBadgeText({ tabId, text: "" });
+    }
+  } catch (_) {
+    // Non-fatal in browsers without badge API
+  }
+}
+
 if (EXT && EXT.runtime && EXT.runtime.onMessage) {
-  EXT.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  EXT.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || typeof message.type !== "string") {
       return false;
     }
@@ -333,6 +375,18 @@ if (EXT && EXT.runtime && EXT.runtime.onMessage) {
           return { ok: true, data: await loadSettings() };
         case "LAPIS_SAVE_SETTINGS":
           return { ok: true, data: await saveSettings(message.settings || {}) };
+        case "LAPIS_UPDATE_TAB_BADGE": {
+          const tabId =
+            typeof message.tabId === "number"
+              ? message.tabId
+              : sender && sender.tab && typeof sender.tab.id === "number"
+                ? sender.tab.id
+                : null;
+          if (tabId !== null) {
+            updateTabBadge(tabId, Boolean(message.active), String(message.reason || ""));
+          }
+          return { ok: true };
+        }
         default:
           return { ok: false, error: `Unknown message type: ${message.type}` };
       }

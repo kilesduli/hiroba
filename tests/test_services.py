@@ -1009,5 +1009,188 @@ class TestBridgeServer(unittest.TestCase):
         self.assertEqual(r_not_found.status_code, 404)
 
 
+class NewFeaturesTest(unittest.TestCase):
+    def test_backfill_pitch_and_audio_covers_ja_and_en(self) -> None:
+        from hiroba.ui.services import backfill_hiroba_pitch_and_audio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ja_mp3 = Path(tmp) / "ja.mp3"
+            en_mp3 = Path(tmp) / "en.mp3"
+            ja_mp3.write_bytes(b"ID3-ja-audio")
+            en_mp3.write_bytes(b"ID3-en-audio")
+
+            class FakeAnki:
+                def __init__(self) -> None:
+                    self.updated: list[tuple[int, dict[str, str], str | None]] = []
+                    self.uploaded: list[Path] = []
+
+                def find_notes(self, query: str) -> list[int]:
+                    if '"Lapis"' in query:
+                        return [101, 102]
+                    if '"Hiroba English"' in query:
+                        return [201]
+                    return []
+
+                def notes_info(self, note_ids: list[int]) -> list[dict]:
+                    data = {
+                        101: {
+                            "noteId": 101,
+                            "modelName": "Lapis",
+                            "fields": {
+                                "Expression": {"value": "食べる"},
+                                "ExpressionReading": {"value": "たべる"},
+                                "PitchPosition": {"value": ""},
+                                "ExpressionAudio": {"value": ""},
+                                "IsSentenceCard": {"value": ""},
+                            },
+                        },
+                        102: {
+                            "noteId": 102,
+                            "modelName": "Lapis",
+                            "fields": {
+                                "Expression": {"value": "今日は晴れです。"},
+                                "PitchPosition": {"value": ""},
+                                "ExpressionAudio": {"value": ""},
+                                "IsSentenceCard": {"value": "1"},
+                            },
+                        },
+                        201: {
+                            "noteId": 201,
+                            "modelName": "Hiroba English",
+                            "fields": {
+                                "Word": {"value": "pretend"},
+                                "WordAudio": {"value": ""},
+                                "IsSentenceCard": {"value": ""},
+                            },
+                        },
+                    }
+                    return [data[nid] for nid in note_ids if nid in data]
+
+                def store_media_file_from_path(self, path: Path) -> str:
+                    self.uploaded.append(Path(path))
+                    return Path(path).name
+
+                def update_note_fields(self, nid: int, fields: dict[str, str], model_name: str | None = None) -> None:
+                    self.updated.append((nid, dict(fields), model_name))
+
+            class FakeLLM:
+                def analyze_pitch(self, expr: str, **_kw):
+                    return ("[2]", True)
+
+            class FakeAudio:
+                def fetch_audio_with_source(self, expr: str, reading: str = "", lang: str = "ja"):
+                    return (en_mp3, "en_dict") if lang == "en" else (ja_mp3, "jpod101")
+
+            anki = FakeAnki()
+            stats = backfill_hiroba_pitch_and_audio(
+                anki=anki,
+                llm=FakeLLM(),
+                audio_service=FakeAudio(),
+                model_names=("Lapis", "Hiroba English"),
+            )
+            self.assertEqual(stats["total"], 2)
+            self.assertEqual(stats["updated"], 2)
+            self.assertEqual(stats["pitch_updated"], 1)
+            self.assertEqual(stats["audio_updated"], 2)
+            self.assertEqual(stats["failed"], 0)
+            by_id = {nid: flds for nid, flds, _m in anki.updated}
+            self.assertIn("PitchPosition", by_id[101])
+            self.assertEqual(by_id[101]["ExpressionAudio"], "[sound:ja.mp3]")
+            self.assertEqual(by_id[201], {"WordAudio": "[sound:en.mp3]"})
+
+    def test_tesseract_prepare_does_not_over_upscale_large_word_crop(self) -> None:
+        from PIL import Image
+        from hiroba.ocr.backends import (
+            _looks_like_cjk_misread_as_ascii,
+            _prepare_tesseract_image,
+        )
+
+        self.assertTrue(_looks_like_cjk_misread_as_ascii("fee Fe] A."))
+        self.assertTrue(_looks_like_cjk_misread_as_ascii("wee Le] A"))
+        self.assertFalse(_looks_like_cjk_misread_as_ascii("韓国人"))
+        self.assertFalse(_looks_like_cjk_misread_as_ascii("Annie loved pretend thing."))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 276x130 word crop (like 韓国人): must NOT be 2x upscaled; only padded by 16px border
+            large_path = Path(tmp) / "large.png"
+            Image.new("RGB", (276, 130), (245, 245, 245)).save(large_path)
+            eff_path, is_vert, cleanup = _prepare_tesseract_image(large_path)
+            try:
+                self.assertFalse(is_vert)
+                with Image.open(eff_path) as out_im:
+                    self.assertEqual(out_im.size, (276 + 32, 130 + 32))
+            finally:
+                if cleanup is not None:
+                    cleanup.unlink(missing_ok=True)
+
+            # Tiny 80x28 crop: should be upscaled 3x + 16px border
+            tiny_path = Path(tmp) / "tiny.png"
+            Image.new("RGB", (80, 28), (255, 255, 255)).save(tiny_path)
+            eff_tiny, _v, cleanup_tiny = _prepare_tesseract_image(tiny_path)
+            try:
+                with Image.open(eff_tiny) as out_tiny:
+                    self.assertEqual(out_tiny.size, (80 * 3 + 32, 28 * 3 + 32))
+            finally:
+                if cleanup_tiny is not None:
+                    cleanup_tiny.unlink(missing_ok=True)
+
+    @mock.patch("hiroba.ocr.backends._get_tesseract_langs", return_value=["eng", "script/Japanese"])
+    @mock.patch("hiroba.ocr.backends.shutil.which", return_value="/usr/bin/tesseract")
+    @mock.patch("hiroba.ocr.backends.subprocess.run")
+    def test_tesseract_retries_jpn_only_on_ascii_gibberish(
+        self,
+        mock_run: mock.Mock,
+        _mock_which: mock.Mock,
+        _mock_langs: mock.Mock,
+    ) -> None:
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(args=["tesseract"], returncode=0, stdout="fee Fe] A.\n", stderr=""),
+            subprocess.CompletedProcess(args=["tesseract"], returncode=0, stdout="韓国 人\n", stderr=""),
+        ]
+        cfg = AppConfig(ocr_backend="tesseract", ocr_tesseract_lang="jpn+eng")
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "word.png"
+            img_path.write_bytes(_make_png_bytes((276, 130)))
+            res = run_ocr(img_path, cfg, backend="tesseract")
+            self.assertEqual(res.text, "韓国人")
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(mock_run.call_args_list[1].args[0][4], "script/Japanese")
+
+    def test_classify_duplicate_notes_distinguishes_pos_and_reading(self) -> None:
+        from hiroba.anki.client import classify_duplicate_notes, normalize_pos_tokens
+
+        self.assertEqual(normalize_pos_tokens("adj. · v."), {"adjective", "verb"})
+        infos_en = [
+            {"noteId": 10, "fields": {"Word": {"value": "pretend"}, "PartOfSpeech": {"value": "verb"}}}
+        ]
+        # Different POS (adjective vs existing verb) -> auto-allow duplicate
+        res_diff = classify_duplicate_notes([10], infos_en, current_pos="adjective")
+        self.assertTrue(res_diff["allow_auto_duplicate"])
+        self.assertEqual(res_diff["conflict_ids"], [])
+        self.assertEqual(res_diff["other_pos"], ["verb"])
+
+        # Same POS (verb vs existing verb) -> true conflict
+        res_same = classify_duplicate_notes([10], infos_en, current_pos="v.")
+        self.assertFalse(res_same["allow_auto_duplicate"])
+        self.assertEqual(res_same["conflict_ids"], [10])
+
+        # Japanese homograph different reading -> auto-allow duplicate
+        infos_ja = [
+            {"noteId": 20, "fields": {"Expression": {"value": "風"}, "ExpressionReading": {"value": "かぜ"}}}
+        ]
+        res_ja = classify_duplicate_notes([20], infos_ja, current_reading="ふう")
+        self.assertTrue(res_ja["allow_auto_duplicate"])
+        self.assertEqual(res_ja["other_readings"], ["かぜ"])
+
+    def test_setup_deps_inspect_environment(self) -> None:
+        from hiroba.setup_deps import inspect_environment
+
+        info = inspect_environment()
+        self.assertIn("python", info)
+        self.assertIn("core", info)
+        self.assertIn("python_optional", info)
+        self.assertIn("system_tools", info)
+
+
 if __name__ == "__main__":
     unittest.main()

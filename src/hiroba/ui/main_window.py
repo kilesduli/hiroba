@@ -130,6 +130,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._frequency_html: str = ""
         self._freq_sort: str = ""
         self._duplicate_note_ids: list[int] = []
+        self._duplicate_allow_auto: bool = False
         self._last_dup_dialog: Any | None = None
         self._last_lookup: LookupResult | None = None
         self._sentence_tokens: list[SentenceToken] = []
@@ -355,6 +356,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.pos_entry.set_placeholder_text("词性（如 noun / verb / adj. / phrasal verb）")
         self.pos_entry.add_css_class("compact-entry")
         self.pos_entry.set_visible(False)
+        self.pos_entry.connect("changed", lambda *_: self._schedule_duplicate_check())
 
         # Compact audio badge (visible when audio is attached or recording)
         self.audio_badge_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
@@ -1086,6 +1088,7 @@ class MainWindow(Adw.ApplicationWindow):
             GLib.source_remove(self._dup_timeout_id)
             self._dup_timeout_id = None
         self._duplicate_note_ids = []
+        self._duplicate_allow_auto = False
         expr = self.expression_entry.get_text().strip()
         if not expr or self.services.anki is None:
             self.dup_badge.set_visible(False)
@@ -1099,34 +1102,81 @@ class MainWindow(Adw.ApplicationWindow):
         self._dup_timeout_id = GLib.timeout_add(350, _fire)
 
     def check_duplicate_async(self, expression: str | None = None) -> None:
+        from hiroba.anki.client import classify_duplicate_notes
+
         expr = (expression if expression is not None else self.expression_entry.get_text()).strip()
         anki = self.services.anki
         if not expr or anki is None:
             self._duplicate_note_ids = []
+            self._duplicate_allow_auto = False
             self.dup_badge.set_visible(False)
             return
 
         deck = self.get_selected_deck()
         model = self._active_model_name()
+        cur_pos = self.pos_entry.get_text().strip() if self._language_mode == "en" else ""
+        cur_reading = self.reading_entry.get_text().strip() if self._language_mode == "ja" else ""
 
-        def _work() -> list[int]:
-            return anki.find_duplicates(expr, deck_name=deck, model_name=model)
+        def _work() -> dict[str, Any]:
+            note_ids = anki.find_duplicates(expr, deck_name=deck, model_name=model)
+            if not note_ids:
+                return classify_duplicate_notes([], None)
+            infos = None
+            if hasattr(anki, "notes_info"):
+                try:
+                    infos = anki.notes_info(note_ids)
+                except Exception:
+                    infos = None
+            return classify_duplicate_notes(
+                note_ids,
+                infos,
+                current_pos=cur_pos,
+                current_reading=cur_reading,
+            )
 
-        def _done(note_ids: list[int]) -> None:
+        def _done(result: dict[str, Any]) -> None:
             if self.expression_entry.get_text().strip() != expr:
                 return
-            self._duplicate_note_ids = list(note_ids or [])
-            if note_ids:
-                self.dup_badge.set_text(f"⚠ 已存在 ({len(note_ids)})")
+            conflict_ids = list(result.get("conflict_ids") or [])
+            allow_auto = bool(result.get("allow_auto_duplicate"))
+            self._duplicate_note_ids = conflict_ids
+            self._duplicate_allow_auto = allow_auto
+
+            if conflict_ids:
+                self.dup_badge.remove_css_class("pill-freq")
+                self.dup_badge.add_css_class("pill-dup")
+                self.dup_badge.set_text(f"⚠ 已存在 ({len(conflict_ids)})")
                 self.dup_badge.set_tooltip_text(
-                    f"Anki 中已找到 {len(note_ids)} 张相同词条卡片（提交时将提示是否强制重复添加）"
+                    f"Anki 中已找到 {len(conflict_ids)} 张相同词条卡片（提交时将提示是否强制重复添加）"
                 )
+                self.dup_badge.set_visible(True)
+            elif allow_auto:
+                self.dup_badge.remove_css_class("pill-dup")
+                self.dup_badge.add_css_class("pill-freq")
+                other_pos = result.get("other_pos") or []
+                other_readings = result.get("other_readings") or []
+                if other_pos:
+                    desc = " / ".join(other_pos[:3])
+                    self.dup_badge.set_text(f"ℹ 已有异词性 ({desc})")
+                    self.dup_badge.set_tooltip_text(
+                        f"Anki 中已有「{expr}」的其他词性卡片（{desc}），当前词性不冲突，提交时将自动放行添加"
+                    )
+                elif other_readings:
+                    desc = " / ".join(other_readings[:3])
+                    self.dup_badge.set_text(f"ℹ 已有异读 ({desc})")
+                    self.dup_badge.set_tooltip_text(
+                        f"Anki 中已有「{expr}」的其他读音卡片（{desc}），当前读音不冲突，提交时将自动放行添加"
+                    )
+                else:
+                    self.dup_badge.set_text("ℹ 同形不同义（可添加）")
+                    self.dup_badge.set_tooltip_text("当前卡片与已有词条不冲突，提交时将自动放行添加")
                 self.dup_badge.set_visible(True)
             else:
                 self.dup_badge.set_visible(False)
 
         def _err(_e: Exception) -> None:
             self._duplicate_note_ids = []
+            self._duplicate_allow_auto = False
             self.dup_badge.set_visible(False)
 
         self.services.run_async(_work, _done, _err)
@@ -1745,6 +1795,7 @@ class MainWindow(Adw.ApplicationWindow):
         _set_text(self.glossary_view, "")
         self.hint_entry.set_text("")
         self._duplicate_note_ids = []
+        self._duplicate_allow_auto = False
 
         self._pitch_position_html = ""
         self._pitch_categories = ""
@@ -2464,58 +2515,21 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _try_extract_local_mdx_audio(self, expr: str) -> Path | None:
         """Extract word pronunciation directly from sibling ``.mdd`` files (zero network calls)."""
-        db = self.services.db
-        if db is None or not hasattr(db, "extract_mdx_resource") or not expr:
-            return None
+        from hiroba.ui.services import extract_local_mdx_audio
 
-        entries = []
+        entries = None
         if (
             self._last_lookup is not None
             and self._last_lookup.exact_entries
             and (self._last_lookup.query or "").strip().lower() == expr.strip().lower()
         ):
             entries = list(self._last_lookup.exact_entries)
-        elif self.services.lookup_engine is not None:
-            try:
-                lres = self.services.lookup_engine.lookup(expr)
-                entries = list(lres.exact_entries or [])
-            except Exception:
-                entries = []
-
-        if not entries:
-            return None
-
-        import hashlib
-
-        from hiroba.config import get_cache_dir
-        from hiroba.dictionaries.parsers import extract_audio_refs_from_entries
-
-        audio_refs = extract_audio_refs_from_entries(entries, limit=4)
-        if not audio_refs:
-            return None
-
-        cache_dir = get_cache_dir() / "audio"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        for ref in audio_refs:
-            extracted = db.extract_mdx_resource(ref.uri, dictionary_title=ref.dictionary)
-            if not extracted:
-                continue
-            raw_bytes, ext = extracted
-            if not raw_bytes:
-                continue
-            digest = hashlib.sha256(f"{ref.dictionary}:{ref.uri}".encode("utf-8")).hexdigest()[:16]
-            out_path = cache_dir / f"audio_mdx_{digest}{ext}"
-            if not out_path.is_file() or out_path.stat().st_size != len(raw_bytes):
-                out_path.write_bytes(raw_bytes)
-            logger.debug(
-                "[音频:MDD] 命中本地词典音频 (%s): %s -> %s (%d bytes)",
-                ref.dictionary or "MDX",
-                ref.uri,
-                out_path.name,
-                len(raw_bytes),
-            )
-            return out_path
-        return None
+        return extract_local_mdx_audio(
+            self.services.db,
+            self.services.lookup_engine,
+            expr,
+            entries=entries,
+        )
 
     def trigger_fetch_audio(
         self,
@@ -2786,11 +2800,12 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_toast("AnkiConnect 客户端未初始化")
             return
 
-        if not force_duplicate and (self._duplicate_note_ids or self.dup_badge.get_visible()):
+        if not force_duplicate and self._duplicate_note_ids:
             self._prompt_force_duplicate(draft, count=len(self._duplicate_note_ids))
             return
 
-        self._submit_draft_to_anki(draft, allow_duplicate=force_duplicate)
+        effective_allow_dup = bool(force_duplicate or self._duplicate_allow_auto)
+        self._submit_draft_to_anki(draft, allow_duplicate=effective_allow_dup)
 
     def _submit_draft_to_anki(self, draft: LapisNoteDraft, *, allow_duplicate: bool = False) -> None:
         anki = self.services.anki

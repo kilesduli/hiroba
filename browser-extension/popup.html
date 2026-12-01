@@ -25,6 +25,24 @@
       </div>
     </header>
 
+    <section class="section activation-section">
+      <label class="toggle-row master-toggle-row">
+        <div>
+          <div class="control-label strong">全局启用插件</div>
+          <div class="control-sub" id="master-status-hint">开启后在所有网页生效；关闭时仅匹配网站自动启用</div>
+        </div>
+        <input type="checkbox" id="extension-enabled-toggle" checked>
+      </label>
+
+      <div class="site-status-row" id="site-status-row">
+        <div class="site-info">
+          <span class="site-host" id="current-site-host">当前页面</span>
+          <span class="site-state-pill" id="current-site-state">已启用</span>
+        </div>
+        <button type="button" id="toggle-site-rule-btn" class="btn btn-secondary btn-xs">+ 本站自动启用</button>
+      </div>
+    </section>
+
     <section class="section">
       <label class="label" for="query-input">快速查词 / 手动发送到制卡</label>
       <div class="search-row">

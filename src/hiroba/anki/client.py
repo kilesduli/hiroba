@@ -22,6 +22,155 @@ def _escape_anki_query(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+_POS_ALIASES: dict[str, str] = {
+    "n": "noun",
+    "n.": "noun",
+    "noun": "noun",
+    "v": "verb",
+    "v.": "verb",
+    "vt": "verb",
+    "vt.": "verb",
+    "vi": "verb",
+    "vi.": "verb",
+    "verb": "verb",
+    "adj": "adjective",
+    "adj.": "adjective",
+    "adjective": "adjective",
+    "adv": "adverb",
+    "adv.": "adverb",
+    "adverb": "adverb",
+    "prep": "preposition",
+    "prep.": "preposition",
+    "preposition": "preposition",
+    "conj": "conjunction",
+    "conj.": "conjunction",
+    "conjunction": "conjunction",
+    "pron": "pronoun",
+    "pron.": "pronoun",
+    "pronoun": "pronoun",
+    "interj": "interjection",
+    "interj.": "interjection",
+    "interjection": "interjection",
+    "det": "determiner",
+    "det.": "determiner",
+    "determiner": "determiner",
+    "art": "article",
+    "art.": "article",
+    "article": "article",
+    "aux": "auxiliary",
+    "aux.": "auxiliary",
+    "auxiliary": "auxiliary",
+    "phr": "phrase",
+    "phrase": "phrase",
+    "phrasal": "phrasal verb",
+    "idiom": "idiom",
+}
+
+
+def normalize_pos_tokens(raw_pos: str) -> set[str]:
+    """Normalize a PartOfSpeech field string (e.g. ``'adj. · verb'``) into canonical POS tokens."""
+    text = (raw_pos or "").strip().lower()
+    if not text:
+        return set()
+    tokens: set[str] = set()
+    if "phrasal verb" in text:
+        tokens.add("phrasal verb")
+        text = text.replace("phrasal verb", " ")
+    for part in re.split(r"[·•/,;|&()\s]+", text):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        canonical = _POS_ALIASES.get(cleaned) or _POS_ALIASES.get(cleaned.rstrip("."))
+        tokens.add(canonical if canonical else cleaned.rstrip("."))
+    return tokens
+
+
+def classify_duplicate_notes(
+    note_ids: list[int],
+    notes_info: list[dict[str, Any]] | None,
+    *,
+    current_pos: str = "",
+    current_reading: str = "",
+) -> dict[str, Any]:
+    """Classify same-headword existing Anki notes into conflicting vs non-conflicting (other POS/reading).
+
+    When an existing English note has a different ``PartOfSpeech`` (e.g. existing ``verb`` vs
+    current ``adjective``), or an existing Japanese note has a different ``ExpressionReading``
+    (homograph with different pronunciation), it is treated as non-conflicting so Hiroba can
+    safely submit with ``allowDuplicate=True`` without interrupting the user.
+    """
+    all_ids = [int(nid) for nid in (note_ids or [])]
+    if not all_ids:
+        return {
+            "all_ids": [],
+            "conflict_ids": [],
+            "other_pos": [],
+            "other_readings": [],
+            "allow_auto_duplicate": False,
+        }
+
+    if not notes_info:
+        return {
+            "all_ids": all_ids,
+            "conflict_ids": list(all_ids),
+            "other_pos": [],
+            "other_readings": [],
+            "allow_auto_duplicate": False,
+        }
+
+    cur_pos_tokens = normalize_pos_tokens(current_pos)
+    cur_reading = (current_reading or "").strip()
+
+    conflict_ids: list[int] = []
+    other_pos: list[str] = []
+    other_readings: list[str] = []
+    inspected_ids: set[int] = set()
+
+    for info in notes_info:
+        if not isinstance(info, dict):
+            continue
+        nid = int(info.get("noteId", 0))
+        inspected_ids.add(nid)
+        fields = info.get("fields") or {}
+
+        def _fval(name: str) -> str:
+            obj = fields.get(name)
+            if isinstance(obj, dict):
+                return str(obj.get("value") or "").strip()
+            return str(obj or "").strip()
+
+        if "PartOfSpeech" in fields:
+            ex_pos_raw = _fval("PartOfSpeech")
+            ex_pos_tokens = normalize_pos_tokens(ex_pos_raw)
+            if cur_pos_tokens and ex_pos_tokens and cur_pos_tokens.isdisjoint(ex_pos_tokens):
+                if ex_pos_raw and ex_pos_raw not in other_pos:
+                    other_pos.append(ex_pos_raw)
+                continue
+            conflict_ids.append(nid)
+        elif "ExpressionReading" in fields:
+            ex_reading = _fval("ExpressionReading")
+            if cur_reading and ex_reading and ex_reading != cur_reading:
+                if ex_reading not in other_readings:
+                    other_readings.append(ex_reading)
+                continue
+            conflict_ids.append(nid)
+        else:
+            conflict_ids.append(nid)
+
+    # Any ID not returned by notes_info is conservatively treated as conflicting
+    for nid in all_ids:
+        if nid not in inspected_ids and nid not in conflict_ids:
+            conflict_ids.append(nid)
+
+    return {
+        "all_ids": all_ids,
+        "conflict_ids": conflict_ids,
+        "other_pos": other_pos,
+        "other_readings": other_readings,
+        "allow_auto_duplicate": bool(all_ids) and not bool(conflict_ids),
+    }
+
+
 def _sanitize_extension(path: Path) -> str:
     """Return a safe lowercase file extension including leading dot, or '.bin'."""
     suffix = path.suffix.lower()

@@ -79,11 +79,34 @@
     });
   }
 
+  function getPageActivationState() {
+    return Scanner.isExtensionActiveForUrl(window.location.href, settings);
+  }
+
+  function isPageActive() {
+    return getPageActivationState().active;
+  }
+
+  let lastBadgeKey = "";
+
+  function syncTabBadge() {
+    const state = getPageActivationState();
+    const key = `${state.active}:${state.reason}`;
+    if (key === lastBadgeKey) return;
+    lastBadgeKey = key;
+    sendBgMessage({
+      type: "LAPIS_UPDATE_TAB_BADGE",
+      active: state.active,
+      reason: state.reason,
+    });
+  }
+
   async function initSettings() {
     const res = await sendBgMessage({ type: "LAPIS_GET_SETTINGS" });
     if (res && res.ok && res.data) {
       settings = { ...Scanner.DEFAULT_SETTINGS, ...res.data };
     }
+    syncTabBadge();
     if (EXT && EXT.storage && EXT.storage.onChanged) {
       EXT.storage.onChanged.addListener((changes) => {
         for (const [key, change] of Object.entries(changes)) {
@@ -91,11 +114,20 @@
             settings[key] = change.newValue;
           }
         }
+        syncTabBadge();
+        if (!isPageActive()) {
+          clearTimeout(hoverTimer);
+          hidePopup();
+          hideSelectionPill();
+          return;
+        }
         if (!settings.enableSelectionPill) {
           hideSelectionPill();
         }
       });
     }
+    window.addEventListener("popstate", syncTabBadge);
+    window.addEventListener("hashchange", syncTabBadge);
   }
 
   // ---------------------------------------------------------------------------
@@ -1209,6 +1241,7 @@
   // ---------------------------------------------------------------------------
 
   function triggerHoverScan(x, y) {
+    if (!isPageActive()) return;
     if (isPopupHovered) return;
     const hit = getTextAtPoint(x, y);
     if (!hit || !hit.snippet) return;
@@ -1228,6 +1261,7 @@
     (event) => {
       lastMouseX = event.clientX;
       lastMouseY = event.clientY;
+      if (!isPageActive()) return;
       if (isEventInsideHost(event) || isPopupHovered) return;
       if (!Scanner.matchesModifier(event, settings.hoverModifier)) return;
 
@@ -1248,6 +1282,8 @@
       hideSelectionPill();
       return;
     }
+
+    if (!isPageActive()) return;
 
     // Shortcut: Alt+L sends selected text immediately
     if (event.altKey && !event.ctrlKey && !event.metaKey && event.key && event.key.toLowerCase() === "l") {
@@ -1348,7 +1384,7 @@
   }
 
   function refreshSelectionPill() {
-    if (!settings.enableSelectionPill) {
+    if (!isPageActive() || !settings.enableSelectionPill) {
       hideSelectionPill();
       return;
     }
@@ -1364,6 +1400,10 @@
     if (isEventInsideHost(event)) return;
     lastMouseX = event.clientX;
     lastMouseY = event.clientY;
+    if (!isPageActive()) {
+      hideSelectionPill();
+      return;
+    }
     setTimeout(refreshSelectionPill, 25);
   });
 

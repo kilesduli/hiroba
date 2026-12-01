@@ -17,6 +17,8 @@
 
   const DEFAULT_SETTINGS = Object.freeze({
     bridgeUrl: DEFAULT_BRIDGE_URL,
+    enabled: true, // Global master switch; when false, only autoEnableSites activate
+    autoEnableSites: Object.freeze([]), // Site patterns that auto-enable even when global switch is off
     hoverModifier: "shift", // "shift" | "alt" | "ctrl" | "always" | "off"
     enableSelectionPill: true,
     autoCloseAfterCapture: true,
@@ -460,6 +462,147 @@
     };
   }
 
+  /**
+   * Parses newline-delimited or array site rules into a deduplicated list of trimmed strings.
+   * Lines starting with '#' are treated as comments.
+   */
+  function parseSiteRules(raw) {
+    const items = Array.isArray(raw)
+      ? raw
+      : typeof raw === "string"
+        ? raw.split(/\r?\n/)
+        : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of items) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+    return out;
+  }
+
+  function _escapeRegexChars(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function _globToRegExp(glob) {
+    const pattern = glob.split("*").map(_escapeRegexChars).join(".*");
+    return new RegExp(`^${pattern}$`, "i");
+  }
+
+  /**
+   * Matches a page URL against a user-friendly site rule:
+   * - Plain domain: "nhk.or.jp" -> matches nhk.or.jp and *.nhk.or.jp
+   * - Wildcard domain: "*.syosetu.com" -> matches syosetu.com and *.syosetu.com
+   * - Domain + path glob: "youtube.com/watch*" -> matches host/subdomain + path
+   * - Full URL glob: "https://*.example.com/news/*" or "*://*.jp/*"
+   * - Regex: "/^https:\\/\\/.*\\.jp\\//i"
+   */
+  function matchesSiteRule(url, rule) {
+    if (!url || typeof url !== "string" || !rule || typeof rule !== "string") return false;
+    const trimmed = rule.trim();
+    if (!trimmed || trimmed.startsWith("#")) return false;
+
+    // 1) Explicit /regex/flags syntax
+    if (trimmed.length >= 2 && trimmed.startsWith("/")) {
+      const lastSlash = trimmed.lastIndexOf("/");
+      if (lastSlash > 0) {
+        const body = trimmed.slice(1, lastSlash);
+        const flags = trimmed.slice(lastSlash + 1);
+        if (/^[gimsuy]*$/.test(flags)) {
+          try {
+            return new RegExp(body, flags).test(url);
+          } catch (_) {
+            return false;
+          }
+        }
+      }
+    }
+
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (_) {
+      return false;
+    }
+    const hostname = (parsed.hostname || "").toLowerCase();
+    const hostWithPort = (parsed.host || "").toLowerCase();
+    const pathAndQuery = `${parsed.pathname || "/"}${parsed.search || ""}${parsed.hash || ""}`;
+
+    // 2) Full URL pattern containing scheme (e.g. "https://...", "*://...")
+    if (trimmed.includes("://")) {
+      try {
+        return _globToRegExp(trimmed).test(url);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // 3) Host + path pattern (e.g. "youtube.com/watch*")
+    const slashIdx = trimmed.indexOf("/");
+    if (slashIdx !== -1) {
+      const ruleHost = trimmed.slice(0, slashIdx).toLowerCase();
+      const rulePath = trimmed.slice(slashIdx);
+      const hostMatched = _matchesHostRule(hostname, hostWithPort, ruleHost);
+      if (!hostMatched) return false;
+      const effPathRule = rulePath.includes("*") ? rulePath : `${rulePath}*`;
+      try {
+        return _globToRegExp(effPathRule).test(pathAndQuery);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // 4) Hostname-only pattern (e.g. "nhk.or.jp", "*.syosetu.com", "localhost:8080")
+    return _matchesHostRule(hostname, hostWithPort, trimmed.toLowerCase());
+  }
+
+  function _matchesHostRule(hostname, hostWithPort, ruleHost) {
+    if (!ruleHost || !hostname) return false;
+    const target = ruleHost.includes(":") ? hostWithPort : hostname;
+    if (ruleHost.startsWith("*.")) {
+      const base = ruleHost.slice(2);
+      if (!base) return false;
+      if (base.includes("*")) {
+        return _globToRegExp(ruleHost).test(target);
+      }
+      return target === base || target.endsWith(`.${base}`);
+    }
+    if (ruleHost.includes("*")) {
+      return _globToRegExp(ruleHost).test(target);
+    }
+    return target === ruleHost || target.endsWith(`.${ruleHost}`);
+  }
+
+  /**
+   * Computes whether the extension should be active on `url` under `settings`.
+   * Returns `{ active: boolean, reason: "global" | "site_rule" | "disabled", matchedRule: string | null }`.
+   */
+  function isExtensionActiveForUrl(url, settings) {
+    const s = settings || DEFAULT_SETTINGS;
+    const rules = parseSiteRules(s.autoEnableSites);
+    let matchedRule = null;
+    for (const rule of rules) {
+      if (matchesSiteRule(url, rule)) {
+        matchedRule = rule;
+        break;
+      }
+    }
+    const globalEnabled = s.enabled !== false;
+    if (globalEnabled) {
+      return { active: true, reason: "global", matchedRule };
+    }
+    if (matchedRule) {
+      return { active: true, reason: "site_rule", matchedRule };
+    }
+    return { active: false, reason: "disabled", matchedRule: null };
+  }
+
   return {
     DEFAULT_BRIDGE_URL,
     DEFAULT_SETTINGS,
@@ -473,6 +616,9 @@
     filterCleanGlossaryLines,
     normalizeBridgeUrl,
     matchesModifier,
+    parseSiteRules,
+    matchesSiteRule,
+    isExtensionActiveForUrl,
     extractHoverSnippet,
     extractSentence,
     formatPitchLabel,

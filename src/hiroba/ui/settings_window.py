@@ -358,8 +358,8 @@ class SettingsWindow(Adw.PreferencesWindow):
         auto_group.add(self.llm_auto_translate_sentence_row)
 
         self.backfill_pitch_row = Adw.ActionRow(
-            title="批量为 Hiroba 卡片补充声调",
-            subtitle="扫描 Anki 中所有带 hiroba 标签且无声调的日语单词卡并回写声调",
+            title="批量为 Hiroba 卡片补充声调与音频",
+            subtitle="扫描 Anki 中所有带 hiroba 标签且缺少声调或音频的卡片并批量补齐（优先使用本地词典音频）",
         )
         self.backfill_pitch_btn = Gtk.Button(label="开始补充")
         self.backfill_pitch_btn.set_valign(Gtk.Align.CENTER)
@@ -1717,8 +1717,9 @@ class SettingsWindow(Adw.PreferencesWindow):
         self.services.run_async(_work, _ok, _err)
 
     def _run_backfill_pitch(self) -> None:
+        from hiroba.audio import AudioService
         from hiroba.llm import LLMClient
-        from hiroba.ui.services import backfill_hiroba_pitch_accents
+        from hiroba.ui.services import backfill_hiroba_pitch_and_audio
 
         anki = self.services.anki
         if anki is None:
@@ -1727,26 +1728,34 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         self.apply_to_config()
         llm = self.services.llm if self.services.llm is not None else LLMClient(self.config)
-        model_name = self.config.default_model or "Lapis"
+        audio_service = (
+            self.services.audio if self.services.audio is not None else AudioService(self.config)
+        )
+        ja_model = self.config.default_model or "Lapis"
+        en_model = getattr(self.config, "english_model", "") or "Hiroba English"
 
         self.backfill_pitch_btn.set_sensitive(False)
-        self.backfill_pitch_row.set_subtitle("正在扫描 Anki 中缺少声调的 Hiroba 卡片...")
+        self.backfill_pitch_row.set_subtitle("正在扫描 Anki 中缺少声调或音频的 Hiroba 卡片...")
 
         def _on_progress(done: int, total: int, expr: str) -> None:
             GLib.idle_add(
                 lambda d=done, t=total, e=expr: (
-                    self.backfill_pitch_row.set_subtitle(f"正在补充声调 ({d}/{t})：{e}"),
+                    self.backfill_pitch_row.set_subtitle(f"正在补充声调/音频 ({d}/{t})：{e}"),
                     False,
                 )[1]
             )
 
         def _work() -> dict[str, int]:
-            return backfill_hiroba_pitch_accents(
+            return backfill_hiroba_pitch_and_audio(
                 anki=anki,
                 llm=llm,
+                audio_service=audio_service,
+                db=self.services.db,
                 lookup_engine=self.services.lookup_engine,
-                model_name=model_name,
+                model_names=(ja_model, en_model),
                 tag="hiroba",
+                backfill_pitch=True,
+                backfill_audio=True,
                 on_progress=_on_progress,
             )
 
@@ -1754,12 +1763,17 @@ class SettingsWindow(Adw.PreferencesWindow):
             self.backfill_pitch_btn.set_sensitive(True)
             total = stats.get("total", 0)
             updated = stats.get("updated", 0)
+            pitch_cnt = stats.get("pitch_updated", 0)
+            audio_cnt = stats.get("audio_updated", 0)
             skipped = stats.get("skipped", 0)
             failed = stats.get("failed", 0)
             if total == 0:
-                msg = "所有 Hiroba 日语单词卡都已有声调（或暂无卡片）"
+                msg = "所有 Hiroba 单词卡都已有声调与音频（或暂无卡片）"
             else:
-                msg = f"完成：成功补充 {updated} 张，跳过 {skipped} 张，失败 {failed} 张"
+                msg = (
+                    f"完成：更新 {updated} 张（声调 {pitch_cnt} / 音频 {audio_cnt}），"
+                    f"跳过 {skipped} 张，失败 {failed} 张"
+                )
             self.backfill_pitch_row.set_subtitle(msg)
             self._show_toast(msg)
 

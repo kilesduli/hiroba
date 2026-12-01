@@ -244,6 +244,352 @@ def summarize_compound_result(result: LookupResult) -> str:
     return "\n".join(lines)
 
 
+def extract_local_mdx_audio(
+    db: Any | None,
+    lookup_engine: Any | None,
+    expr: str,
+    entries: list[Any] | None = None,
+) -> Path | None:
+    """Extract word pronunciation directly from sibling ``.mdd`` files (zero network calls)."""
+    import hashlib
+    import logging
+
+    from hiroba.config import get_cache_dir
+    from hiroba.dictionaries.parsers import extract_audio_refs_from_entries
+
+    if db is None or not hasattr(db, "extract_mdx_resource") or not expr:
+        return None
+
+    eff_entries = list(entries or [])
+    if not eff_entries and lookup_engine is not None:
+        try:
+            lres = lookup_engine.lookup(expr)
+            eff_entries = list(lres.exact_entries or [])
+        except Exception:
+            eff_entries = []
+
+    if not eff_entries:
+        return None
+
+    audio_refs = extract_audio_refs_from_entries(eff_entries, limit=4)
+    if not audio_refs:
+        return None
+
+    log = logging.getLogger(__name__)
+    cache_dir = get_cache_dir() / "audio"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for ref in audio_refs:
+        extracted = db.extract_mdx_resource(ref.uri, dictionary_title=ref.dictionary)
+        if not extracted:
+            continue
+        raw_bytes, ext = extracted
+        if not raw_bytes:
+            continue
+        digest = hashlib.sha256(f"{ref.dictionary}:{ref.uri}".encode("utf-8")).hexdigest()[:16]
+        out_path = cache_dir / f"audio_mdx_{digest}{ext}"
+        if not out_path.is_file() or out_path.stat().st_size != len(raw_bytes):
+            out_path.write_bytes(raw_bytes)
+        log.debug(
+            "[音频:MDD] 命中本地词典音频 (%s): %s -> %s (%d bytes)",
+            ref.dictionary or "MDX",
+            ref.uri,
+            out_path.name,
+            len(raw_bytes),
+        )
+        return out_path
+    return None
+
+
+def backfill_hiroba_pitch_and_audio(
+    *,
+    anki: Any,
+    llm: Any | None = None,
+    audio_service: Any | None = None,
+    db: Any | None = None,
+    lookup_engine: Any | None = None,
+    model_names: tuple[str, ...] | list[str] | None = None,
+    model_name: str | None = None,
+    tag: str = "hiroba",
+    backfill_pitch: bool = True,
+    backfill_audio: bool = True,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, int]:
+    """Backfill missing PitchPosition/PitchCategories and/or word audio for Hiroba-mined cards.
+
+    Scans ``tag:<tag> note:"<model>"`` across configured Japanese & English models (e.g.
+    ``Lapis`` and ``Hiroba English``), skips sentence cards, and fills:
+    - Japanese pitch accent (local pitch dict -> ``llm.analyze_pitch()`` with 1..32s retry)
+    - Word pronunciation audio (local MDX/MDD audio first -> ``audio_service`` online fallback)
+    """
+    import logging
+
+    from hiroba.language import detect_language
+    from hiroba.models import strip_bold_tags
+    from hiroba.yomitan.furigana import furigana_to_reading
+
+    log = logging.getLogger(__name__)
+    raw_models: list[str] = []
+    if model_names:
+        raw_models.extend(str(m).strip() for m in model_names if str(m).strip())
+    elif model_name:
+        raw_models.append(str(model_name).strip())
+    else:
+        raw_models.extend(["Lapis", "Hiroba English"])
+
+    # Deduplicate model names preserving order
+    unique_models: list[str] = []
+    for m in raw_models:
+        if m and m not in unique_models:
+            unique_models.append(m)
+
+    note_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for m in unique_models:
+        safe_model = m.replace("\\", "\\\\").replace('"', '\\"')
+        query = f'tag:{tag} note:"{safe_model}"'
+        try:
+            found = anki.find_notes(query)
+        except Exception:
+            found = []
+        for nid in found or ():
+            nid_int = int(nid)
+            if nid_int not in seen_ids:
+                seen_ids.add(nid_int)
+                note_ids.append(nid_int)
+
+    if not note_ids:
+        return {
+            "total": 0,
+            "updated": 0,
+            "pitch_updated": 0,
+            "audio_updated": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
+
+    infos = anki.notes_info(note_ids)
+
+    # (nid, note_model, expr, reading, sentence, lang, audio_field, needs_pitch, needs_audio)
+    candidates: list[tuple[int, str, str, str, str, str, str, bool, bool]] = []
+    skipped = 0
+    for info in infos:
+        nid = int(info.get("noteId", 0))
+        note_model = str(info.get("modelName") or (unique_models[0] if unique_models else "Lapis"))
+        fields = info.get("fields") or {}
+
+        def _fval(name: str) -> str:
+            obj = fields.get(name)
+            if isinstance(obj, dict):
+                return str(obj.get("value") or "").strip()
+            return str(obj or "").strip()
+
+        if _fval("IsSentenceCard"):
+            skipped += 1
+            continue
+
+        if "Word" in fields:
+            expr_field = "Word"
+        elif "Expression" in fields:
+            expr_field = "Expression"
+        else:
+            skipped += 1
+            continue
+
+        expr = strip_bold_tags(_fval(expr_field)).strip()
+        if not expr:
+            skipped += 1
+            continue
+
+        lang = "en" if expr_field == "Word" else detect_language(expr)
+        if lang not in ("ja", "en"):
+            skipped += 1
+            continue
+
+        is_sent = False
+        if lang == "ja":
+            if lookup_engine is not None and hasattr(lookup_engine, "is_sentence"):
+                try:
+                    is_sent = bool(lookup_engine.is_sentence(expr))
+                except Exception:
+                    is_sent = any(ch in expr for ch in ("。", "！", "？", "\n"))
+            else:
+                is_sent = any(ch in expr for ch in ("。", "！", "？", "\n"))
+        else:
+            is_sent = ("\n" in expr) or (len(expr.split()) >= 5 and any(ch in expr for ch in (".", "!", "?")))
+        if is_sent:
+            skipped += 1
+            continue
+
+        needs_pitch = bool(
+            backfill_pitch
+            and lang == "ja"
+            and "PitchPosition" in fields
+            and not _fval("PitchPosition")
+        )
+        audio_field = (
+            "WordAudio"
+            if "WordAudio" in fields
+            else ("ExpressionAudio" if "ExpressionAudio" in fields else "")
+        )
+        needs_audio = bool(backfill_audio and audio_field and not _fval(audio_field))
+
+        if not needs_pitch and not needs_audio:
+            skipped += 1
+            continue
+
+        reading = _fval("ExpressionReading") if lang == "ja" else ""
+        if lang == "ja" and not reading:
+            furi = _fval("ExpressionFurigana")
+            if furi:
+                reading = furigana_to_reading(furi).strip()
+        sentence = strip_bold_tags(_fval("Sentence")).strip()
+        candidates.append(
+            (nid, note_model, expr, reading, sentence, lang, audio_field, needs_pitch, needs_audio)
+        )
+
+    total = len(candidates)
+    updated = 0
+    pitch_updated = 0
+    audio_updated = 0
+    failed = 0
+
+    for idx, (
+        nid,
+        note_model,
+        expr,
+        reading,
+        sentence,
+        lang,
+        audio_field,
+        needs_pitch,
+        needs_audio,
+    ) in enumerate(candidates, 1):
+        if on_progress is not None:
+            try:
+                on_progress(idx, total, expr)
+            except Exception:
+                pass
+
+        updates: dict[str, str] = {}
+        card_errors: list[str] = []
+        eff_reading = reading
+        lres = None
+
+        if lookup_engine is not None:
+            try:
+                lres = lookup_engine.lookup(expr)
+                if lang == "ja" and not eff_reading and getattr(lres, "suggested_reading", ""):
+                    eff_reading = str(lres.suggested_reading).strip()
+            except Exception:
+                lres = None
+
+        # 1) Backfill Japanese pitch accent
+        got_pitch = False
+        if needs_pitch:
+            try:
+                pitches = list(getattr(lres, "pitches", None) or [])
+                is_va = False
+                if not pitches and llm is not None:
+                    hint, is_va = llm.analyze_pitch(
+                        expr,
+                        reading=eff_reading,
+                        sentence=sentence,
+                    )
+                    pitches = safe_parse_pitch_hint(
+                        hint,
+                        reading=eff_reading,
+                        source="AI",
+                        is_verb_or_adj=is_va,
+                    )
+                if pitches:
+                    pitch_html, pitch_cat = safe_format_pitch_fields(
+                        pitches,
+                        eff_reading,
+                        is_verb_or_adj=is_va,
+                    )
+                    if pitch_html:
+                        updates["PitchPosition"] = pitch_html
+                        updates["PitchCategories"] = pitch_cat
+                        got_pitch = True
+            except Exception as exc:  # noqa: BLE001
+                card_errors.append(f"pitch: {exc}")
+                log.warning("[批量补充:声调] (%d/%d) #%d %s 失败: %s", idx, total, nid, expr, exc)
+
+        # 2) Backfill word audio (local MDD first -> online audio service)
+        got_audio = False
+        if needs_audio:
+            try:
+                audio_path: Path | None = None
+                entries = list(getattr(lres, "exact_entries", None) or [])
+                if db is not None:
+                    try:
+                        audio_path = extract_local_mdx_audio(db, lookup_engine, expr, entries=entries)
+                    except Exception:
+                        audio_path = None
+                if audio_path is None and audio_service is not None:
+                    if hasattr(audio_service, "fetch_audio_with_source"):
+                        try:
+                            audio_path, _src = audio_service.fetch_audio_with_source(
+                                expr,
+                                reading=eff_reading,
+                                lang=lang,
+                            )
+                        except TypeError:
+                            audio_path, _src = audio_service.fetch_audio_with_source(
+                                expr,
+                                reading=eff_reading,
+                            )
+                    elif hasattr(audio_service, "fetch_audio"):
+                        try:
+                            audio_path = audio_service.fetch_audio(
+                                expr,
+                                reading=eff_reading,
+                                lang=lang,
+                            )
+                        except TypeError:
+                            audio_path = audio_service.fetch_audio(expr, reading=eff_reading)
+                if audio_path is not None and Path(audio_path).is_file():
+                    stored = anki.store_media_file_from_path(audio_path)
+                    updates[audio_field] = f"[sound:{stored}]"
+                    got_audio = True
+            except Exception as exc:  # noqa: BLE001
+                card_errors.append(f"audio: {exc}")
+                log.warning("[批量补充:音频] (%d/%d) #%d %s 失败: %s", idx, total, nid, expr, exc)
+
+        if updates:
+            try:
+                anki.update_note_fields(nid, updates, model_name=note_model)
+                updated += 1
+                if got_pitch:
+                    pitch_updated += 1
+                if got_audio:
+                    audio_updated += 1
+                log.info(
+                    "[批量补充] (%d/%d) #%d %s -> fields=%s",
+                    idx,
+                    total,
+                    nid,
+                    expr,
+                    list(updates.keys()),
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                log.warning("[批量补充] (%d/%d) #%d %s 写回失败: %s", idx, total, nid, expr, exc)
+        elif card_errors:
+            failed += 1
+        else:
+            skipped += 1
+
+    return {
+        "total": total,
+        "updated": updated,
+        "pitch_updated": pitch_updated,
+        "audio_updated": audio_updated,
+        "skipped": skipped,
+        "failed": failed,
+    }
+
+
 def backfill_hiroba_pitch_accents(
     *,
     anki: Any,
@@ -253,147 +599,23 @@ def backfill_hiroba_pitch_accents(
     tag: str = "hiroba",
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, int]:
-    """Backfill missing PitchPosition/PitchCategories for all Hiroba-mined Japanese word cards.
-
-    Queries ``tag:<tag> note:"<model_name>"`` via AnkiConnect, skips cards that already have
-    pitch accent, are Sentence cards, or are non-Japanese, and fills missing pitch via local
-    pitch dictionaries first, then ``llm.analyze_pitch()`` (with exponential retry up to 32s).
-    """
-    import logging
-
-    from hiroba.language import detect_language
-    from hiroba.models import strip_bold_tags
-    from hiroba.yomitan.furigana import furigana_to_reading
-
-    log = logging.getLogger(__name__)
-    safe_model = (model_name or "Lapis").replace("\\", "\\\\").replace('"', '\\"')
-    query = f'tag:{tag} note:"{safe_model}"'
-    note_ids = anki.find_notes(query)
-    if not note_ids:
-        return {"total": 0, "updated": 0, "skipped": 0, "failed": 0}
-
-    infos = anki.notes_info(note_ids)
-
-    candidates: list[tuple[int, str, str, str]] = []
-    skipped = 0
-    for info in infos:
-        nid = int(info.get("noteId", 0))
-        fields = info.get("fields") or {}
-
-        def _fval(name: str) -> str:
-            obj = fields.get(name)
-            if isinstance(obj, dict):
-                return str(obj.get("value") or "").strip()
-            return str(obj or "").strip()
-
-        if "PitchPosition" not in fields:
-            skipped += 1
-            continue
-        if _fval("PitchPosition"):
-            skipped += 1
-            continue
-        if _fval("IsSentenceCard"):
-            skipped += 1
-            continue
-
-        expr = strip_bold_tags(_fval("Expression")).strip()
-        if not expr or detect_language(expr) != "ja":
-            skipped += 1
-            continue
-
-        is_sent = False
-        if lookup_engine is not None and hasattr(lookup_engine, "is_sentence"):
-            try:
-                is_sent = bool(lookup_engine.is_sentence(expr))
-            except Exception:
-                is_sent = any(ch in expr for ch in ("。", "！", "？", "\n"))
-        else:
-            is_sent = any(ch in expr for ch in ("。", "！", "？", "\n"))
-        if is_sent:
-            skipped += 1
-            continue
-
-        reading = _fval("ExpressionReading")
-        if not reading:
-            furi = _fval("ExpressionFurigana")
-            if furi:
-                reading = furigana_to_reading(furi).strip()
-        sentence = strip_bold_tags(_fval("Sentence")).strip()
-        candidates.append((nid, expr, reading, sentence))
-
-    total = len(candidates)
-    updated = 0
-    failed = 0
-
-    for idx, (nid, expr, reading, sentence) in enumerate(candidates, 1):
-        if on_progress is not None:
-            try:
-                on_progress(idx, total, expr)
-            except Exception:
-                pass
-        try:
-            eff_reading = reading
-            pitches = []
-            is_va = False
-
-            # 1) Try local pitch accent dictionary & reading resolution first (0ms)
-            if lookup_engine is not None:
-                try:
-                    lres = lookup_engine.lookup(expr)
-                    if not eff_reading and lres.suggested_reading:
-                        eff_reading = lres.suggested_reading.strip()
-                    if lres.pitches:
-                        pitches = list(lres.pitches)
-                except Exception:
-                    pass
-
-            # 2) Fall back to LLM pitch analysis (with built-in 1..32s exponential retry)
-            if not pitches:
-                hint, is_va = llm.analyze_pitch(
-                    expr,
-                    reading=eff_reading,
-                    sentence=sentence,
-                )
-                pitches = safe_parse_pitch_hint(
-                    hint,
-                    reading=eff_reading,
-                    source="AI",
-                    is_verb_or_adj=is_va,
-                )
-
-            if not pitches:
-                skipped += 1
-                continue
-
-            pitch_html, pitch_cat = safe_format_pitch_fields(
-                pitches,
-                eff_reading,
-                is_verb_or_adj=is_va,
-            )
-            if not pitch_html:
-                skipped += 1
-                continue
-
-            anki.update_note_fields(
-                nid,
-                {"PitchPosition": pitch_html, "PitchCategories": pitch_cat},
-                model_name=model_name,
-            )
-            updated += 1
-            log.info(
-                "[批量补声调] (%d/%d) #%d %s -> %s (%s)",
-                idx,
-                total,
-                nid,
-                expr,
-                pitch_html,
-                pitch_cat,
-            )
-        except Exception as exc:  # noqa: BLE001
-            failed += 1
-            log.warning("[批量补声调] (%d/%d) #%d %s 失败: %s", idx, total, nid, expr, exc)
-
-    return {"total": total, "updated": updated, "skipped": skipped, "failed": failed}
+    """Backwards-compatible wrapper that backfills only pitch accents for ``model_name``."""
+    res = backfill_hiroba_pitch_and_audio(
+        anki=anki,
+        llm=llm,
+        lookup_engine=lookup_engine,
+        model_names=(model_name or "Lapis",),
+        tag=tag,
+        backfill_pitch=True,
+        backfill_audio=False,
+        on_progress=on_progress,
+    )
+    return {
+        "total": res["total"],
+        "updated": res["updated"],
+        "skipped": res["skipped"],
+        "failed": res["failed"],
+    }
 
 
 def default_run_async(

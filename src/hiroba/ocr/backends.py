@@ -336,8 +336,62 @@ def _clean_japanese_ocr_text(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+_CJK_OR_KANA_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+_ASCII_ARTIFACT_RE = re.compile(r"[\[\]|{}~^\\`]")
+
+
+def _estimate_border_color(rgb_img: Image.Image) -> tuple[int, int, int]:
+    """Estimate background color from edge pixels so padding blends with light or dark crops."""
+    w, h = rgb_img.size
+    if w <= 0 or h <= 0:
+        return (255, 255, 255)
+    coords = [
+        (0, 0),
+        (w - 1, 0),
+        (0, h - 1),
+        (w - 1, h - 1),
+        (w // 2, 0),
+        (w // 2, h - 1),
+        (0, h // 2),
+        (w - 1, h // 2),
+    ]
+    samples = [rgb_img.getpixel((x, y)) for x, y in coords]
+    r = sorted(int(p[0]) for p in samples)[len(samples) // 2]
+    g = sorted(int(p[1]) for p in samples)[len(samples) // 2]
+    b = sorted(int(p[2]) for p in samples)[len(samples) // 2]
+    return (r, g, b)
+
+
+def _looks_like_cjk_misread_as_ascii(text: str) -> bool:
+    """Return True when mixed ``jpn+eng`` OCR output looks like CJK misread as ASCII noise."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    if _CJK_OR_KANA_RE.search(cleaned):
+        return False
+    # Bracket/pipe/brace artifacts inside short text strongly indicate broken kanji strokes (e.g. "fee Fe] A.")
+    if _ASCII_ARTIFACT_RE.search(cleaned):
+        return True
+    tokens = cleaned.split()
+    if 1 <= len(tokens) <= 6 and len(cleaned) <= 32:
+        # Uncommon single-char fragments or weird casing like "wee Le A"
+        weird = sum(
+            1
+            for tok in tokens
+            if len(re.sub(r"[^A-Za-z]", "", tok)) <= 1
+            or (len(tok) >= 2 and any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok))
+        )
+        if weird >= max(1, (len(tokens) + 1) // 2):
+            return True
+    return False
+
+
 def _prepare_tesseract_image(image_path: Path) -> tuple[Path, bool, Path | None]:
-    """Inspect orientation and upscale small crops for sharper Tesseract recognition.
+    """Inspect orientation and gently prepare small crops for Tesseract 5 LSTM recognition.
+
+    Tesseract 5 LSTM works best around ~30-64px glyph height. Only truly small crops
+    (``min(w, h) < 64``) are upscaled so already-large word screenshots (e.g. 130px tall)
+    are never over-enlarged into broken strokes.
 
     Returns ``(effective_path, is_vertical, temp_path_to_cleanup)``.
     """
@@ -345,14 +399,25 @@ def _prepare_tesseract_image(image_path: Path) -> tuple[Path, bool, Path | None]
         with Image.open(image_path) as img:
             w, h = img.size
             is_vertical = h > max(w, 1) * 1.5 and w < 260
-            # Small cropped words/lines benefit strongly from 2x-3x upscaling + quiet border
-            if min(w, h) < 160 or max(w, h) < 360:
-                scale = 3 if min(w, h) < 80 else 2
-                resized = img.convert("RGB").resize(
+            minor = min(w, h)
+            if minor < 64:
+                scale = 3 if minor < 32 else 2
+                rgb = img.convert("RGB")
+                fill = _estimate_border_color(rgb)
+                resized = rgb.resize(
                     (w * scale, h * scale),
                     Image.Resampling.LANCZOS,
                 )
-                padded = ImageOps.expand(resized, border=20, fill=(255, 255, 255))
+                padded = ImageOps.expand(resized, border=16, fill=fill)
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                padded.save(tmp_path, format="PNG")
+                return tmp_path, is_vertical, tmp_path
+            if minor < 220 and max(w, h) < 600:
+                # Tight crop with already-good resolution: add only a quiet matching border (no upscaling)
+                rgb = img.convert("RGB")
+                fill = _estimate_border_color(rgb)
+                padded = ImageOps.expand(rgb, border=16, fill=fill)
                 with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
                     tmp_path = Path(tf.name)
                 padded.save(tmp_path, format="PNG")
@@ -383,7 +448,7 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
     psm = "5" if is_vertical else "6"
     cmd = [tesseract, str(eff_img), "stdout", "-l", effective_lang, "--psm", psm]
     logger.debug(
-        "[OCR:tesseract] 执行命令: lang=%s, psm=%s, vertical=%s, upscaled=%s",
+        "[OCR:tesseract] 执行命令: lang=%s, psm=%s, vertical=%s, preprocessed=%s",
         effective_lang,
         psm,
         is_vertical,
@@ -423,6 +488,33 @@ def _run_tesseract(image_path: Path, config: AppConfig) -> OCRResult:
 
         raw_text = (res.stdout or "").strip()
         text = _clean_japanese_ocr_text(raw_text)
+
+        # If mixed Japanese+eng produced empty or noisy ASCII gibberish, retry with Japanese-only model
+        lang_parts = [p.strip() for p in effective_lang.split("+") if p.strip()]
+        jpn_parts = [p for p in lang_parts if p in {"jpn", "jpn_vert", "script/Japanese", "script/Japanese_vert"}]
+        if jpn_parts and len(lang_parts) > len(jpn_parts) and _looks_like_cjk_misread_as_ascii(text):
+            jpn_only_lang = "+".join(jpn_parts)
+            retry_cmd = [tesseract, str(eff_img), "stdout", "-l", jpn_only_lang, "--psm", psm]
+            logger.debug(
+                "[OCR:tesseract] 混合语言输出疑似误识 (%r)，尝试纯日语重识: lang=%s",
+                text[:80],
+                jpn_only_lang,
+            )
+            try:
+                retry_res = subprocess.run(
+                    retry_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if retry_res.returncode == 0:
+                    retry_clean = _clean_japanese_ocr_text((retry_res.stdout or "").strip())
+                    if retry_clean and _CJK_OR_KANA_RE.search(retry_clean):
+                        text = retry_clean
+            except (OSError, subprocess.SubprocessError):
+                pass
+
         logger.debug("[OCR:tesseract] 原始=%r -> 清理后=%r", raw_text[:120], text[:120])
         return OCRResult(text=text, image_path=str(image_path), backend="tesseract")
     finally:

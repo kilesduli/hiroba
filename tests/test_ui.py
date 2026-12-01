@@ -990,6 +990,26 @@ class TestHirobaUI(unittest.TestCase):
         self.window.trigger_add_to_anki()
         self.assertEqual(len(tr_calls), 2)
 
+    def test_pos_aware_duplicate_allows_different_pos_without_prompt(self) -> None:
+        self.window.set_language_mode("en")
+        self.window.expression_entry.set_text("pretend")
+        self.window.pos_entry.set_text("adjective")
+        self.anki.duplicates = [777]
+        self.anki.notes_info = lambda ids: [  # type: ignore[attr-defined]
+            {"noteId": 777, "fields": {"Word": {"value": "pretend"}, "PartOfSpeech": {"value": "verb"}}}
+        ]
+        self.window.check_duplicate_async("pretend")
+        self.assertTrue(self.window._duplicate_allow_auto)
+        self.assertEqual(self.window._duplicate_note_ids, [])
+        self.assertIn("异词性", self.window.dup_badge.get_text())
+
+        # Submitting should NOT prompt and should pass allow_duplicate=True directly!
+        before = len(self.anki.added_notes)
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), before + 1)
+        _draft, allow_dup = self.anki.added_notes[-1]
+        self.assertTrue(allow_dup)
+
     @staticmethod
     def _run_sync(fn, ok=None, err=None):
         try:

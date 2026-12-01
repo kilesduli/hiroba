@@ -82,22 +82,66 @@ pip install spacy && python3 -m spacy download en_core_web_sm
 
 > 提示：如果在 GNOME Wayland 下使用托盘图标，请确保已启用 AppIndicator 扩展（如 `appindicatorsupport@rgcjonas.gmail.com`）。
 
-## 快速运行
+## 安装与运行（推荐：独立 venv / pipx / uv）
+
+由于 GTK4 / Libadwaita (`PyGObject`) 依赖系统动态库与 GI typelib，建议在创建虚拟环境时启用 `--system-site-packages` 复用系统 `python3-gobject`（零 C 编译），同时把其余 Python 依赖隔离在独立 venv 中：
+
+### 方式一：一键安装脚本（推荐）
+
+自动创建隔离 venv（优先 `uv` → `pipx` → 内置 `venv`）、安装 `hiroba` 与 `hiroba-setup` 到 `~/.local/bin`，并自动下载 NLTK 英文词性标注模型：
 
 ```bash
-# 运行桌面应用（小窗口默认 460x640）
+# 默认安装（含英文上下文词性模型 nltk）
+./scripts/install.sh
+
+# 指定方式或开发可编辑模式 / 桌面快捷方式 / 可选 OCR
+./scripts/install.sh --method pipx --desktop
+./scripts/install.sh --method uv -e --with-ocr
+```
+
+### 方式二：使用 `pipx` 安装
+
+```bash
+# 从本地仓库或 Git 仓库安装（--system-site-packages 复用系统 GTK4 绑定）
+pipx install --system-site-packages --python /usr/bin/python3 ".[en]"
+# 或从 GitHub 直接安装
+pipx install --system-site-packages --python /usr/bin/python3 "git+https://github.com/kilesduli/Hiroba.git#egg=hiroba[en]"
+
+# 一键补齐 Python 可选依赖与离线模型数据（NLTK averaged_perceptron_tagger_eng 等）
+hiroba-setup
+```
+
+### 方式三：使用 `uv` 安装
+
+```bash
+# 1) 如果系统已安装 gobject-introspection-devel / cairo-devel，可直接 uv tool install：
+uv tool install --python /usr/bin/python3 ".[en]"
+hiroba-setup
+
+# 2) 或使用 --system-site-packages 创建零编译隔离 venv（推荐，无需 -devel 头文件）：
+./scripts/install.sh --method uv
+```
+
+### 一键检测 / 安装 Python 依赖（`hiroba-setup`）
+
+```bash
+hiroba-setup --check        # 检查 Python / GTK4 / NLTK / MeCab / Tesseract / 音频工具状态
+hiroba-setup                # 一键安装默认 Python 依赖（nltk + 词性模型）
+hiroba-setup --ocr          # 额外安装本地 RapidOCR
+hiroba-setup --ja --all     # 额外安装 Python 日语分词与全部本地 OCR
+# 也可用 hiroba --setup-deps ... 调用
+```
+
+### 直接运行
+
+```bash
+# 安装后直接运行命令
+hiroba                # 打开桌面窗口（默认 460x640）
+hiroba --background   # 静默启动到右上角系统托盘（后台常驻）
+hiroba --debug        # 开启 DEBUG 日志（显示完整分词/MDX/OCR/音频过程）
+
+# 不安装直接从源码运行
 PYTHONPATH=src python3 -m hiroba
-
-# 静默启动到右上角系统托盘（后台常驻）
-PYTHONPATH=src python3 -m hiroba --background
-
-# 开启 DEBUG 日志（显示完整查词、MeCab 分词、MDX 跳转、OCR 与音频链路）
-HIROBA_DEBUG=1 PYTHONPATH=src python3 -m hiroba
-# 或使用 HIROBA_LOG_LEVEL=DEBUG / --debug 参数
-
-# 或可编辑安装后直接运行命令
-pip install --no-build-isolation --no-deps -e .
-hiroba
 ```
 
 ## 快速配置
