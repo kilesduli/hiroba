@@ -139,6 +139,11 @@ class MainWindow(Adw.ApplicationWindow):
         self._sentence_token_timeout_id: int | None = None
         self._language_mode: str = "ja"  # "ja" | "en"
         self._settings_window: Any | None = None
+        self._destroyed: bool = False
+        self._anki_poll_interval_sec: int = 4
+        self._anki_poll_timeout_id: int | None = None
+        self._anki_poll_in_flight: bool = False
+        self._anki_decks_loaded: bool = False
 
         # Window geometry & styling
         self.set_title("Hiroba")
@@ -154,9 +159,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._apply_initial_config()
 
         self.connect("close-request", self._on_close_request)
+        self.connect("destroy", self._on_destroy)
 
         if auto_refresh_anki and self.services.anki is not None:
+            self.connect("notify::visible", self._on_window_visibility_or_focus)
+            self.connect("notify::is-active", self._on_window_visibility_or_focus)
             self.refresh_anki_status()
+            self._start_anki_status_polling()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -774,6 +783,20 @@ class MainWindow(Adw.ApplicationWindow):
             app.quit_app()  # type: ignore[attr-defined]
         else:
             self.close()
+
+    def destroy(self) -> None:
+        self._on_destroy()
+        super().destroy()
+
+    def _on_destroy(self, *_args: Any) -> None:
+        self._destroyed = True
+        self._stop_anki_status_polling()
+        if self._dup_timeout_id is not None:
+            GLib.source_remove(self._dup_timeout_id)
+            self._dup_timeout_id = None
+        if self._sentence_token_timeout_id is not None:
+            GLib.source_remove(self._sentence_token_timeout_id)
+            self._sentence_token_timeout_id = None
 
     def _on_close_request(self, *_args: Any) -> bool:
         if self._dup_timeout_id is not None:
@@ -2209,27 +2232,90 @@ class MainWindow(Adw.ApplicationWindow):
     # Async Actions
     # ------------------------------------------------------------------
 
-    def refresh_anki_status(self) -> None:
+    def _start_anki_status_polling(self) -> None:
+        """Periodically probe AnkiConnect so the online/offline indicator tracks Anki lifecycle."""
+        if self._anki_poll_timeout_id is not None or self._destroyed:
+            return
+        self._anki_poll_timeout_id = GLib.timeout_add_seconds(
+            max(1, int(self._anki_poll_interval_sec)),
+            self._on_anki_poll_tick,
+        )
+
+    def _stop_anki_status_polling(self) -> None:
+        if self._anki_poll_timeout_id is not None:
+            GLib.source_remove(self._anki_poll_timeout_id)
+            self._anki_poll_timeout_id = None
+
+    def _on_anki_poll_tick(self) -> bool:
+        if self._destroyed:
+            self._anki_poll_timeout_id = None
+            return False
+        # Skip polling while hidden in tray; notify::visible triggers an immediate refresh on show.
+        if not self.get_visible():
+            return True
+        if self.services.anki is not None:
+            self.refresh_anki_status(fetch_decks=False, probe_timeout=2.0)
+        return True
+
+    def _on_window_visibility_or_focus(self, *_args: Any) -> None:
+        if self._destroyed or self.services.anki is None:
+            return
+        if self.get_visible():
+            self.refresh_anki_status(fetch_decks=False, probe_timeout=2.0)
+
+    def refresh_anki_status(
+        self,
+        *,
+        fetch_decks: bool = True,
+        probe_timeout: float | None = None,
+    ) -> None:
+        if self._destroyed:
+            return
         anki = self.services.anki
         if anki is None:
             self.set_anki_status(False, detail="未配置客户端")
             return
+        if self._anki_poll_in_flight:
+            return
 
-        def _work() -> tuple[int, list[str]]:
-            ver = anki.version()
-            decks = anki.deck_names()
+        was_connected = self._anki_connected
+        need_decks = fetch_decks or (not was_connected) or (not self._anki_decks_loaded)
+        self._anki_poll_in_flight = True
+
+        def _work() -> tuple[int, list[str] | None]:
+            if probe_timeout is not None:
+                try:
+                    ver = anki.version(timeout=probe_timeout)
+                except TypeError:
+                    ver = anki.version()
+            else:
+                ver = anki.version()
+            decks = anki.deck_names() if need_decks else None
             return ver, decks
 
-        def _ok(res: tuple[int, list[str]]) -> None:
+        def _ok(res: tuple[int, list[str] | None]) -> None:
+            self._anki_poll_in_flight = False
+            if self._destroyed:
+                return
             ver, decks = res
-            self.update_decks(decks)
+            if decks is not None:
+                self._anki_decks_loaded = True
+                self.update_decks(decks)
             self.set_anki_status(True, version=ver)
-            self.check_duplicate_async()
+            if fetch_decks or not was_connected:
+                self.check_duplicate_async()
 
         def _err(exc: Exception) -> None:
+            self._anki_poll_in_flight = False
+            if self._destroyed:
+                return
             self.set_anki_status(False, detail=str(exc))
 
-        self.services.run_async(_work, _ok, _err)
+        try:
+            self.services.run_async(_work, _ok, _err)
+        except Exception:
+            self._anki_poll_in_flight = False
+            raise
 
     def trigger_lookup(
         self,
@@ -2624,6 +2710,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         def _ok(note_id: int) -> None:
             self.add_btn.set_sensitive(True)
+            if not self._anki_connected:
+                self.set_anki_status(True, version=self._anki_version)
             self._set_busy(False, f"已添加 #{note_id}")
             self.show_toast(f"✓ 已添加到 Anki (#{note_id})")
             if self.keep_sentence_btn.get_active() and _get_text(self.sentence_view).strip():
@@ -2644,6 +2732,9 @@ class MainWindow(Adw.ApplicationWindow):
                 self._set_busy(False, "检测到重复词条")
                 self._prompt_force_duplicate(draft, reason=msg)
                 return
+            low_msg = msg.lower()
+            if any(k in low_msg for k in ("failed to connect", "connection refused", "timed out")):
+                self.set_anki_status(False, detail=msg)
             self._set_busy(False, "添加失败")
             self.show_toast(f"添加失败: {msg}", timeout=5)
 

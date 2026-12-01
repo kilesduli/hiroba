@@ -796,6 +796,96 @@ class TestHirobaUI(unittest.TestCase):
         self.window.trigger_add_to_anki()
         self.assertEqual(len(pitch_calls), 1)
 
+    def test_anki_status_auto_polling_tracks_start_and_stop(self) -> None:
+        from hiroba.anki.client import AnkiConnectError
+
+        class ToggleAnki:
+            def __init__(self) -> None:
+                self.online = False
+                self.version_calls = 0
+                self.deck_calls = 0
+                self.last_timeout: float | None = None
+
+            def version(self, *, timeout: float | None = None) -> int:
+                self.version_calls += 1
+                self.last_timeout = timeout
+                if not self.online:
+                    raise AnkiConnectError("Failed to connect to AnkiConnect")
+                return 6
+
+            def deck_names(self) -> list[str]:
+                self.deck_calls += 1
+                if not self.online:
+                    raise AnkiConnectError("Failed to connect to AnkiConnect")
+                return ["Default", "japanese", "english"]
+
+            def find_duplicates(self, *_args, **_kwargs) -> list[int]:
+                return []
+
+        fake_anki = ToggleAnki()
+        services = UIServices(
+            config=AppConfig(default_deck="japanese"),
+            anki=fake_anki,
+            audio_detect_fn=lambda _c: {},
+            run_async=lambda fn, ok=None, err=None: self._run_sync(fn, ok, err),
+        )
+        win = MainWindow(services=services, auto_refresh_anki=True)
+        try:
+            # 1) Initial startup while Anki is closed -> shows offline + poll timer registered
+            self.assertFalse(win._anki_connected)
+            self.assertEqual(win.anki_status_label.get_text(), "离线")
+            self.assertIsNotNone(win._anki_poll_timeout_id)
+            self.assertEqual(fake_anki.version_calls, 1)
+            self.assertEqual(fake_anki.deck_calls, 0)
+
+            # 2) While window is hidden (e.g. minimized to tray), poll tick skips probing
+            win.set_visible(False)
+            self.assertTrue(win._on_anki_poll_tick())
+            self.assertEqual(fake_anki.version_calls, 1)
+
+            # 3) Anki starts up; window becomes visible -> immediately detects online & loads decks!
+            fake_anki.online = True
+            win.set_visible(True)
+            self.assertTrue(win._anki_connected)
+            self.assertEqual(win.anki_status_label.get_text(), "Anki")
+            self.assertEqual(fake_anki.deck_calls, 1)
+            self.assertEqual(fake_anki.last_timeout, 2.0)
+
+            # 4) Subsequent poll tick while already online checks version() only (no redundant deck_names())
+            prev_ver = fake_anki.version_calls
+            self.assertTrue(win._on_anki_poll_tick())
+            self.assertEqual(fake_anki.version_calls, prev_ver + 1)
+            self.assertEqual(fake_anki.deck_calls, 1)
+
+            # 5) Anki closes -> next poll tick automatically flips indicator back to offline!
+            fake_anki.online = False
+            self.assertTrue(win._on_anki_poll_tick())
+            self.assertFalse(win._anki_connected)
+            self.assertEqual(win.anki_status_label.get_text(), "离线")
+
+            # 6) Anki starts again -> next poll tick automatically reconnects & refreshes decks!
+            fake_anki.online = True
+            self.assertTrue(win._on_anki_poll_tick())
+            self.assertTrue(win._anki_connected)
+            self.assertEqual(win.anki_status_label.get_text(), "Anki")
+            self.assertEqual(fake_anki.deck_calls, 2)
+        finally:
+            win.destroy()
+
+        # 7) Destroying window cleans up the polling timer
+        self.assertIsNone(win._anki_poll_timeout_id)
+
+    @staticmethod
+    def _run_sync(fn, ok=None, err=None):
+        try:
+            res = fn()
+        except Exception as exc:
+            if err is not None:
+                err(exc)
+            return
+        if ok is not None:
+            ok(res)
+
 
 if __name__ == "__main__":
     unittest.main()

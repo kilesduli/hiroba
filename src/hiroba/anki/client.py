@@ -53,7 +53,13 @@ class AnkiConnectClient:
         self.timeout = timeout
         self._field_cache: dict[str, list[str]] = {}
 
-    def invoke(self, action: str, **params: Any) -> Any:
+    def invoke(
+        self,
+        action: str,
+        *,
+        request_timeout: float | None = None,
+        **params: Any,
+    ) -> Any:
         """Invoke an AnkiConnect action and return its ``result`` field."""
         payload: dict[str, Any] = {
             "action": action,
@@ -68,7 +74,7 @@ class AnkiConnectClient:
             response = requests.post(
                 self.url,
                 json=payload,
-                timeout=self.timeout,
+                timeout=self.timeout if request_timeout is None else request_timeout,
             )
         except requests.RequestException as exc:
             raise AnkiConnectError(
@@ -97,9 +103,9 @@ class AnkiConnectClient:
 
         return body["result"]
 
-    def version(self) -> int:
+    def version(self, *, timeout: float | None = None) -> int:
         """Return the AnkiConnect API version number."""
-        result = self.invoke("version")
+        result = self.invoke("version", request_timeout=timeout)
         return int(result)
 
     def is_connected(self) -> bool:
