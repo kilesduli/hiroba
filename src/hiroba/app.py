@@ -14,17 +14,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib
 
 from hiroba.config import AppConfig
-from hiroba.models import CapturePayload, CardType, LapisNoteDraft, LookupResult
+from hiroba.models import CapturePayload, CardType, LookupResult
+from hiroba.services.card_builder import build_quick_add_draft, is_llm_configured
+from hiroba.services.enrichment import enrich_note_pitch
 from hiroba.ui.main_window import MainWindow, load_css
-from hiroba.ui.services import (
-    UIServices,
-    safe_build_furigana,
-    safe_format_frequency_fields,
-    safe_format_glossary_html,
-    safe_format_pitch_fields,
-    summarize_compound_result,
-    summarize_entry_text,
-)
+from hiroba.ui.services import UIServices
 
 logger = logging.getLogger(__name__)
 
@@ -453,129 +447,35 @@ class HirobaApplication(Adw.Application):
         if not expr:
             return {"ok": False, "error": "词条为空"}
 
-        from hiroba.language import detect_language, extract_english_pos_from_entries
-
-        reading = (payload.reading or "").strip()
-        definition = (payload.definition or "").strip()
-        glossary = ""
-        pitch_pos = ""
-        pitch_cat = ""
-        freq_html = ""
-        freq_sort = ""
-        part_of_speech = ""
-        lang = (
-            detect_language(expr or payload.sentence)
-            if cfg.auto_detect_language
-            else "ja"
-        )
-
-        if lookup_engine is not None:
-            try:
-                res = lookup_engine.lookup(expr)
-                if not reading and res.suggested_reading:
-                    reading = res.suggested_reading
-                if not definition:
-                    if res.exact_entries:
-                        definition = summarize_entry_text(
-                            res.exact_entries[0],
-                            sentence=(payload.sentence or "").strip(),
-                            use_external_tagger=bool(cfg.use_english_pos_tagger),
-                        )
-                    elif res.components:
-                        definition = summarize_compound_result(res)
-                if res.exact_entries:
-                    glossary = safe_format_glossary_html(res.exact_entries)
-                    if lang == "en":
-                        part_of_speech = extract_english_pos_from_entries(
-                            res.exact_entries,
-                            word=expr,
-                            sentence=(payload.sentence or "").strip(),
-                            use_external_tagger=bool(cfg.use_english_pos_tagger),
-                        )
-                if lang == "ja":
-                    pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
-                freq_html, freq_sort = safe_format_frequency_fields(res.frequencies)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Quick-add lookup failed for %s: %s", expr, exc)
-
-        furigana = "" if lang == "en" else safe_build_furigana(expr, reading)
-        req_ct = (payload.card_type or "").strip().lower()
-        try:
-            if req_ct:
-                card_type = CardType(req_ct)
-            elif payload.is_sentence:
-                card_type = CardType.SENTENCE
-            else:
-                card_type = CardType(cfg.default_card_type)
-        except ValueError:
-            card_type = CardType.VOCAB
-
-        target_deck = (
-            (cfg.english_deck or "english")
-            if lang == "en"
-            else (cfg.default_deck or "japanese")
-        )
-        target_model = (
-            (cfg.english_model or "Hiroba English")
-            if lang == "en"
-            else (cfg.default_model or "Lapis")
-        )
-        misc_parts = [p for p in (payload.title.strip(), payload.url.strip()) if p]
-        draft = LapisNoteDraft(
-            deck_name=target_deck,
-            model_name=target_model,
-            expression=expr,
-            expression_furigana=furigana,
-            expression_reading=reading,
-            main_definition=definition,
-            sentence=(payload.sentence or "").strip(),
-            glossary=glossary,
-            card_type=card_type,
-            pitch_position=pitch_pos,
-            pitch_categories=pitch_cat,
-            frequency=freq_html,
-            freq_sort=freq_sort,
-            misc_info=" · ".join(misc_parts),
-            tags=list(cfg.default_tags or ["hiroba"]),
-            language=lang,
-            part_of_speech=part_of_speech,
-        )
+        draft = build_quick_add_draft(payload, cfg, lookup_engine=lookup_engine)
         try:
             note_id = anki.add_lapis_note(draft)
-            # Optional background LLM pitch enrichment for Japanese words when no pitch dict matched
             if (
                 cfg.llm_auto_pitch_after_add
-                and lang == "ja"
-                and card_type != CardType.SENTENCE
-                and not pitch_pos
+                and draft.language == "ja"
+                and draft.card_type != CardType.SENTENCE
+                and not draft.pitch_position
                 and llm is not None
                 and hasattr(llm, "analyze_pitch")
                 and hasattr(anki, "update_note_fields")
-                and (
-                    (cfg.llm_api_key or "").strip()
-                    or any(
-                        h in (cfg.llm_base_url or "").lower()
-                        for h in ("127.0.0.1", "localhost", "::1")
-                    )
-                )
+                and is_llm_configured(cfg)
             ):
-                import threading
-                from hiroba.ui.services import safe_parse_pitch_hint
-
                 def _enrich() -> None:
                     try:
-                        hint, is_va = llm.analyze_pitch(
-                            expr, reading=reading, sentence=(payload.sentence or "").strip()
+                        p_html, p_cat = enrich_note_pitch(
+                            note_id=note_id,
+                            draft=draft,
+                            llm=llm,
+                            anki=anki,
                         )
-                        entries = safe_parse_pitch_hint(hint, reading=reading, source="AI", is_verb_or_adj=is_va)
-                        p_html, p_cat = safe_format_pitch_fields(entries, reading, is_verb_or_adj=is_va)
                         if p_html:
-                            anki.update_note_fields(
+                            logger.info(
+                                "[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)",
                                 note_id,
-                                {"PitchPosition": p_html, "PitchCategories": p_cat},
-                                model_name=draft.model_name,
+                                expr,
+                                p_html,
+                                p_cat,
                             )
-                            logger.info("[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)", note_id, expr, p_html, p_cat)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("[声调补充] 快捷卡片 #%d 失败: %s", note_id, exc)
 

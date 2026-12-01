@@ -1,0 +1,73 @@
+"""Typed service Protocols for Hiroba's UI dependency injection container."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable, Protocol, runtime_checkable
+
+from hiroba.models import DictionaryInfo, LLMAnalysisResult, LapisNoteDraft, LookupResult, SentenceToken
+
+
+@runtime_checkable
+class DictionaryDBProtocol(Protocol):
+    def list_dictionaries(self) -> list[DictionaryInfo]: ...
+    def set_enabled(self, dict_id: int, enabled: bool) -> None: ...
+    def set_priority(self, dict_id: int, priority: int) -> None: ...
+    def delete_dictionary(self, dict_id: int) -> None: ...
+    def import_zip(
+        self,
+        zip_path: Path | str,
+        progress_cb: Callable[[float, str], None] | None = None,
+    ) -> DictionaryInfo: ...
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class LookupEngineProtocol(Protocol):
+    def lookup(self, text: str, max_results: int = 20) -> LookupResult: ...
+    def lookup_sentence_prefix(self, sentence: str, offset: int = 0) -> LookupResult: ...
+    def is_sentence(self, text: str) -> bool: ...
+    def analyze_sentence_tokens(self, sentence: str) -> list[SentenceToken]: ...
+    def annotate_sentence_furigana(self, sentence: str) -> str: ...
+
+
+@runtime_checkable
+class AnkiClientProtocol(Protocol):
+    def version(self, *, timeout: float | None = None) -> int: ...
+    def is_connected(self) -> bool: ...
+    def deck_names(self) -> list[str]: ...
+    def model_names(self) -> list[str]: ...
+    def find_duplicates(
+        self,
+        expression: str,
+        deck_name: str | None = None,
+        model_name: str = "Lapis",
+    ) -> list[int]: ...
+    def add_lapis_note(self, draft: LapisNoteDraft, allow_duplicate: bool = False) -> int: ...
+
+
+@runtime_checkable
+class LLMClientProtocol(Protocol):
+    def analyze_expression(
+        self,
+        expression: str,
+        sentence: str = "",
+        reading_hint: str = "",
+        is_sentence: bool = False,
+        language: str | None = None,
+    ) -> LLMAnalysisResult: ...
+    def test_connection(self) -> tuple[bool, str]: ...
+
+
+@runtime_checkable
+class AudioServiceProtocol(Protocol):
+    def fetch_audio(
+        self,
+        expression: str,
+        reading: str = "",
+        output_dir: Path | None = None,
+        source: str | None = None,
+        lang: str = "ja",
+    ) -> Path: ...
+    def play_audio(self, path: Path | str) -> None: ...
+    def start_recording(self, output_path: Path | None = None) -> Any: ...

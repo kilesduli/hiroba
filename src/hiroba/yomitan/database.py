@@ -79,6 +79,9 @@ class DictionaryDatabase:
         self._mutation_version: int = 0
         self._mdx_readers: dict[int, Any] = {}
         self._mdd_readers: dict[str, list[Any]] = {}
+        from hiroba.dictionaries.sources import MdxDictionarySource
+
+        self.mdx_source = MdxDictionarySource(self)
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -881,17 +884,10 @@ class DictionaryDatabase:
                 ).fetchall()
                 results.extend(dict(r) for r in rows)
 
-        mdx_sources = self._get_enabled_mdx_sources()
-        if mdx_sources:
-            for dict_id, title, priority, reader in mdx_sources:
-                seq = 0
-                for expr in unique:
-                    for hit in reader.lookup_exact(expr):
-                        results.append(
-                            self._mdx_hit_to_row(dict_id, title, priority, seq, hit, matched_query=expr)
-                        )
-                        seq += 1
-        if mdx_sources or len(unique) > _SQL_CHUNK:
+        mdx_rows = self.mdx_source.find_terms_by_expressions(unique)
+        if mdx_rows:
+            results.extend(mdx_rows)
+        if mdx_rows or len(unique) > _SQL_CHUNK:
             results.sort(
                 key=lambda r: (
                     int(r["dict_priority"]),
@@ -931,17 +927,10 @@ class DictionaryDatabase:
                 ).fetchall()
                 results.extend(dict(r) for r in rows)
 
-        mdx_sources = self._get_enabled_mdx_sources()
-        if mdx_sources:
-            for dict_id, title, priority, reader in mdx_sources:
-                seq = 0
-                for kana in unique:
-                    for hit in reader.lookup_by_kana(kana):
-                        results.append(
-                            self._mdx_hit_to_row(dict_id, title, priority, seq, hit, matched_query=kana)
-                        )
-                        seq += 1
-        if mdx_sources or len(unique) > _SQL_CHUNK:
+        mdx_rows = self.mdx_source.find_terms_by_readings(unique)
+        if mdx_rows:
+            results.extend(mdx_rows)
+        if mdx_rows or len(unique) > _SQL_CHUNK:
             results.sort(
                 key=lambda r: (
                     int(r["dict_priority"]),

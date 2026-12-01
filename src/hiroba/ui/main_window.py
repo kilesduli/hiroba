@@ -2884,73 +2884,46 @@ class MainWindow(Adw.ApplicationWindow):
         self.services.run_async(_work, _ok, _err)
 
     def _is_llm_configured(self) -> bool:
-        if (self.config.llm_api_key or "").strip():
-            return True
-        base = (self.config.llm_base_url or "").strip().lower()
-        return any(h in base for h in ("127.0.0.1", "localhost", "::1"))
+        from hiroba.services.card_builder import is_llm_configured
+
+        return is_llm_configured(self.config)
 
     def _maybe_post_add_llm_pitch(self, note_id: int, draft: LapisNoteDraft) -> None:
         """Asynchronously analyze Japanese word pitch via LLM and patch the newly added Anki note."""
         if not getattr(self.config, "llm_auto_pitch_after_add", False):
             return
-        if draft.language != "ja":
-            return
-        if draft.card_type == CardType.SENTENCE:
+        if draft.language != "ja" or draft.card_type == CardType.SENTENCE:
             return
         expr = (draft.expression or "").strip()
-        if not expr or self._is_sentence_text(expr):
-            return
-        if (draft.pitch_position or "").strip():
+        if not expr or self._is_sentence_text(expr) or (draft.pitch_position or "").strip():
             return
 
         llm = self.services.llm
         anki = self.services.anki
-        if llm is None or anki is None:
-            return
-        if not hasattr(llm, "analyze_pitch") or not hasattr(anki, "update_note_fields"):
-            return
-        if not self._is_llm_configured():
+        if (
+            llm is None
+            or anki is None
+            or not hasattr(llm, "analyze_pitch")
+            or not hasattr(anki, "update_note_fields")
+            or not self._is_llm_configured()
+        ):
             return
 
-        reading = (draft.expression_reading or "").strip()
-        plain_sent = strip_bold_tags(draft.sentence or "").strip()
+        from hiroba.services.enrichment import enrich_note_pitch
 
-        def _work() -> tuple[str, str, str] | None:
-            hint, is_va = llm.analyze_pitch(
-                expr,
-                reading=reading,
-                sentence=plain_sent,
+        def _work() -> tuple[str, str] | None:
+            pitch_html, pitch_cat = enrich_note_pitch(
+                note_id=note_id,
+                draft=draft,
+                llm=llm,
+                anki=anki,
             )
-            entries = safe_parse_pitch_hint(
-                hint,
-                reading=reading,
-                source="AI",
-                is_verb_or_adj=is_va,
-            )
-            if not entries:
-                return None
-            pitch_html, pitch_cat = safe_format_pitch_fields(
-                entries,
-                reading,
-                is_verb_or_adj=is_va,
-            )
-            if not pitch_html:
-                return None
-            anki.update_note_fields(
-                note_id,
-                {
-                    "PitchPosition": pitch_html,
-                    "PitchCategories": pitch_cat,
-                },
-                model_name=draft.model_name,
-            )
-            pos_str = "/".join(f"[{p.position}]" for p in entries[:3])
-            return pos_str, pitch_html, pitch_cat
+            return (pitch_html, pitch_cat) if pitch_html else None
 
-        def _ok(res: tuple[str, str, str] | None) -> None:
+        def _ok(res: tuple[str, str] | None) -> None:
             if not res:
                 return
-            pos_str, pitch_html, pitch_cat = res
+            pitch_html, pitch_cat = res
             logger.info(
                 "[声调补充] 已为卡片 #%d (%s) 回写声调: PitchPosition=%s, PitchCategories=%s",
                 note_id,
@@ -2958,12 +2931,12 @@ class MainWindow(Adw.ApplicationWindow):
                 pitch_html,
                 pitch_cat,
             )
-            self.show_toast(f"✓ 已为「{expr}」自动补充声调 {pos_str}")
+            self.show_toast(f"✓ 已为「{expr}」自动补充声调")
 
         def _err(exc: Exception) -> None:
             logger.warning("[声调补充] 卡片 #%d (%s) 声调分析或回写失败: %s", note_id, expr, exc)
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(_work, _ok, _err)
 
     def _maybe_post_add_llm_sentence_translation(self, note_id: int, draft: LapisNoteDraft) -> None:
         """Asynchronously translate a whole-sentence card (no target word selected) and patch Anki."""
@@ -2973,76 +2946,55 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         raw_sent = (draft.sentence or "").strip()
-        if not raw_sent:
-            return
-        # If the sentence has a bolded target word or a distinct expression was chosen, skip
-        if "<b>" in raw_sent.lower():
+        if not raw_sent or "<b>" in raw_sent.lower():
             return
         plain_sent = strip_bold_tags(raw_sent).strip()
         expr_plain = strip_bold_tags(draft.expression or "").strip()
         if expr_plain and expr_plain != plain_sent:
             return
 
-        # Skip if translation / definition is already provided
         if draft.language == "en":
             if (draft.sentence_translation or "").strip() or (draft.main_definition or "").strip():
                 return
-        else:
-            if (draft.main_definition or "").strip():
-                return
+        elif (draft.main_definition or "").strip():
+            return
 
         llm = self.services.llm
         anki = self.services.anki
-        if llm is None or anki is None:
-            return
-        if not hasattr(llm, "translate_sentence") or not hasattr(anki, "update_note_fields"):
-            return
-        if not self._is_llm_configured():
+        if (
+            llm is None
+            or anki is None
+            or not hasattr(llm, "translate_sentence")
+            or not hasattr(anki, "update_note_fields")
+            or not self._is_llm_configured()
+        ):
             return
 
-        from hiroba.models import text_to_anki_html
+        from hiroba.services.enrichment import enrich_note_sentence_translation
 
-        def _work() -> tuple[str, str] | None:
-            translation = llm.translate_sentence(
-                plain_sent,
-                language=draft.language,
+        target_lang = (self.config.llm_target_lang or "简体中文").strip()
+
+        def _work() -> str | None:
+            tr = enrich_note_sentence_translation(
+                note_id=note_id,
+                draft=draft,
+                llm=llm,
+                anki=anki,
+                target_lang=target_lang,
             )
-            tr = (translation or "").strip()
+            return tr or None
+
+        def _ok(tr: str | None) -> None:
             if not tr:
-                return None
-
-            model_low = (draft.model_name or "").strip().lower()
-            if draft.language == "en" and model_low == "basic":
-                target_field = "Back"
-            elif draft.language == "en" and model_low != "lapis":
-                target_field = "SentenceTranslation"
-            else:
-                target_field = "MainDefinition"
-
-            anki.update_note_fields(
-                note_id,
-                {target_field: text_to_anki_html(tr)},
-                model_name=draft.model_name,
-            )
-            return target_field, tr
-
-        def _ok(res: tuple[str, str] | None) -> None:
-            if not res:
                 return
-            target_field, tr = res
-            logger.info(
-                "[整句翻译] 已为卡片 #%d 回写翻译: %s=%s",
-                note_id,
-                target_field,
-                tr,
-            )
+            logger.info("[整句翻译] 已为卡片 #%d 回写翻译: %s", note_id, tr)
             preview = tr[:24] + ("…" if len(tr) > 24 else "")
             self.show_toast(f"✓ 已为整句卡自动补充翻译: {preview}")
 
         def _err(exc: Exception) -> None:
             logger.warning("[整句翻译] 卡片 #%d 翻译或回写失败: %s", note_id, exc)
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(_work, _ok, _err)
 
     def _prompt_force_duplicate(
         self,

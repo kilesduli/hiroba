@@ -76,8 +76,8 @@ def _enrich_lookup_payload(
     sentence: str = "",
 ) -> dict[str, Any]:
     """Attach unified parser summaries & contextual POS so browser matches Hiroba 1:1."""
+    from hiroba.formatting import summarize_compound_result, summarize_entry_text
     from hiroba.language import detect_language, extract_english_pos_from_entries
-    from hiroba.ui.services import summarize_compound_result, summarize_entry_text
 
     sent = (sentence or "").strip()
     exact_dicts = payload.get("exact_entries")
