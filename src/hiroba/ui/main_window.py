@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import gi
 
@@ -762,8 +762,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.clear_btn.set_tooltip_text(f"清空所有字段 ({clear_hint})")
         if hasattr(self, "add_btn"):
             self.add_btn.set_tooltip_text(f"添加到 Anki ({add_hint})")
-        if hasattr(self, "ai_btn"):
-            self.ai_btn.set_tooltip_text(f"使用 LLM 补全读音与释义 ({llm_hint})")
+        if hasattr(self, "llm_btn"):
+            self.llm_btn.set_tooltip_text(f"使用 LLM 补全读音与释义 ({llm_hint})")
         if hasattr(self, "screenshot_ocr_btn"):
             self.screenshot_ocr_btn.set_tooltip_text(f"区域截图 OCR 取词/取句 ({ocr_s_hint})")
         if hasattr(self, "clipboard_ocr_btn"):
@@ -790,26 +790,27 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_destroy()
         super().destroy()
 
-    def _on_destroy(self, *_args: Any) -> None:
-        self._destroyed = True
-        self._stop_anki_status_polling()
+    def _stop_active_timers_and_recording(self) -> None:
         if self._dup_timeout_id is not None:
             GLib.source_remove(self._dup_timeout_id)
             self._dup_timeout_id = None
         if self._sentence_token_timeout_id is not None:
             GLib.source_remove(self._sentence_token_timeout_id)
             self._sentence_token_timeout_id = None
-
-    def _on_close_request(self, *_args: Any) -> bool:
-        if self._dup_timeout_id is not None:
-            GLib.source_remove(self._dup_timeout_id)
-            self._dup_timeout_id = None
         if self._recording_session is not None:
             try:
                 self._recording_session.stop()
             except Exception:
                 pass
             self._recording_session = None
+
+    def _on_destroy(self, *_args: Any) -> None:
+        self._destroyed = True
+        self._stop_anki_status_polling()
+        self._stop_active_timers_and_recording()
+
+    def _on_close_request(self, *_args: Any) -> bool:
+        self._stop_active_timers_and_recording()
 
         w = self.get_width()
         h = self.get_height()
@@ -818,8 +819,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.config.window_height = h
             try:
                 self.config.save()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to persist window size on close: %s", exc)
         return False
 
     # ------------------------------------------------------------------
@@ -1350,7 +1351,8 @@ class MainWindow(Adw.ApplicationWindow):
                     self.trigger_play_audio()
             return
 
-        valid_ids = {s[0] for s in self._get_enabled_audio_sources()} | _CONCRETE_AUDIO_SOURCE_IDS
+        enabled_ids = {s[0] for s in self._get_enabled_audio_sources()}
+        valid_ids = enabled_ids if self._language_mode == "en" else (enabled_ids | _CONCRETE_AUDIO_SOURCE_IDS)
         if source_id not in valid_ids:
             return
         self._current_audio_source = source_id
@@ -3051,11 +3053,22 @@ class MainWindow(Adw.ApplicationWindow):
     def open_settings(self) -> Any:
         from hiroba.ui.settings_window import SettingsWindow
 
+        existing = getattr(self, "_settings_window", None)
+        if existing is not None and existing.get_visible():
+            existing.present()
+            return existing
         win = SettingsWindow(
             services=self.services,
             transient_for=self,
             on_saved=self._on_settings_saved,
         )
+
+        def _clear_ref(*_args: Any) -> bool:
+            if getattr(self, "_settings_window", None) is win:
+                self._settings_window = None
+            return False
+
+        win.connect("close-request", _clear_ref)
         self._settings_window = win
         win.present()
         return win

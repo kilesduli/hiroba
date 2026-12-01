@@ -18,7 +18,11 @@
     "http://localhost/*"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "scripts": [
+      "text_scanner.js",
+      "background.js"
+    ]
   },
   "action": {
     "default_title": "Hiroba",

@@ -38,112 +38,9 @@ LLM_PRESETS: list[tuple[str, str, str, str]] = [
 
 TARGET_LANGUAGES: list[str] = ["简体中文", "English", "繁體中文", "日本語"]
 
-OCR_BACKENDS: list[tuple[str, str]] = [
-    ("auto", "自动选择 (Auto)"),
-    ("vision_llm", "Vision LLM (多模态)"),
-    ("manga_ocr", "Manga OCR (本地日语)"),
-    ("rapidocr", "RapidOCR (本地轻量)"),
-    ("tesseract", "Tesseract OCR (命令行)"),
-]
-
-AUDIO_SOURCES: list[tuple[str, str, str]] = [
-    ("auto", "自动回退", "依次尝试 JapanesePod101 → VOICEVOX → Google TTS"),
-    ("jpod101", "JapanesePod101", "JapanesePod101 真人日语词典发音"),
-    ("voicevox", "VOICEVOX 本地", "本地 VOICEVOX 语音合成引擎"),
-    ("google_tts", "Google TTS", "Google Translate 日语在线 TTS"),
-    ("none", "禁用自动获取", "不自动联网获取，仅保留手动录音"),
-]
-
-
-def _configure_full_text_combo_row(
-    row: Adw.ComboRow,
-    descriptions: list[str] | None = None,
-) -> None:
-    """Attach non-ellipsizing factories so Adw.ComboRow labels never clip with '...'."""
-    # Selected value shown on the right side of the row
-    value_factory = Gtk.SignalListItemFactory()
-
-    def _on_setup_value(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
-        lbl = Gtk.Label()
-        lbl.set_xalign(1.0)
-        lbl.set_ellipsize(Pango.EllipsizeMode.NONE)
-        lbl.set_single_line_mode(True)
-        item.set_child(lbl)
-
-    def _on_bind_value(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
-        lbl = item.get_child()
-        obj = item.get_item()
-        if isinstance(lbl, Gtk.Label) and obj is not None:
-            lbl.set_text(obj.get_string())
-
-    value_factory.connect("setup", _on_setup_value)
-    value_factory.connect("bind", _on_bind_value)
-    row.set_factory(value_factory)
-
-    # Full-width items inside the dropdown popover (no ellipsis truncation!)
-    list_factory = Gtk.SignalListItemFactory()
-
-    def _on_setup_list(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
-        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        outer.set_margin_top(4)
-        outer.set_margin_bottom(4)
-        outer.set_margin_start(4)
-        outer.set_margin_end(4)
-
-        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        text_box.set_hexpand(True)
-
-        title_lbl = Gtk.Label()
-        title_lbl.set_xalign(0.0)
-        title_lbl.set_ellipsize(Pango.EllipsizeMode.NONE)
-        title_lbl.set_single_line_mode(True)
-        text_box.append(title_lbl)
-
-        desc_lbl = Gtk.Label()
-        desc_lbl.set_xalign(0.0)
-        desc_lbl.set_ellipsize(Pango.EllipsizeMode.NONE)
-        desc_lbl.set_wrap(False)
-        desc_lbl.add_css_class("dim-label")
-        desc_lbl.add_css_class("caption")
-        desc_lbl.set_visible(False)
-        text_box.append(desc_lbl)
-
-        check = Gtk.Image.new_from_icon_name("object-select-symbolic")
-        check.set_valign(Gtk.Align.CENTER)
-        check.set_visible(False)
-
-        outer.append(text_box)
-        outer.append(check)
-        outer._title_lbl = title_lbl  # type: ignore[attr-defined]
-        outer._desc_lbl = desc_lbl  # type: ignore[attr-defined]
-        outer._check_img = check  # type: ignore[attr-defined]
-        item.set_child(outer)
-
-    def _on_bind_list(_f: Gtk.SignalListItemFactory, item: Gtk.ListItem) -> None:
-        outer = item.get_child()
-        obj = item.get_item()
-        if outer is None or obj is None:
-            return
-        pos = item.get_position()
-        title_lbl: Gtk.Label = outer._title_lbl  # type: ignore[attr-defined]
-        desc_lbl: Gtk.Label = outer._desc_lbl  # type: ignore[attr-defined]
-        check: Gtk.Image = outer._check_img  # type: ignore[attr-defined]
-
-        title_lbl.set_text(obj.get_string())
-        if descriptions is not None and 0 <= pos < len(descriptions) and descriptions[pos]:
-            desc_lbl.set_text(descriptions[pos])
-            desc_lbl.set_visible(True)
-        else:
-            desc_lbl.set_visible(False)
-        check.set_visible(pos == row.get_selected())
-
-    list_factory.connect("setup", _on_setup_list)
-    list_factory.connect("bind", _on_bind_list)
-    row.set_list_factory(list_factory)
-
 
 class SettingsWindow(Adw.PreferencesWindow):
-    """4-tab Libadwaita preferences window for Anki, LLM, Yomitan, and OCR/Audio/Bridge."""
+    """5-tab Libadwaita preferences window for Anki, LLM, Dictionaries, OCR/Audio/Bridge, and Shortcuts."""
 
     def __init__(
         self,
@@ -1660,8 +1557,9 @@ class SettingsWindow(Adw.PreferencesWindow):
             self.llm_auto_translate_sentence_row.get_active()
         )
 
-        # OCR (drag-order + enable switches)
-        self.config.ocr_backend = "auto"
+        # OCR (drag-order + enable switches; preserve explicit 'none' override)
+        if self.config.ocr_backend != "none":
+            self.config.ocr_backend = "auto"
         self.config.ocr_backend_order = list(self._ocr_order)
         self.config.ocr_enabled_backends = [
             bid for bid in self._ocr_order if bid in self._ocr_enabled
@@ -1671,8 +1569,9 @@ class SettingsWindow(Adw.PreferencesWindow):
         )
         self.config.ocr_attach_screenshot = bool(self.ocr_attach_row.get_active())
 
-        # Audio (drag-order + enable switches)
-        self.config.audio_source = "auto"
+        # Audio (drag-order + enable switches; preserve explicit 'none' override)
+        if self.config.audio_source != "none":
+            self.config.audio_source = "auto"
         self.config.audio_source_order = list(self._audio_order)
         self.config.audio_enabled_sources = [
             sid for sid in self._audio_order if sid in self._audio_enabled
@@ -1824,8 +1723,10 @@ class SettingsWindow(Adw.PreferencesWindow):
     def _on_close_request(self, *_args: Any) -> bool:
         try:
             self.save_settings()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).warning("Failed to save settings on close: %s", exc)
         return False
 
 

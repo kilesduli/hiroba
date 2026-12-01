@@ -35,8 +35,13 @@ function normalizeBridgeUrl(rawUrl) {
   }
 }
 
+let _preferLocalStorage = false;
+
 function getStorageArea() {
   if (EXT && EXT.storage) {
+    if (_preferLocalStorage && EXT.storage.local) {
+      return EXT.storage.local;
+    }
     return EXT.storage.sync || EXT.storage.local;
   }
   return null;
@@ -53,6 +58,7 @@ function loadSettings() {
       area.get(DEFAULT_SETTINGS, (items) => {
         if (EXT.runtime && EXT.runtime.lastError) {
           if (EXT.storage.local && area !== EXT.storage.local) {
+            _preferLocalStorage = true;
             EXT.storage.local.get(DEFAULT_SETTINGS, (localItems) => {
               resolve({ ...DEFAULT_SETTINGS, ...(localItems || {}) });
             });
@@ -103,7 +109,12 @@ function saveSettings(partial) {
       area.set(clean, () => {
         if (EXT.runtime && EXT.runtime.lastError) {
           if (EXT.storage.local && area !== EXT.storage.local) {
+            _preferLocalStorage = true;
             EXT.storage.local.set(clean, () => {
+              if (EXT.runtime && EXT.runtime.lastError) {
+                reject(new Error(EXT.runtime.lastError.message));
+                return;
+              }
               loadSettings().then(resolve);
             });
           } else {

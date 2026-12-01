@@ -140,7 +140,7 @@ _EN_COMMON_FINITE_VERBS = frozenset(
         "enjoy", "enjoyed", "enjoys", "prefer", "preferred", "prefers",
         "run", "ran", "runs", "walk", "walked", "walks", "speak", "spoke", "speaks",
         "talk", "talked", "talks", "work", "worked", "works", "move", "moved", "moves",
-        "saw", "heard", "watched", "noticed", "remembered", "forgot", "chose", "sent",
+        "heard", "watched", "noticed", "remembered", "forgot", "chose", "sent",
     }
 )
 _NOUN_SUFFIXES = (
@@ -176,8 +176,10 @@ def _looks_like_noun_dictionary_free(tok: SentenceToken | None) -> bool:
         return False
     if low.endswith("ly") and len(low) > 4:
         return False
-    if low.endswith(_NOUN_SUFFIXES):
-        return True
+    if low in _EN_COMMON_FINITE_VERBS:
+        return False
+    if low.endswith(_VERB_SUFFIXES) and len(low) > 5:
+        return False
     return True
 
 

@@ -880,6 +880,7 @@ class DictionaryDatabase:
                             self._mdx_hit_to_row(dict_id, title, priority, seq, hit, matched_query=expr)
                         )
                         seq += 1
+        if mdx_sources or len(unique) > _SQL_CHUNK:
             results.sort(
                 key=lambda r: (
                     int(r["dict_priority"]),
@@ -925,8 +926,11 @@ class DictionaryDatabase:
                 seq = 0
                 for kana in unique:
                     for hit in reader.lookup_by_kana(kana):
-                        results.append(self._mdx_hit_to_row(dict_id, title, priority, seq, hit))
+                        results.append(
+                            self._mdx_hit_to_row(dict_id, title, priority, seq, hit, matched_query=kana)
+                        )
                         seq += 1
+        if mdx_sources or len(unique) > _SQL_CHUNK:
             results.sort(
                 key=lambda r: (
                     int(r["dict_priority"]),

@@ -385,6 +385,17 @@ class AnkiConnectClient:
         """
         fields = draft.to_anki_fields()
 
+        # Filter outgoing fields against the target model BEFORE uploading media so
+        # unsupported media slots never leave orphaned files in Anki's collection.media.
+        try:
+            valid_fields = self.model_field_names(draft.model_name)
+        except AnkiConnectError:
+            valid_fields = []
+
+        if valid_fields:
+            valid_set = set(valid_fields)
+            fields = {k: v for k, v in fields.items() if k in valid_set}
+
         # Upload attached media files and populate audio/picture fields (supports Lapis + Hiroba English).
         audio_field = "WordAudio" if "WordAudio" in fields else ("ExpressionAudio" if "ExpressionAudio" in fields else "")
         if draft.expression_audio_path and audio_field and not fields[audio_field].strip():
@@ -398,16 +409,6 @@ class AnkiConnectClient:
         if draft.picture_path and "Picture" in fields and not fields["Picture"].strip():
             stored = self.store_media_file_from_path(draft.picture_path)
             fields["Picture"] = f'<img src="{stored}">'
-
-        # Filter outgoing fields to match the target model's actual field list.
-        try:
-            valid_fields = self.model_field_names(draft.model_name)
-        except AnkiConnectError:
-            valid_fields = []
-
-        if valid_fields:
-            valid_set = set(valid_fields)
-            fields = {k: v for k, v in fields.items() if k in valid_set}
 
         note_payload: dict[str, Any] = {
             "deckName": draft.deck_name,

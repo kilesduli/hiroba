@@ -48,12 +48,13 @@
 
   let hoverTimer = null;
   let toastTimer = null;
+  let autoCloseTimer = null;
+  let mouseupTimer = null;
   let lastMouseX = 0;
   let lastMouseY = 0;
   let lastHoverKey = "";
   let activeLookupSeq = 0;
   let isPopupHovered = false;
-  let currentPopupState = null;
 
   // ---------------------------------------------------------------------------
   // Messaging & Settings
@@ -632,11 +633,14 @@
   }
 
   function hidePopup() {
+    if (autoCloseTimer) {
+      clearTimeout(autoCloseTimer);
+      autoCloseTimer = null;
+    }
     if (popupEl) {
       popupEl.classList.remove("lm-visible");
     }
     isPopupHovered = false;
-    currentPopupState = null;
     lastHoverKey = "";
   }
 
@@ -890,7 +894,9 @@
         triggerBtn.textContent = "✓ 已发送";
       }
       if (settings.autoCloseAfterCapture) {
-        setTimeout(() => {
+        if (autoCloseTimer) clearTimeout(autoCloseTimer);
+        autoCloseTimer = setTimeout(() => {
+          autoCloseTimer = null;
           hidePopup();
           hideSelectionPill();
         }, 420);
@@ -946,13 +952,6 @@
     const summary = isOk
       ? Scanner.summarizeLookupResult(lookupResponse.data, queryText)
       : Scanner.summarizeLookupResult(null, queryText);
-
-    currentPopupState = {
-      summary,
-      sentence: sentence || queryText,
-      anchorX,
-      anchorY,
-    };
 
     // Header
     const header = document.createElement("div");
@@ -1426,7 +1425,11 @@
       hideSelectionPill();
       return;
     }
-    setTimeout(refreshSelectionPill, 25);
+    if (mouseupTimer) clearTimeout(mouseupTimer);
+    mouseupTimer = setTimeout(() => {
+      mouseupTimer = null;
+      refreshSelectionPill();
+    }, 25);
   });
 
   document.addEventListener("mousedown", (event) => {

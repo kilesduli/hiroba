@@ -39,6 +39,10 @@ def _sanitize_for_log(obj: Any) -> Any:
 class LLMError(Exception):
     """Raised when an LLM API call fails or returns an unusable response."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json|text|markdown)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -49,6 +53,9 @@ _PITCH_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
 
 
 def _is_non_retryable_llm_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and 400 <= status_code < 500 and status_code not in (408, 429):
+        return True
     msg = str(exc).lower()
     return any(
         kw in msg
@@ -57,9 +64,11 @@ def _is_non_retryable_llm_error(exc: Exception) -> bool:
             "base url is not configured",
             "model name is not configured",
             "empty expression",
+            "http 400",
             "http 401",
             "http 403",
             "http 404",
+            "http 422",
         )
     )
 
@@ -76,19 +85,16 @@ def _is_local_url(url: str) -> bool:
 def _supports_thinking_toggle(base_url: str, model: str) -> bool:
     """Return True when the endpoint accepts DeepSeek's ``thinking`` control field.
 
-    DeepSeek enables thinking mode by default and accepts
-    ``{"thinking": {"type": "disabled"}}``; other OpenAI-compatible providers
-    may reject that field, so it is only sent for DeepSeek hosts/models.
+    DeepSeek's official API accepts ``{"thinking": {"type": "disabled"}}``;
+    third-party proxies (OpenRouter/Ollama/etc.) serving DeepSeek models may reject
+    that non-standard field with HTTP 400, so match strictly on DeepSeek hosts.
     """
+    _ = model
     try:
         host = (urlparse(base_url).hostname or "").lower()
     except ValueError:
         host = ""
-    return (
-        host == "api.deepseek.com"
-        or host.endswith(".deepseek.com")
-        or model.strip().lower().startswith("deepseek")
-    )
+    return host == "api.deepseek.com" or host.endswith(".deepseek.com")
 
 
 def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
@@ -255,7 +261,10 @@ class LLMClient:
                 elapsed_ms,
                 detail,
             )
-            raise LLMError(f"LLM API error (HTTP {response.status_code}): {detail}")
+            raise LLMError(
+                f"LLM API error (HTTP {response.status_code}): {detail}",
+                status_code=response.status_code,
+            )
 
         try:
             body = response.json()
