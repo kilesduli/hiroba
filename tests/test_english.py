@@ -296,6 +296,143 @@ class TestEnglishSupport(unittest.TestCase):
         finally:
             win.destroy()
 
+    def test_multi_pos_extraction_and_contextual_ranking_pretend(self) -> None:
+        from hiroba.language import (
+            extract_english_pos_from_entries,
+            extract_english_pos_sections,
+            infer_english_pos_in_sentence,
+        )
+
+        # Simulated OALDPE multi-POS HTML for "pretend" (verb + adjective)
+        oald_pretend_html = (
+            '<div class="mdx-entry">'
+            '<div class="entry" id="pretend">'
+            '<span class="pos">verb</span>'
+            '<span class="def">to behave as if something is true</span>'
+            '<deft>假装；佯装</deft>'
+            '</div>'
+            '<div class="entry" id="pretend_1">'
+            '<span class="pos">adjective</span>'
+            '<span class="def">not real, imaginary</span>'
+            '<deft>假装的；想象的</deft>'
+            '</div>'
+            '</div>'
+        )
+        # Simulated LDOCE5++ HTML with Word Family noise (<span class="pos newfamily">noun</span>)
+        ldoce_pretend_html = (
+            '<div class="mdx-entry">'
+            '<span class="pos newfamily">noun</span>'
+            '<span class="lm5pp_POS"> verb</span>'
+            '<span class="DEF LDOCE_switch_lang">to behave as if something is true 假装</span>'
+            '<span class="lm5pp_POS"> <span class="landscape">adjective</span><span class="portrait">adj</span></span>'
+            '<span class="DEF LDOCE_switch_lang">imaginary or not real 假想的</span>'
+            '</div>'
+        )
+        oald_entry = TermEntry(
+            expression="pretend",
+            reading="/prɪˈtend/",
+            dictionary="OALDPE En-Cn",
+            glossary_text=["verbadjectiveAll", "pretend", "verb"],
+            glossary_html=oald_pretend_html,
+        )
+        ldoce_entry = TermEntry(
+            expression="pretend",
+            reading="/prɪˈtend/",
+            dictionary="LDOCE5++",
+            glossary_text=["pretend", "verb"],
+            glossary_html=ldoce_pretend_html,
+        )
+
+        # 1) Single word (no sentence): shows ALL POS (verb · adjective), ignores Word Family "noun"
+        secs = extract_english_pos_sections([oald_entry, ldoce_entry])
+        self.assertEqual([s.pos for s in secs], ["verb", "adjective"])
+        self.assertEqual(extract_english_pos_from_entries([oald_entry], word="pretend"), "verb · adjective")
+        single_summary = summarize_entry_text(oald_entry)
+        self.assertIn("[verb]", single_summary)
+        self.assertIn("[adjective]", single_summary)
+
+        # 2) Context sentence "Annie loved pretend thing." -> adjective FIRST!
+        self.assertEqual(
+            infer_english_pos_in_sentence("pretend", "Annie loved pretend thing.", ["verb", "adjective"]),
+            "adjective",
+        )
+        self.assertEqual(
+            extract_english_pos_from_entries(
+                [oald_entry], word="pretend", sentence="Annie loved pretend thing."
+            ),
+            "adjective · verb",
+        )
+        ctx_summary = summarize_entry_text(oald_entry, sentence="Annie loved pretend thing.")
+        self.assertTrue(ctx_summary.startswith("[adjective]"), ctx_summary)
+        self.assertIn("假装的；想象的", ctx_summary.splitlines()[0])
+
+        # 3) Other common English multi-POS patterns
+        self.assertEqual(
+            infer_english_pos_in_sentence("pretend", "She pretended to sleep.", ["verb", "adjective"]),
+            "verb",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence("pretend", "We ate a pretend cake.", ["verb", "adjective"]),
+            "adjective",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence("book", "I will book a room.", ["noun", "verb"]),
+            "verb",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence("book", "She read a book.", ["noun", "verb"]),
+            "noun",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence("fast", "She runs fast.", ["adjective", "adverb", "noun"]),
+            "adverb",
+        )
+        self.assertEqual(
+            infer_english_pos_in_sentence("fast", "The car is fast.", ["adjective", "adverb", "noun"]),
+            "adjective",
+        )
+
+        # 4) MainWindow end-to-end: click [pretend] in "Annie loved pretend thing." -> adjective first!
+        class PretendLookup:
+            def is_sentence(self, text: str) -> bool:
+                return is_english_sentence(text)
+
+            def analyze_sentence_tokens(self, sentence: str):
+                return tokenize_english_sentence(sentence)
+
+            def lookup(self, query: str) -> LookupResult:
+                if query.lower() == "pretend":
+                    return LookupResult(
+                        query="pretend",
+                        exact_entries=[oald_entry],
+                        suggested_reading="/prɪˈtend/",
+                    )
+                if query.lower() == "thing":
+                    return LookupResult(
+                        query="thing",
+                        exact_entries=[
+                            TermEntry(expression="thing", reading="", dictionary="OALDPE", glossary_text=["noun"])
+                        ],
+                    )
+                return LookupResult(query=query)
+
+        cfg = AppConfig(default_deck="japanese", english_deck="english", english_model="Hiroba English")
+        services = UIServices(
+            config=cfg,
+            lookup_engine=PretendLookup(),
+            audio_detect_fn=lambda _c: {},
+            run_async=lambda fn, ok=None, err=None: ok(fn()) if ok else fn(),
+        )
+        win = MainWindow(services=services, auto_refresh_anki=False)
+        try:
+            win.stage_sentence("Annie loved pretend thing.")
+            # Tokens: Annie(0), loved(1), pretend(2), thing(3), .(4)
+            win.select_sentence_token(2)
+            self.assertEqual(win.pos_entry.get_text(), "adjective · verb")
+            self.assertTrue(_get_text(win.main_def_view).startswith("[adjective]"))
+        finally:
+            win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

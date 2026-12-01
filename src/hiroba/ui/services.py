@@ -180,13 +180,42 @@ def safe_format_frequency_fields(freqs: list[FrequencyEntry]) -> tuple[str, str]
         return " ".join(parts), freq_sort
 
 
-def summarize_entry_text(entry: TermEntry, max_items: int = 3) -> str:
-    """Build a readable plain-text definition summary for MainDefinition."""
+def summarize_entry_text(
+    entry: TermEntry,
+    max_items: int = 3,
+    *,
+    sentence: str = "",
+    neighbor_pos_fn: Callable[[str], set[str]] | None = None,
+) -> str:
+    """Build a readable plain-text definition summary for MainDefinition.
+
+    For English entries with structured multi-POS HTML (OALDPE / LDOCE5++),
+    extracts per-POS definitions and ranks the POS matching ``sentence`` first.
+    """
+    from hiroba.language import (
+        detect_language,
+        extract_english_pos_sections,
+        format_english_sections_summary,
+        rank_english_pos_sections,
+    )
+
+    if detect_language(entry.expression) == "en" and entry.glossary_html:
+        sections = extract_english_pos_sections([entry])
+        if sections and any(s.definitions for s in sections):
+            ranked = rank_english_pos_sections(
+                sections,
+                word=entry.expression,
+                sentence=sentence,
+                neighbor_pos_fn=neighbor_pos_fn,
+            )
+            per_pos = 1 if len(ranked) > 1 else max_items
+            summary = format_english_sections_summary(ranked, max_defs_per_pos=per_pos)
+            if summary:
+                return summary
+
     parts = [g.strip() for g in entry.glossary_text if g and g.strip()]
     if parts:
         # For English MDX dictionaries (OALDPE / LDOCE5++), skip redundant header/IPA/Word-family lines
-        from hiroba.language import detect_language
-
         if detect_language(entry.expression) == "en" and len(parts) > 3:
             expr_low = entry.expression.strip().lower()
             filtered: list[str] = []

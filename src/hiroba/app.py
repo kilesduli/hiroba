@@ -429,13 +429,20 @@ class HirobaApplication(Adw.Application):
                     reading = res.suggested_reading
                 if not definition:
                     if res.exact_entries:
-                        definition = summarize_entry_text(res.exact_entries[0])
+                        definition = summarize_entry_text(
+                            res.exact_entries[0],
+                            sentence=(payload.sentence or "").strip(),
+                        )
                     elif res.components:
                         definition = summarize_compound_result(res)
                 if res.exact_entries:
                     glossary = safe_format_glossary_html(res.exact_entries)
                     if lang == "en":
-                        part_of_speech = extract_english_pos_from_entries(res.exact_entries)
+                        part_of_speech = extract_english_pos_from_entries(
+                            res.exact_entries,
+                            word=expr,
+                            sentence=(payload.sentence or "").strip(),
+                        )
                 if lang == "ja":
                     pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
                 freq_html, freq_sort = safe_format_frequency_fields(res.frequencies)
