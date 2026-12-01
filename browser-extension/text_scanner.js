@@ -247,7 +247,77 @@
   }
 
   /**
-   * Extracts the surrounding Japanese sentence for a character range [startOffset, endOffset]
+   * Strips stray unbalanced leading/trailing quotes left over when extracting a single sentence
+   * from inside multi-sentence dialogue (e.g. `“She’ll say it was pretend.` -> `She’ll say it was pretend.`),
+   * while keeping balanced dialogue like `“Stop pretending, Annie,” said Jack.`.
+   */
+  function stripUnbalancedQuotes(rawText) {
+    let text = String(rawText || "").trim();
+    if (!text) return "";
+
+    const countChar = (str, ch) => {
+      let n = 0;
+      for (let i = 0; i < str.length; i += 1) {
+        if (str[i] === ch) n += 1;
+      }
+      return n;
+    };
+
+    const pairs = [
+      ["“", "”"],
+      ["「", "」"],
+      ["『", "』"],
+      ["（", "）"],
+      ["(", ")"],
+      ["‘", "’"],
+    ];
+
+    let changed = true;
+    while (changed && text) {
+      changed = false;
+      // Leading closing quote is always stray at sentence start (e.g. `” Next sentence.`)
+      if (/^[”」』）)\]]/.test(text)) {
+        text = text.slice(1).trim();
+        changed = true;
+        continue;
+      }
+      // Trailing opening quote is always stray at sentence end
+      if (/[“「『（(\[]$/.test(text)) {
+        text = text.slice(0, -1).trim();
+        changed = true;
+        continue;
+      }
+      for (const [openCh, closeCh] of pairs) {
+        if (text.startsWith(openCh) && countChar(text, openCh) > countChar(text, closeCh)) {
+          text = text.slice(1).trim();
+          changed = true;
+          break;
+        }
+        if (text.endsWith(closeCh) && countChar(text, closeCh) > countChar(text, openCh)) {
+          text = text.slice(0, -1).trim();
+          changed = true;
+          break;
+        }
+      }
+      if (changed) continue;
+
+      // Straight double quote `"` (unbalanced odd count at boundary)
+      const straightCount = countChar(text, '"');
+      if (straightCount % 2 === 1) {
+        if (text.startsWith('"')) {
+          text = text.slice(1).trim();
+          changed = true;
+        } else if (text.endsWith('"')) {
+          text = text.slice(0, -1).trim();
+          changed = true;
+        }
+      }
+    }
+    return text;
+  }
+
+  /**
+   * Extracts the surrounding sentence for a character range [startOffset, endOffset]
    * within `fullText`.
    */
   function extractSentence(fullText, startOffset, endOffset, maxSentenceLen) {
@@ -311,13 +381,14 @@
     let sentence = fullText.slice(left, right);
     // Clean up whitespace & line breaks inside the extracted sentence
     sentence = sentence.replace(/[\t\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    sentence = stripUnbalancedQuotes(sentence);
 
     // Strip mismatched leading/trailing brackets if only one side was captured
     if (sentence.length > maxLen) {
       const relStart = Math.max(0, safeStart - left);
       const half = Math.floor(maxLen / 2);
       const sliceStart = Math.max(0, Math.min(relStart - half, sentence.length - maxLen));
-      sentence = sentence.slice(sliceStart, sliceStart + maxLen).trim();
+      sentence = stripUnbalancedQuotes(sentence.slice(sliceStart, sliceStart + maxLen).trim());
     }
 
     return sentence;
@@ -620,6 +691,7 @@
     matchesSiteRule,
     isExtensionActiveForUrl,
     extractHoverSnippet,
+    stripUnbalancedQuotes,
     extractSentence,
     formatPitchLabel,
     summarizeLookupResult,

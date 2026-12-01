@@ -1716,6 +1716,12 @@ class SettingsWindow(Adw.PreferencesWindow):
 
         self.services.run_async(_work, _ok, _err)
 
+    def _show_toast(self, message: str, timeout: int = 4) -> None:
+        """Show a Libadwaita toast notification inside SettingsWindow."""
+        toast = Adw.Toast.new(str(message))
+        toast.set_timeout(int(timeout))
+        self.add_toast(toast)
+
     def _run_backfill_pitch(self) -> None:
         from hiroba.audio import AudioService
         from hiroba.llm import LLMClient
@@ -1759,14 +1765,16 @@ class SettingsWindow(Adw.PreferencesWindow):
                 on_progress=_on_progress,
             )
 
-        def _ok(stats: dict[str, int]) -> None:
+        def _ok(stats: dict[str, Any]) -> None:
             self.backfill_pitch_btn.set_sensitive(True)
-            total = stats.get("total", 0)
-            updated = stats.get("updated", 0)
-            pitch_cnt = stats.get("pitch_updated", 0)
-            audio_cnt = stats.get("audio_updated", 0)
-            skipped = stats.get("skipped", 0)
-            failed = stats.get("failed", 0)
+            total = int(stats.get("total", 0))
+            updated = int(stats.get("updated", 0))
+            pitch_cnt = int(stats.get("pitch_updated", 0))
+            audio_cnt = int(stats.get("audio_updated", 0))
+            skipped = int(stats.get("skipped", 0))
+            failed = int(stats.get("failed", 0))
+            editor_blocked = int(stats.get("editor_open_blocked", 0))
+            last_error = str(stats.get("last_error") or "").strip()
             if total == 0:
                 msg = "所有 Hiroba 单词卡都已有声调与音频（或暂无卡片）"
             else:
@@ -1774,6 +1782,10 @@ class SettingsWindow(Adw.PreferencesWindow):
                     f"完成：更新 {updated} 张（声调 {pitch_cnt} / 音频 {audio_cnt}），"
                     f"跳过 {skipped} 张，失败 {failed} 张"
                 )
+                if editor_blocked > 0:
+                    msg += "（请先关闭 Anki 浏览器/编辑窗口中打开的卡片后重试）"
+                elif failed > 0 and last_error:
+                    msg += f"（{last_error[:80]}）"
             self.backfill_pitch_row.set_subtitle(msg)
             self._show_toast(msg)
 

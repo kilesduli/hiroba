@@ -61,6 +61,8 @@ def _enrich_lookup_payload(
     sent = (sentence or "").strip()
     exact_dicts = payload.get("exact_entries")
     if isinstance(exact_dicts, list) and result.exact_entries:
+        deduped_dicts: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
         for entry, item in zip(result.exact_entries, exact_dicts):
             summary = summarize_entry_text(entry, sentence=sent)
             item["summary"] = summary
@@ -73,6 +75,16 @@ def _enrich_lookup_payload(
                 )
             else:
                 item["pos"] = ""
+            dedup_key = (
+                str(item.get("dictionary") or entry.dictionary or "").strip(),
+                summary.strip(),
+            )
+            if dedup_key[1] and dedup_key in seen_keys:
+                continue
+            if dedup_key[1]:
+                seen_keys.add(dedup_key)
+            deduped_dicts.append(item)
+        payload["exact_entries"] = deduped_dicts
 
     if result.exact_entries and not result.is_compound_fallback:
         payload["summary_definition"] = summarize_entry_text(

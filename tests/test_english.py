@@ -374,6 +374,7 @@ class TestEnglishSupport(unittest.TestCase):
         ctx_summary = summarize_entry_text(oald_entry, sentence="Annie loved pretend thing.")
         self.assertTrue(ctx_summary.startswith("[adjective]"), ctx_summary)
         self.assertIn("假装的；想象的", ctx_summary.splitlines()[0])
+        self.assertNotIn("[verb]", ctx_summary)
 
         # 3) Other common English multi-POS patterns
         self.assertEqual(

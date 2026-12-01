@@ -139,10 +139,11 @@ def format_english_sections_summary(
     sections: list[EnglishPOSSection],
     *,
     max_defs_per_pos: int = 2,
+    always_show_pos_prefix: bool = False,
 ) -> str:
-    """Format multi-POS English definitions with POS labels (best-matching POS first)."""
+    """Format English POS definitions with POS labels (best-matching POS first)."""
     lines: list[str] = []
-    show_pos_prefix = len(sections) > 1
+    show_pos_prefix = always_show_pos_prefix or len(sections) > 1
     for sec in sections:
         if not sec.definitions:
             continue

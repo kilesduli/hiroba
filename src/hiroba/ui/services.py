@@ -186,16 +186,21 @@ def summarize_entry_text(
     *,
     sentence: str = "",
     use_external_tagger: bool = True,
+    filter_matched_pos: bool = True,
 ) -> str:
     """Build a readable plain-text definition summary via the unified dictionary parser registry.
 
-    For English entries with structured multi-POS sections (OALDPE / LDOCE5++ / custom parsers),
-    ranks the POS matching ``sentence`` first and formats cleanly.
+    For English entries with structured multi-POS sections (OALDPE / LDOCE5++ / custom parsers):
+    - When ``sentence`` context confidently identifies a POS (and ``filter_matched_pos=True``),
+      returns ONLY that matched POS's definitions (up to ``max_items``) so cards stay focused.
+    - When no sentence is provided (single-word lookup) or POS is ambiguous, returns all POS
+      sections cleanly formatted.
     """
     from hiroba.dictionaries.parsers import parse_term_entry
     from hiroba.language import (
         detect_language,
         format_english_sections_summary,
+        infer_english_pos_in_sentence,
         rank_english_pos_sections,
     )
 
@@ -203,10 +208,31 @@ def summarize_entry_text(
     parsed = parse_term_entry(entry)
 
     if is_en and parsed.sections and any(s.definitions for s in parsed.sections):
+        sent_clean = (sentence or "").strip()
+        matched_pos: str | None = None
+        if sent_clean and len(parsed.sections) > 1:
+            matched_pos = infer_english_pos_in_sentence(
+                entry.expression,
+                sent_clean,
+                [s.pos for s in parsed.sections],
+                use_external_tagger=use_external_tagger,
+            )
+
+        if matched_pos and filter_matched_pos:
+            selected_sections = [s for s in parsed.sections if s.pos == matched_pos and s.definitions]
+            if selected_sections:
+                summary = format_english_sections_summary(
+                    selected_sections,
+                    max_defs_per_pos=max_items,
+                    always_show_pos_prefix=True,
+                )
+                if summary:
+                    return summary
+
         ranked = rank_english_pos_sections(
             parsed.sections,
             word=entry.expression,
-            sentence=sentence,
+            sentence=sent_clean,
             use_external_tagger=use_external_tagger,
         )
         per_pos = 1 if len(ranked) > 1 else max_items
@@ -452,6 +478,8 @@ def backfill_hiroba_pitch_and_audio(
     pitch_updated = 0
     audio_updated = 0
     failed = 0
+    last_error = ""
+    editor_open_blocked = 0
 
     for idx, (
         nid,
@@ -574,9 +602,14 @@ def backfill_hiroba_pitch_and_audio(
                 )
             except Exception as exc:  # noqa: BLE001
                 failed += 1
+                err_txt = str(exc)
+                last_error = err_txt
+                if "close the affected editor" in err_txt.lower():
+                    editor_open_blocked += 1
                 log.warning("[批量补充] (%d/%d) #%d %s 写回失败: %s", idx, total, nid, expr, exc)
         elif card_errors:
             failed += 1
+            last_error = "; ".join(card_errors)
         else:
             skipped += 1
 
@@ -587,6 +620,8 @@ def backfill_hiroba_pitch_and_audio(
         "audio_updated": audio_updated,
         "skipped": skipped,
         "failed": failed,
+        "editor_open_blocked": editor_open_blocked,
+        "last_error": last_error,
     }
 
 

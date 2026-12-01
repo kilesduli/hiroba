@@ -1010,6 +1010,13 @@ class TestHirobaUI(unittest.TestCase):
         _draft, allow_dup = self.anki.added_notes[-1]
         self.assertTrue(allow_dup)
 
+    def test_settings_window_show_toast_does_not_raise(self) -> None:
+        sw = SettingsWindow(services=self.services, transient_for=self.window)
+        try:
+            sw._show_toast("测试提示消息")
+        finally:
+            sw.destroy()
+
     @staticmethod
     def _run_sync(fn, ok=None, err=None):
         try:

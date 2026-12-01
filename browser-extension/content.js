@@ -841,7 +841,7 @@
 
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
-    const selectedText = sel.toString().trim();
+    const selectedText = Scanner.stripUnbalancedQuotes(sel.toString().trim());
     if (!selectedText) return null;
 
     const range = sel.getRangeAt(0);
