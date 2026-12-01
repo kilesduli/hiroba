@@ -124,7 +124,14 @@ def main(argv: list[str] | None = None) -> int:
         start_minimized=args.start_minimized,
         initial_action=args.trigger,
     )
-    return int(app.run([sys.argv[0], *remaining]))
+    try:
+        return int(app.run([sys.argv[0], *remaining]))
+    except KeyboardInterrupt:
+        try:
+            app.quit_app()
+        except Exception:
+            pass
+        return 0
 
 
 if __name__ == "__main__":

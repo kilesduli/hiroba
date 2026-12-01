@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import signal
 from typing import Any
 
 import gi
@@ -49,6 +50,28 @@ class HirobaApplication(Adw.Application):
         self._start_minimized = bool(start_minimized)
         self._initial_action = (initial_action or "").strip() or None
         self._initial_activate_done = False
+        self._unix_signal_ids: list[int] = []
+        self._install_unix_signal_handlers()
+
+    def _install_unix_signal_handlers(self) -> None:
+        """Handle SIGINT (Ctrl-C) and SIGTERM cleanly inside the GLib main loop."""
+        if not hasattr(GLib, "unix_signal_add"):
+            return
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                sid = GLib.unix_signal_add(
+                    GLib.PRIORITY_DEFAULT,
+                    int(sig),
+                    self._on_unix_signal,
+                )
+                self._unix_signal_ids.append(int(sid))
+            except Exception:
+                pass
+
+    def _on_unix_signal(self) -> bool:
+        logger.info("收到终止信号，正在退出 Hiroba")
+        self.quit_app()
+        return False
         self._holding = False
         self._force_quit = False
         self._bridge_host: str = self.config.bridge_host
@@ -560,6 +583,12 @@ class HirobaApplication(Adw.Application):
         win.present()
 
     def _on_shutdown(self, _app: Adw.Application) -> None:
+        for sid in self._unix_signal_ids:
+            try:
+                GLib.source_remove(sid)
+            except Exception:
+                pass
+        self._unix_signal_ids.clear()
         if self.tray is not None:
             try:
                 self.tray.stop()
