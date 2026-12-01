@@ -467,7 +467,7 @@
   function filterCleanGlossaryLines(lines, expr) {
     if (!Array.isArray(lines)) return [];
     const cleaned = lines.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean);
-    if (detectTextLanguage(expr) !== "en" || cleaned.length <= 3) {
+    if (detectTextLanguage(expr) !== "en" || cleaned.length <= 1) {
       return cleaned;
     }
     const exprLow = String(expr || "").trim().toLowerCase();
