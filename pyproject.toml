@@ -7,7 +7,11 @@ name = "hiroba"
 version = "0.2.0"
 description = "Compact Python GTK4/Adwaita Anki Lapis & English card maker with Yomitan/MDX dictionaries, LLM, OCR, audio, and browser extension."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+classifiers = [
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+]
 dependencies = [
     "PyGObject>=3.46",
     "Pillow>=10.0",

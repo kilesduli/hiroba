@@ -188,3 +188,7 @@ PYTHONPATH=src python3 -m hiroba
 ```bash
 PYTHONPATH=src python3 -W ignore::DeprecationWarning -m unittest discover -s tests -v
 ```
+
+## 开源协议
+
+本项目基于 [GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE) 开源。
