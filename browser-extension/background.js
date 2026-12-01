@@ -334,18 +334,13 @@ if (EXT && EXT.contextMenus && EXT.contextMenus.onClicked) {
   });
 }
 
-function updateTabBadge(tabId, active, reason) {
+function updateTabBadge(tabId, active, _reason) {
   if (!EXT || !EXT.action || typeof tabId !== "number") return;
   try {
     if (!active) {
       EXT.action.setBadgeText({ tabId, text: "OFF" });
       if (EXT.action.setBadgeBackgroundColor) {
         EXT.action.setBadgeBackgroundColor({ tabId, color: "#64748b" });
-      }
-    } else if (reason === "site_rule") {
-      EXT.action.setBadgeText({ tabId, text: "AUTO" });
-      if (EXT.action.setBadgeBackgroundColor) {
-        EXT.action.setBadgeBackgroundColor({ tabId, color: "#16a34a" });
       }
     } else {
       EXT.action.setBadgeText({ tabId, text: "" });

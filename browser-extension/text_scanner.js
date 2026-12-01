@@ -317,6 +317,37 @@
   }
 
   /**
+   * Returns true if the closing quote at `closeIdx` (`”` or `"`) is immediately followed
+   * by lowercase English dialogue attribution (e.g. `“Run, Jack!” said Annie`).
+   */
+  function _isDialogueAttributionAfterQuote(fullText, closeIdx) {
+    const ch = fullText[closeIdx];
+    if (ch !== "”" && ch !== '"') return false;
+    let i = closeIdx + 1;
+    while (i < fullText.length && (fullText[i] === " " || fullText[i] === "\t")) {
+      i += 1;
+    }
+    if (i >= fullText.length) return false;
+    const next = fullText[i];
+    return next >= "a" && next <= "z";
+  }
+
+  /**
+   * Finds the matching opening quote (`“` or `"`) before `closeIdx` on the same paragraph.
+   */
+  function _findMatchingOpenQuote(fullText, closeIdx, maxLookback) {
+    const closeCh = fullText[closeIdx];
+    const openCh = closeCh === "”" ? "“" : '"';
+    const minIdx = Math.max(0, closeIdx - (maxLookback || 180));
+    for (let i = closeIdx - 1; i >= minIdx; i -= 1) {
+      const ch = fullText[i];
+      if (HARD_BREAKS.has(ch)) return -1;
+      if (ch === openCh) return i;
+    }
+    return -1;
+  }
+
+  /**
    * Extracts the surrounding sentence for a character range [startOffset, endOffset]
    * within `fullText`.
    */
@@ -334,10 +365,32 @@
     let openedQuote = null;
     while (left > 0) {
       const prev = fullText[left - 1];
+      if ((prev === "”" || prev === '"') && _isDialogueAttributionAfterQuote(fullText, left - 1)) {
+        // Dialogue attribution like `“Run, Jack!” said Annie`: keep the quoted speech attached!
+        const openIdx = _findMatchingOpenQuote(fullText, left - 1, 180);
+        if (openIdx !== -1) {
+          left = openIdx;
+          // If preceded by start-of-text or prior sentence terminator/closing quote, stop right at `openIdx`
+          let k = openIdx - 1;
+          while (k >= 0 && (fullText[k] === " " || fullText[k] === "\t")) k -= 1;
+          if (
+            k < 0 ||
+            HARD_BREAKS.has(fullText[k]) ||
+            SENTENCE_TERMINATORS.has(fullText[k]) ||
+            isEnglishSentencePeriod(fullText, k) ||
+            fullText[k] === "”" ||
+            fullText[k] === '"' ||
+            CLOSING_QUOTES.has(fullText[k])
+          ) {
+            break;
+          }
+          continue;
+        }
+      }
       if (SENTENCE_TERMINATORS.has(prev) || isEnglishSentencePeriod(fullText, left - 1)) {
         break;
       }
-      if (CLOSING_QUOTES.has(prev)) {
+      if (CLOSING_QUOTES.has(prev) || prev === "”") {
         // Stop right after a previous closing quote so prior quoted sentences don't bleed in.
         break;
       }
@@ -372,6 +425,15 @@
           !HARD_BREAKS.has(fullText[right])
         ) {
           right += 1;
+        }
+        // If followed by closing quote + lowercase dialogue attribution (`“Run, Jack!” said Annie.`), keep going!
+        if (right < len && _isDialogueAttributionAfterQuote(fullText, right)) {
+          const openIdx = _findMatchingOpenQuote(fullText, right, 120);
+          if (openIdx !== -1 && openIdx < left) {
+            left = openIdx;
+          }
+          right += 1;
+          continue;
         }
         break;
       }
