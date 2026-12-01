@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import html
+from html.parser import HTMLParser
 import logging
 import re
 import struct
@@ -205,15 +206,266 @@ def _decompress_block(block: bytes, decomp_size: int) -> bytes:
 # HTML cleanup & Japanese reading extraction from MDX definitions
 # ---------------------------------------------------------------------------
 
-_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
-_STYLE_SCRIPT_RE = re.compile(r"<(script|style|iframe|object|embed|head)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_DOC_WRAPPER_RE = re.compile(r"</?(?:html|body|!DOCTYPE[^>]*)\b[^>]*>", re.IGNORECASE)
-_ON_EVENT_RE = re.compile(r'\s+on[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE)
-_LINK_TAG_RE = re.compile(r"<link\b[^>]*>", re.IGNORECASE)
-_BLOCK_BREAK_RE = re.compile(r"</?(?:br|p|div|li|tr|h[1-6]|dt|dd)\b[^>]*>", re.IGNORECASE)
+_ATTR_RE = re.compile(r'(\w+)=(?:"([^"]*)"|\'([^\']*)\')')
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_RT_TAG_RE = re.compile(r"<rt\b[^>]*>.*?</rt>", re.IGNORECASE | re.DOTALL)
 _LINK_REDIRECT_RE = re.compile(r"^@@@LINK=(.+)$", re.IGNORECASE)
+
+_MDX_DROP_CONTENT_TAGS = frozenset({
+    "script",
+    "style",
+    "iframe",
+    "object",
+    "embed",
+    "head",
+    "svg",
+    "math",
+    "template",
+    "form",
+    "noscript",
+    "applet",
+    "audio",
+    "video",
+    "canvas",
+})
+_MDX_VOID_TAGS = frozenset({"br", "hr", "img", "wbr"})
+_MDX_ALLOWED_TAGS = frozenset({
+    "a",
+    "abbr",
+    "b",
+    "bdi",
+    "bdo",
+    "blockquote",
+    "br",
+    "caption",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "img",
+    "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "small",
+    "span",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "wbr",
+})
+_MDX_BLOCK_BREAK_TAGS = frozenset({
+    "br",
+    "p",
+    "div",
+    "li",
+    "tr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "dt",
+    "dd",
+    "blockquote",
+    "hr",
+})
+_MDX_GLOBAL_ALLOWED_ATTRS = frozenset({
+    "class",
+    "id",
+    "lang",
+    "dir",
+    "title",
+    "colspan",
+    "rowspan",
+    "align",
+    "color",
+    "size",
+})
+_MDX_UNSAFE_CSS_RE = re.compile(
+    r"(?:url\s*\(|expression\s*\(|javascript:|vbscript:|@import|behavior\s*:|-moz-binding)",
+    re.IGNORECASE,
+)
+_MDX_SAFE_DATA_IMG_RE = re.compile(
+    r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$",
+    re.IGNORECASE,
+)
+_MDX_CTRL_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
+
+
+def _sanitize_mdx_url(value: str, *, allow_sound_entry: bool = True) -> str:
+    raw = html.unescape(value or "").strip()
+    if not raw:
+        return ""
+    compact = _MDX_CTRL_WS_RE.sub("", raw).lower()
+    if compact.startswith(("javascript:", "vbscript:", "file:")):
+        return ""
+    if compact.startswith("data:"):
+        return raw if _MDX_SAFE_DATA_IMG_RE.match(raw) else ""
+    if ":" in compact.split("/", 1)[0]:
+        scheme = compact.split(":", 1)[0]
+        allowed = {"http", "https", "mailto"}
+        if allow_sound_entry:
+            allowed |= {"entry", "sound", "bword"}
+        if scheme not in allowed:
+            return ""
+    return raw
+
+
+def _sanitize_mdx_style(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw or _MDX_UNSAFE_CSS_RE.search(raw):
+        return ""
+    return raw
+
+
+class _MDXHTMLSanitizer(HTMLParser):
+    """Allowlist HTML sanitizer & plain-text extractor for untrusted MDX definitions."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._html_parts: list[str] = []
+        self._plain_parts: list[str] = []
+        self._drop_stack: list[str] = []
+        self._rt_depth: int = 0
+        self._open_tags: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._drop_stack:
+            if t in _MDX_DROP_CONTENT_TAGS:
+                self._drop_stack.append(t)
+            return
+        if t in _MDX_DROP_CONTENT_TAGS:
+            self._drop_stack.append(t)
+            return
+        if t == "rt":
+            self._rt_depth += 1
+        if t in _MDX_BLOCK_BREAK_TAGS:
+            self._plain_parts.append("\n")
+        if t not in _MDX_ALLOWED_TAGS:
+            return
+
+        safe_attrs: list[str] = []
+        for attr_name, attr_val in attrs:
+            if not attr_name:
+                continue
+            k = attr_name.lower()
+            if k.startswith("on"):
+                continue
+            v = "" if attr_val is None else attr_val
+            if k in _MDX_GLOBAL_ALLOWED_ATTRS or (k.startswith("data-") and len(k) > 5):
+                safe_attrs.append(f'{k}="{html.escape(v, quote=True)}"')
+            elif k == "style":
+                clean_style = _sanitize_mdx_style(v)
+                if clean_style:
+                    safe_attrs.append(f'style="{html.escape(clean_style, quote=True)}"')
+            elif k == "href" and t == "a":
+                clean_url = _sanitize_mdx_url(v, allow_sound_entry=True)
+                if clean_url:
+                    safe_attrs.append(f'href="{html.escape(clean_url, quote=True)}"')
+            elif k == "src" and t == "img":
+                clean_url = _sanitize_mdx_url(v, allow_sound_entry=False)
+                if clean_url:
+                    safe_attrs.append(f'src="{html.escape(clean_url, quote=True)}"')
+            elif k == "alt" and t == "img":
+                safe_attrs.append(f'alt="{html.escape(v, quote=True)}"')
+
+        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
+        if t in _MDX_VOID_TAGS:
+            self._html_parts.append(f"<{t}{attr_str}>")
+        else:
+            self._html_parts.append(f"<{t}{attr_str}>")
+            self._open_tags.append(t)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _MDX_DROP_CONTENT_TAGS:
+            return
+        self.handle_starttag(tag, attrs)
+        if t not in _MDX_VOID_TAGS and self._open_tags and self._open_tags[-1] == t:
+            self._open_tags.pop()
+            self._html_parts.append(f"</{t}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._drop_stack:
+            if t in self._drop_stack:
+                while self._drop_stack:
+                    popped = self._drop_stack.pop()
+                    if popped == t:
+                        break
+            return
+        if t == "rt" and self._rt_depth > 0:
+            self._rt_depth -= 1
+        if t in _MDX_BLOCK_BREAK_TAGS:
+            self._plain_parts.append("\n")
+        if t in _MDX_ALLOWED_TAGS and t not in _MDX_VOID_TAGS and t in self._open_tags:
+            while self._open_tags:
+                popped = self._open_tags.pop()
+                self._html_parts.append(f"</{popped}>")
+                if popped == t:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._drop_stack or not data:
+            return
+        self._html_parts.append(html.escape(data, quote=False))
+        if self._rt_depth == 0:
+            self._plain_parts.append(data)
+
+    def finalize(self) -> tuple[list[str], str]:
+        while self._open_tags:
+            self._html_parts.append(f"</{self._open_tags.pop()}>")
+        cleaned_html = "".join(self._html_parts).strip()
+        plain_src = "".join(self._plain_parts)
+        lines: list[str] = []
+        for raw_line in plain_src.splitlines():
+            line = re.sub(r"\s+", " ", raw_line).strip()
+            if line:
+                lines.append(line)
+        safe_html = f'<div class="mdx-entry">{cleaned_html}</div>' if cleaned_html else ""
+        return lines, safe_html
 
 # Common Japanese dictionary reading patterns in MDX HTML/text
 _READING_HEAD_RE = re.compile(r"^([\u3040-\u309f\u30a0-\u30ffー・‐\-\s]{1,30})\s*[【〔《（「]")
@@ -252,27 +504,13 @@ def extract_mdx_reading(headword: str, raw_html: str, plain_text: str) -> str:
 
 
 def sanitize_mdx_html(raw_html: str) -> tuple[list[str], str]:
-    """Convert raw MDX entry HTML into (plain_lines, safe_html) for Lapis Glossary."""
-    cleaned = _STYLE_SCRIPT_RE.sub("", raw_html)
-    cleaned = _DOC_WRAPPER_RE.sub("", cleaned)
-    cleaned = _LINK_TAG_RE.sub("", cleaned)
-    cleaned = _ON_EVENT_RE.sub("", cleaned)
-    cleaned = re.sub(r'(?i)(href|src)\s*=\s*["\']\s*javascript:[^"\']*["\']', "", cleaned)
-
-    # Plain-text lines (drop <rt> furigana annotations so summaries stay readable)
-    plain_src = _RT_TAG_RE.sub("", cleaned)
-    plain_src = _BLOCK_BREAK_RE.sub("\n", plain_src)
-    plain_src = _HTML_TAG_RE.sub("", plain_src)
-    plain_src = html.unescape(plain_src)
-
-    lines: list[str] = []
-    for raw_line in plain_src.splitlines():
-        line = re.sub(r"\s+", " ", raw_line).strip()
-        if line:
-            lines.append(line)
-
-    safe_html = f'<div class="mdx-entry">{cleaned.strip()}</div>' if cleaned.strip() else ""
-    return lines, safe_html
+    """Convert raw MDX entry HTML into (plain_lines, safe_html) using an allowlist parser."""
+    if not raw_html:
+        return [], ""
+    parser = _MDXHTMLSanitizer()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.finalize()
 
 
 def _hiragana_to_katakana(text: str) -> str:
@@ -467,7 +705,7 @@ class _BaseMDictReader:
 
     @staticmethod
     def _parse_header_attrs(header_xml: str) -> dict[str, str]:
-        return {k: v for k, v in _ATTR_RE.findall(header_xml)}
+        return {k: (v1 or v2) for k, v1, v2 in _ATTR_RE.findall(header_xml)}
 
     def _read_number(self, data: bytes, pos: int) -> tuple[int, int]:
         val = struct.unpack_from(self._number_format, data, pos)[0]

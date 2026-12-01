@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Hiroba Companion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Japanese hover-scan & text-selection mining companion for Hiroba (Anki Lapis + Yomitan).",
   "icons": {
     "16": "icons/icon16.png",

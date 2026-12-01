@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import signal
+import threading
 from typing import Any
 
 import gi
@@ -56,6 +57,8 @@ class HirobaApplication(Adw.Application):
         self._bridge_host: str = self.config.bridge_host
         self._bridge_port: int = self.config.bridge_port
         self._bridge_enabled: bool = self.config.bridge_enabled
+        self._bridge_token: str = self.config.bridge_token
+        self._services_lock = threading.RLock()
 
         self._register_app_actions()
         self._install_unix_signal_handlers()
@@ -237,6 +240,7 @@ class HirobaApplication(Adw.Application):
         self._bridge_enabled = bool(self.config.bridge_enabled)
         self._bridge_host = self.config.bridge_host
         self._bridge_port = int(self.config.bridge_port)
+        self._bridge_token = self.config.bridge_token
 
         if not self._bridge_enabled:
             return
@@ -252,6 +256,7 @@ class HirobaApplication(Adw.Application):
                 on_capture=self._bridge_on_capture,
                 on_quick_add=self._bridge_on_quick_add,
                 on_action=self._bridge_on_action,
+                auth_token=self._bridge_token,
             )
             bridge.start()
             self.services.bridge = bridge
@@ -259,27 +264,29 @@ class HirobaApplication(Adw.Application):
             logger.warning("Failed to start BridgeServer on %s:%s: %s", self._bridge_host, self._bridge_port, exc)
 
     def _on_config_changed(self, new_config: AppConfig) -> None:
-        self.config = new_config
-        if self.services is None:
-            return
-        self.services.config = new_config
-        self.services.anki = self._build_anki_client()
-        self.services.llm = self._build_llm_client()
-        self.services.audio = self._build_audio_service()
-        if self.services.lookup_engine is not None and hasattr(
-            self.services.lookup_engine, "use_morphological"
-        ):
-            self.services.lookup_engine.use_morphological = bool(
-                new_config.use_morphological_tokenizer
-            )
+        with self._services_lock:
+            self.config = new_config
+            if self.services is None:
+                return
+            self.services.config = new_config
+            self.services.anki = self._build_anki_client()
+            self.services.llm = self._build_llm_client()
+            self.services.audio = self._build_audio_service()
+            if self.services.lookup_engine is not None and hasattr(
+                self.services.lookup_engine, "use_morphological"
+            ):
+                self.services.lookup_engine.use_morphological = bool(
+                    new_config.use_morphological_tokenizer
+                )
 
-        bridge_changed = (
-            bool(new_config.bridge_enabled) != self._bridge_enabled
-            or new_config.bridge_host != self._bridge_host
-            or int(new_config.bridge_port) != self._bridge_port
-        )
-        if bridge_changed:
-            self._start_or_update_bridge()
+            bridge_changed = (
+                bool(new_config.bridge_enabled) != self._bridge_enabled
+                or new_config.bridge_host != self._bridge_host
+                or int(new_config.bridge_port) != self._bridge_port
+                or (new_config.bridge_token or "") != (self._bridge_token or "")
+            )
+            if bridge_changed:
+                self._start_or_update_bridge()
         self._sync_tray_and_hold()
 
     # ------------------------------------------------------------------
@@ -393,13 +400,17 @@ class HirobaApplication(Adw.Application):
     # ------------------------------------------------------------------
 
     def _bridge_lookup(self, text: str) -> LookupResult:
-        if self.services and self.services.lookup_engine is not None:
-            return self.services.lookup_engine.lookup(text)
+        with self._services_lock:
+            engine = self.services.lookup_engine if self.services else None
+        if engine is not None:
+            return engine.lookup(text)
         return LookupResult(query=text)
 
     def _bridge_lookup_prefix(self, text: str, offset: int = 0) -> LookupResult:
-        if self.services and self.services.lookup_engine is not None:
-            return self.services.lookup_engine.lookup_sentence_prefix(text, offset)
+        with self._services_lock:
+            engine = self.services.lookup_engine if self.services else None
+        if engine is not None:
+            return engine.lookup_sentence_prefix(text, offset)
         return LookupResult(query=text[offset:] if 0 < offset < len(text) else text)
 
     def _bridge_on_capture(self, payload: CapturePayload) -> None:
@@ -422,7 +433,14 @@ class HirobaApplication(Adw.Application):
         return False
 
     def _bridge_on_quick_add(self, payload: CapturePayload) -> dict[str, Any]:
-        if self.services is None or self.services.anki is None:
+        with self._services_lock:
+            services = self.services
+            cfg = self.config
+            anki = services.anki if services is not None else None
+            lookup_engine = services.lookup_engine if services is not None else None
+            llm = services.llm if services is not None else None
+
+        if services is None or anki is None:
             return {"ok": False, "error": "AnkiConnect 未初始化"}
 
         expr = (payload.expression or "").strip()
@@ -441,13 +459,13 @@ class HirobaApplication(Adw.Application):
         part_of_speech = ""
         lang = (
             detect_language(expr or payload.sentence)
-            if self.config.auto_detect_language
+            if cfg.auto_detect_language
             else "ja"
         )
 
-        if self.services.lookup_engine is not None:
+        if lookup_engine is not None:
             try:
-                res = self.services.lookup_engine.lookup(expr)
+                res = lookup_engine.lookup(expr)
                 if not reading and res.suggested_reading:
                     reading = res.suggested_reading
                 if not definition:
@@ -455,7 +473,7 @@ class HirobaApplication(Adw.Application):
                         definition = summarize_entry_text(
                             res.exact_entries[0],
                             sentence=(payload.sentence or "").strip(),
-                            use_external_tagger=bool(self.config.use_english_pos_tagger),
+                            use_external_tagger=bool(cfg.use_english_pos_tagger),
                         )
                     elif res.components:
                         definition = summarize_compound_result(res)
@@ -466,7 +484,7 @@ class HirobaApplication(Adw.Application):
                             res.exact_entries,
                             word=expr,
                             sentence=(payload.sentence or "").strip(),
-                            use_external_tagger=bool(self.config.use_english_pos_tagger),
+                            use_external_tagger=bool(cfg.use_english_pos_tagger),
                         )
                 if lang == "ja":
                     pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
@@ -482,19 +500,19 @@ class HirobaApplication(Adw.Application):
             elif payload.is_sentence:
                 card_type = CardType.SENTENCE
             else:
-                card_type = CardType(self.config.default_card_type)
+                card_type = CardType(cfg.default_card_type)
         except ValueError:
             card_type = CardType.VOCAB
 
         target_deck = (
-            (self.config.english_deck or "english")
+            (cfg.english_deck or "english")
             if lang == "en"
-            else (self.config.default_deck or "japanese")
+            else (cfg.default_deck or "japanese")
         )
         target_model = (
-            (self.config.english_model or "Hiroba English")
+            (cfg.english_model or "Hiroba English")
             if lang == "en"
-            else (self.config.default_model or "Lapis")
+            else (cfg.default_model or "Lapis")
         )
         misc_parts = [p for p in (payload.title.strip(), payload.url.strip()) if p]
         draft = LapisNoteDraft(
@@ -512,25 +530,25 @@ class HirobaApplication(Adw.Application):
             frequency=freq_html,
             freq_sort=freq_sort,
             misc_info=" · ".join(misc_parts),
-            tags=list(self.config.default_tags or ["hiroba"]),
+            tags=list(cfg.default_tags or ["hiroba"]),
             language=lang,
             part_of_speech=part_of_speech,
         )
         try:
-            note_id = self.services.anki.add_lapis_note(draft)
+            note_id = anki.add_lapis_note(draft)
             # Optional background LLM pitch enrichment for Japanese words when no pitch dict matched
             if (
-                self.config.llm_auto_pitch_after_add
+                cfg.llm_auto_pitch_after_add
                 and lang == "ja"
                 and card_type != CardType.SENTENCE
                 and not pitch_pos
-                and self.services.llm is not None
-                and hasattr(self.services.llm, "analyze_pitch")
-                and hasattr(self.services.anki, "update_note_fields")
+                and llm is not None
+                and hasattr(llm, "analyze_pitch")
+                and hasattr(anki, "update_note_fields")
                 and (
-                    (self.config.llm_api_key or "").strip()
+                    (cfg.llm_api_key or "").strip()
                     or any(
-                        h in (self.config.llm_base_url or "").lower()
+                        h in (cfg.llm_base_url or "").lower()
                         for h in ("127.0.0.1", "localhost", "::1")
                     )
                 )
@@ -540,13 +558,13 @@ class HirobaApplication(Adw.Application):
 
                 def _enrich() -> None:
                     try:
-                        hint, is_va = self.services.llm.analyze_pitch(
+                        hint, is_va = llm.analyze_pitch(
                             expr, reading=reading, sentence=(payload.sentence or "").strip()
                         )
                         entries = safe_parse_pitch_hint(hint, reading=reading, source="AI", is_verb_or_adj=is_va)
                         p_html, p_cat = safe_format_pitch_fields(entries, reading, is_verb_or_adj=is_va)
                         if p_html:
-                            self.services.anki.update_note_fields(
+                            anki.update_note_fields(
                                 note_id,
                                 {"PitchPosition": p_html, "PitchCategories": p_cat},
                                 model_name=draft.model_name,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import io
 import json
 import logging
@@ -404,7 +405,7 @@ class LLMClient:
                 reading=reading_hint.strip(),
                 furigana="",
                 main_definition=cleaned,
-                glossary_html=f"<div>{cleaned}</div>" if cleaned else "",
+                glossary_html=f"<div>{html.escape(cleaned)}</div>" if cleaned else "",
                 sentence_translation=cleaned if is_sentence else "",
                 sentence_furigana="",
                 pitch_hint="",
