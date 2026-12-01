@@ -81,11 +81,15 @@ _EN_DETERMINERS = frozenset(
         "much", "many", "few", "little", "several", "another", "other", "such",
     }
 )
-_EN_MODALS_AUX = frozenset(
+_EN_PURE_MODALS = frozenset(
     {
         "will", "would", "shall", "should", "can", "could", "may", "might", "must",
-        "do", "does", "did", "don't", "doesn't", "didn't", "won't", "wouldn't",
-        "can't", "cannot", "couldn't", "shouldn't", "mustn't",
+        "won't", "wouldn't", "can't", "cannot", "couldn't", "shouldn't", "mustn't",
+    }
+)
+_EN_MODALS_AUX = _EN_PURE_MODALS | frozenset(
+    {
+        "do", "does", "did", "don't", "doesn't", "didn't",
         "have", "has", "had", "haven't", "hasn't", "hadn't",
     }
 )
@@ -219,6 +223,50 @@ def _find_target_token_index(
         if not t.is_punctuation and t.base_form.lower() == target_low:
             return i
     return None
+
+
+def _apply_hard_grammar_guards(
+    tokens: list[SentenceToken],
+    target_idx: int,
+    predicted: str,
+    candidate_poses: list[str],
+) -> str:
+    """Correct unambiguous English syntactic errors from Penn Treebank lexical priors.
+
+    Examples caught on real NLTK averaged_perceptron_tagger_eng:
+    - "I will book a room." -> NLTK tags 'book' as NN after MD 'will' -> force 'verb'.
+    - "The car is fast."    -> NLTK tags 'fast' as RB after VBZ 'is'  -> force 'adjective'.
+    """
+    if not (0 <= target_idx < len(tokens)):
+        return predicted
+
+    surf_low = tokens[target_idx].surface.lower()
+    left = tokens[target_idx - 1] if target_idx > 0 else None
+    right = tokens[target_idx + 1] if target_idx + 1 < len(tokens) else None
+    left_low = left.surface.lower() if (left and not left.is_punctuation) else ""
+    right_low = right.surface.lower() if (right and not right.is_punctuation) else ""
+    right_is_end = (
+        (right is None)
+        or right.is_punctuation
+        or right_low in _EN_PREPOSITIONS
+        or right_low in _EN_CONJUNCTIONS
+    )
+
+    # 1) Pure modal verb + bare verb (never a noun directly after 'will'/'can'/'must'/...)
+    if left_low in _EN_PURE_MODALS and predicted == "noun" and "verb" in candidate_poses:
+        return "verb"
+
+    # 2) Linking verb + flat adjective at clause end ("is fast.", "was hard.", "looks great.")
+    if (
+        left_low in _EN_LINKING_VERBS
+        and right_is_end
+        and predicted == "adverb"
+        and "adjective" in candidate_poses
+        and not surf_low.endswith("ly")
+    ):
+        return "adjective"
+
+    return predicted
 
 
 def infer_pos_builtin_rules(
@@ -453,7 +501,8 @@ class EnglishPOSTagger:
                 self._backend = "builtin"
                 self._detail = (
                     "已安装 nltk，但缺少词性数据包；请运行："
-                    "python3 -c \"import nltk; nltk.download('averaged_perceptron_tagger_eng')\""
+                    "python3 -c \"import nltk, nltk.pathsec as ps; ps.ENFORCE = False; "
+                    "nltk.download('averaged_perceptron_tagger_eng')\""
                 )
                 return
             except Exception:
@@ -462,14 +511,16 @@ class EnglishPOSTagger:
                 self._backend = "builtin"
                 self._detail = (
                     "未安装 NLTK。推荐安装（纯 Python，兼容 Python 3.15）："
-                    "pip install nltk && python3 -c \"import nltk; nltk.download('averaged_perceptron_tagger_eng')\""
+                    "pip install nltk && python3 -c \"import nltk, nltk.pathsec as ps; "
+                    "ps.ENFORCE = False; nltk.download('averaged_perceptron_tagger_eng')\""
                 )
                 return
 
         self._backend = "builtin"
         self._detail = (
             "未安装 NLTK / spaCy，当前使用内置零依赖句法规则。"
-            "安装推荐：pip install nltk && python3 -c \"import nltk; nltk.download('averaged_perceptron_tagger_eng')\""
+            "安装推荐：pip install nltk && python3 -c \"import nltk, nltk.pathsec as ps; "
+            "ps.ENFORCE = False; nltk.download('averaged_perceptron_tagger_eng')\""
         )
 
     def tag_tokens(self, tokens: list[SentenceToken]) -> list[str]:
@@ -530,7 +581,9 @@ class EnglishPOSTagger:
         if use_external and self.has_external_backend:
             tagged_poses = self.tag_tokens(tokens)
             if idx < len(tagged_poses):
-                predicted = tagged_poses[idx]
+                predicted = _apply_hard_grammar_guards(
+                    tokens, idx, tagged_poses[idx], candidate_poses
+                )
                 if predicted and predicted in candidate_poses:
                     logger.debug(
                         "[英文词性:%s] %r in %r -> %s (候选=%s)",

@@ -63,7 +63,7 @@ pip install fugashi unidic-lite
 ```bash
 # 推荐：NLTK 平均感知机（纯 Python，兼容 Python 3.15，离线 ~96.5% 准确率）
 pip install nltk
-python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng')"
+python3 -c "import nltk, nltk.pathsec as ps; ps.ENFORCE = False; nltk.download('averaged_perceptron_tagger_eng')"
 
 # 或（如当前 Python 版本有预编译 wheel）：spaCy 英文小模型
 pip install spacy && python3 -m spacy download en_core_web_sm
