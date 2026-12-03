@@ -170,6 +170,7 @@ class DictionaryInfo:
     meta_count: int = 0
     source_type: str = "yomitan"  # "yomitan" | "mdx"
     source_path: str = ""
+    language: str = "all"  # "ja" | "en" | "all"
 
 
 @dataclass

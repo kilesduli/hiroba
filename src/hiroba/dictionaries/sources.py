@@ -12,9 +12,19 @@ class DictionarySource(Protocol):
     @property
     def source_type(self) -> str: ...
 
-    def find_terms_by_expressions(self, expressions: Iterable[str]) -> list[dict[str, Any]]: ...
+    def find_terms_by_expressions(
+        self,
+        expressions: Iterable[str],
+        *,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]: ...
 
-    def find_terms_by_readings(self, readings_hira: Iterable[str]) -> list[dict[str, Any]]: ...
+    def find_terms_by_readings(
+        self,
+        readings_hira: Iterable[str],
+        *,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]: ...
 
     def extract_resource(
         self,
@@ -33,12 +43,17 @@ class MdxDictionarySource:
     def __init__(self, db: Any) -> None:
         self._db = db
 
-    def find_terms_by_expressions(self, expressions: Iterable[str]) -> list[dict[str, Any]]:
+    def find_terms_by_expressions(
+        self,
+        expressions: Iterable[str],
+        *,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]:
         unique = list(dict.fromkeys(e for e in expressions if e))
         if not unique:
             return []
         results: list[dict[str, Any]] = []
-        for dict_id, title, priority, reader in self._db._get_enabled_mdx_sources():
+        for dict_id, title, priority, reader in self._db._get_enabled_mdx_sources(language=language):
             seq = 0
             for expr in unique:
                 for hit in reader.lookup_exact(expr):
@@ -48,12 +63,17 @@ class MdxDictionarySource:
                     seq += 1
         return results
 
-    def find_terms_by_readings(self, readings_hira: Iterable[str]) -> list[dict[str, Any]]:
+    def find_terms_by_readings(
+        self,
+        readings_hira: Iterable[str],
+        *,
+        language: str | None = None,
+    ) -> list[dict[str, Any]]:
         unique = list(dict.fromkeys(r for r in readings_hira if r))
         if not unique:
             return []
         results: list[dict[str, Any]] = []
-        for dict_id, title, priority, reader in self._db._get_enabled_mdx_sources():
+        for dict_id, title, priority, reader in self._db._get_enabled_mdx_sources(language=language):
             seq = 0
             for kana in unique:
                 for hit in reader.lookup_by_kana(kana):

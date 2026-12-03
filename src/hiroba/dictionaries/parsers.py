@@ -356,11 +356,11 @@ class OaldpeEntryParser(DictionaryEntryParser):
                 sections_by_pos[pos] = POSSection(pos=pos, definitions=[], dictionary=dict_name)
                 order.append(pos)
             sec = sections_by_pos[pos]
-            extractor = _OaldpeDefExtractor(limit=4)
+            extractor = _OaldpeDefExtractor(limit=30)
             extractor.feed(chunk)
             extractor.close()
             for d_clean in extractor.finish():
-                if d_clean and d_clean not in sec.definitions and len(sec.definitions) < 4:
+                if d_clean and d_clean not in sec.definitions and len(sec.definitions) < 30:
                     sec.definitions.append(d_clean)
 
         audio_refs = self._extract_audio_refs(g_html, entry.expression, dict_name)
@@ -411,7 +411,7 @@ class LdoceEntryParser(DictionaryEntryParser):
     )
     _PORTRAIT_RE = re.compile(r'<span\s+class="portrait"[^>]*>.*?</span>', re.IGNORECASE | re.DOTALL)
     _DEF_RE = re.compile(
-        r'<span\s+class="DEF\b[^"]*"[^>]*>.*?(?=<a\s+class="speaker|<span\s+class="(?:EXAMPLE|EXA|GRAM|COLLO|PROPFORM)|<div\s+class="(?:Subsense|Sense|newline)|$)',
+        r'<span\s+class="DEF\b[^"]*"[^>]*>.*?(?=<a\s+class="speaker|<span\s+class="(?:EXAMPLE|EXA|GRAM|COLLO|PROPFORM|THES|SIGNPOST|FREQ|ACTIV)|<div\s+class="(?:Subsense|Sense|newline|ThesBox|ColloBox|SpokenSect|F2NBox)|$)',
         re.IGNORECASE | re.DOTALL,
     )
 
@@ -437,9 +437,9 @@ class LdoceEntryParser(DictionaryEntryParser):
                 sections_by_pos[pos] = POSSection(pos=pos, definitions=[], dictionary=dict_name)
                 order.append(pos)
             sec = sections_by_pos[pos]
-            for raw_def in self._DEF_RE.findall(chunk)[:4]:
+            for raw_def in self._DEF_RE.findall(chunk)[:30]:
                 d_clean = clean_html_fragment(raw_def)
-                if d_clean and d_clean not in sec.definitions and len(sec.definitions) < 4:
+                if d_clean and d_clean not in sec.definitions and len(sec.definitions) < 30:
                     sec.definitions.append(d_clean)
 
         audio_refs = self._extract_audio_refs(g_html, dict_name)
@@ -685,7 +685,7 @@ class DictionaryParserRegistry:
                     order.append(sec.pos)
                 target = sections_by_pos[sec.pos]
                 for d in sec.definitions:
-                    if d and d not in target.definitions and len(target.definitions) < 4:
+                    if d and d not in target.definitions and len(target.definitions) < 30:
                         target.definitions.append(d)
             for ref in parsed.audio_refs:
                 key = f"{ref.dictionary}::{ref.uri}"

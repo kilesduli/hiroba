@@ -62,6 +62,49 @@ def safe_format_frequency_fields(freqs: list[FrequencyEntry]) -> tuple[str, str]
     return format_frequency_fields(freqs)
 
 
+def get_selectable_english_senses(
+    entry: TermEntry,
+    *,
+    sentence: str = "",
+    use_external_tagger: bool = True,
+) -> tuple[str | None, list[Any]]:
+    """Return ``(matched_pos, ranked_sections)`` with ALL parsed senses for interactive picking."""
+    from hiroba.dictionaries.parsers import parse_term_entry
+    from hiroba.language import (
+        detect_language,
+        infer_english_pos_in_sentence,
+        rank_english_pos_sections,
+    )
+
+    if detect_language(entry.expression) != "en":
+        return None, []
+
+    parsed = parse_term_entry(entry)
+    non_empty = [s for s in parsed.sections if s.pos and s.definitions]
+    if not non_empty:
+        return None, []
+
+    sent_clean = (sentence or "").strip()
+    matched_pos: str | None = None
+    if len(non_empty) == 1:
+        matched_pos = non_empty[0].pos
+    elif sent_clean:
+        matched_pos = infer_english_pos_in_sentence(
+            entry.expression,
+            sent_clean,
+            [s.pos for s in non_empty],
+            use_external_tagger=use_external_tagger,
+        )
+
+    ranked = rank_english_pos_sections(
+        non_empty,
+        word=entry.expression,
+        sentence=sent_clean,
+        use_external_tagger=use_external_tagger,
+    )
+    return matched_pos, ranked
+
+
 def summarize_entry_text(
     entry: TermEntry,
     max_items: int = 3,
@@ -110,7 +153,7 @@ def summarize_entry_text(
             sentence=sent_clean,
             use_external_tagger=use_external_tagger,
         )
-        per_pos = 1 if len(ranked) > 1 else max_items
+        per_pos = 2 if len(ranked) > 1 else max_items
         summary = format_english_sections_summary(ranked, max_defs_per_pos=per_pos)
         if summary:
             return summary

@@ -113,6 +113,7 @@ class DictionaryDatabase:
                     meta_count INTEGER NOT NULL DEFAULT 0,
                     source_type TEXT NOT NULL DEFAULT 'yomitan',
                     source_path TEXT NOT NULL DEFAULT '',
+                    language TEXT NOT NULL DEFAULT 'all',
                     imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
 
@@ -173,7 +174,41 @@ class DictionaryDatabase:
                 cur.execute(
                     "ALTER TABLE dictionaries ADD COLUMN source_path TEXT NOT NULL DEFAULT ''"
                 )
+            if "language" not in cols:
+                cur.execute(
+                    "ALTER TABLE dictionaries ADD COLUMN language TEXT NOT NULL DEFAULT 'all'"
+                )
+                self._backfill_dictionary_languages(cur)
             self._conn.commit()
+
+    def _backfill_dictionary_languages(self, cur: sqlite3.Cursor) -> None:
+        """Auto-classify existing dictionaries during one-time migration to language column."""
+        from hiroba.language import infer_dictionary_language
+
+        rows = cur.execute(
+            "SELECT id, title, description, source_type, source_path FROM dictionaries"
+        ).fetchall()
+        for row in rows:
+            dict_id = int(row["id"])
+            src_type = str(row["source_type"] or "yomitan")
+            samples: list[str] = []
+            if src_type == "yomitan":
+                sample_rows = cur.execute(
+                    "SELECT expression FROM terms WHERE dict_id = ? LIMIT 60",
+                    (dict_id,),
+                ).fetchall()
+                samples = [str(r["expression"]) for r in sample_rows]
+            lang = infer_dictionary_language(
+                str(row["title"] or ""),
+                description=str(row["description"] or ""),
+                source_path=str(row["source_path"] or ""),
+                source_type=src_type,
+                sample_expressions=samples,
+            )
+            cur.execute(
+                "UPDATE dictionaries SET language = ? WHERE id = ?",
+                (lang, dict_id),
+            )
 
     def __enter__(self) -> "DictionaryDatabase":
         return self
@@ -199,6 +234,8 @@ class DictionaryDatabase:
             self._conn.close()
 
     def _row_to_dict_info(self, row: sqlite3.Row) -> DictionaryInfo:
+        from hiroba.language import normalize_dictionary_language
+
         keys = row.keys()
         return DictionaryInfo(
             id=int(row["id"]),
@@ -213,6 +250,7 @@ class DictionaryDatabase:
             meta_count=int(row["meta_count"]),
             source_type=str(row["source_type"]) if "source_type" in keys else "yomitan",
             source_path=str(row["source_path"]) if "source_path" in keys else "",
+            language=normalize_dictionary_language(str(row["language"])) if "language" in keys else "all",
         )
 
     def list_dictionaries(self) -> list[DictionaryInfo]:
@@ -222,7 +260,7 @@ class DictionaryDatabase:
                 """
                 SELECT id, title, revision, format_version, author, description,
                        enabled, priority, term_count, meta_count,
-                       source_type, source_path
+                       source_type, source_path, language
                 FROM dictionaries
                 ORDER BY priority ASC, id ASC
                 """
@@ -248,6 +286,19 @@ class DictionaryDatabase:
             self._conn.execute(
                 "UPDATE dictionaries SET priority = ? WHERE id = ?",
                 (int(priority), dict_id),
+            )
+            self._conn.commit()
+            self._mutation_version += 1
+
+    def set_language(self, dict_id: int, language: str) -> None:
+        """Assign dictionary language bucket (``'ja'``, ``'en'``, or ``'all'``)."""
+        from hiroba.language import normalize_dictionary_language
+
+        norm = normalize_dictionary_language(language)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE dictionaries SET language = ? WHERE id = ?",
+                (norm, dict_id),
             )
             self._conn.commit()
             self._mutation_version += 1
@@ -288,8 +339,11 @@ class DictionaryDatabase:
         self,
         mdx_path: Path | str,
         progress_cb: Callable[[float, str], None] | None = None,
+        *,
+        language: str | None = None,
     ) -> DictionaryInfo:
         """Register a local MDict (.mdx) file for direct on-demand reading without duplicating entries."""
+        from hiroba.language import infer_dictionary_language, normalize_dictionary_language
         from hiroba.mdx.reader import MDXReader
 
         path = Path(mdx_path).resolve()
@@ -305,15 +359,35 @@ class DictionaryDatabase:
         meta = reader.metadata
         report(0.85, f"正在注册 {meta.title} ({meta.entry_count:,} 词条)...")
 
+        inferred_lang = (
+            normalize_dictionary_language(language)
+            if language is not None
+            else infer_dictionary_language(
+                meta.title,
+                description=meta.description,
+                source_path=str(path),
+                source_type="mdx",
+            )
+        )
+
         with self._lock:
             with self._conn:
                 # Replace existing registration for the same MDX path if re-added
                 existing = self._conn.execute(
-                    "SELECT id FROM dictionaries WHERE source_type = 'mdx' AND source_path = ?",
+                    "SELECT id, language FROM dictionaries WHERE source_type = 'mdx' AND source_path = ?",
                     (str(path),),
                 ).fetchone()
                 if existing is not None:
                     dict_id = int(existing["id"])
+                    eff_lang = (
+                        normalize_dictionary_language(language)
+                        if language is not None
+                        else (
+                            normalize_dictionary_language(str(existing["language"]))
+                            if str(existing["language"] or "") in ("ja", "en")
+                            else inferred_lang
+                        )
+                    )
                     old_reader = self._mdx_readers.pop(dict_id, None)
                     if old_reader is not None:
                         old_reader.close()
@@ -321,7 +395,7 @@ class DictionaryDatabase:
                         """
                         UPDATE dictionaries
                         SET title = ?, revision = ?, format_version = ?, description = ?,
-                            term_count = ?, enabled = 1
+                            term_count = ?, enabled = 1, language = ?
                         WHERE id = ?
                         """,
                         (
@@ -330,6 +404,7 @@ class DictionaryDatabase:
                             int(meta.version),
                             meta.description,
                             meta.entry_count,
+                            eff_lang,
                             dict_id,
                         ),
                     )
@@ -343,8 +418,8 @@ class DictionaryDatabase:
                         INSERT INTO dictionaries (
                             title, revision, format_version, author, description,
                             enabled, priority, term_count, meta_count,
-                            source_type, source_path
-                        ) VALUES (?, ?, ?, '', ?, 1, ?, ?, 0, 'mdx', ?)
+                            source_type, source_path, language
+                        ) VALUES (?, ?, ?, '', ?, 1, ?, ?, 0, 'mdx', ?, ?)
                         """,
                         (
                             meta.title,
@@ -354,6 +429,7 @@ class DictionaryDatabase:
                             next_priority,
                             meta.entry_count,
                             str(path),
+                            inferred_lang,
                         ),
                     )
                     dict_id = int(cur.lastrowid)
@@ -364,7 +440,7 @@ class DictionaryDatabase:
                     """
                     SELECT id, title, revision, format_version, author, description,
                            enabled, priority, term_count, meta_count,
-                           source_type, source_path
+                           source_type, source_path, language
                     FROM dictionaries
                     WHERE id = ?
                     """,
@@ -416,19 +492,36 @@ class DictionaryDatabase:
         report(1.0, f"扫描完成：挂载 {len(mounted)} 本 MDX 词典")
         return mounted, errors
 
-    def _get_enabled_mdx_sources(self) -> list[tuple[int, str, int, Any]]:
-        """Return (dict_id, title, priority, MDXReader) for all enabled MDX files."""
+    def _get_enabled_mdx_sources(
+        self,
+        *,
+        language: str | None = None,
+    ) -> list[tuple[int, str, int, Any]]:
+        """Return (dict_id, title, priority, MDXReader) for enabled MDX files (optionally filtered by language)."""
         from hiroba.mdx.reader import MDXReader
 
+        lang_filter = (language or "").strip().lower()
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT id, title, priority, source_path
-                FROM dictionaries
-                WHERE enabled = 1 AND source_type = 'mdx' AND source_path != ''
-                ORDER BY priority ASC, id ASC
-                """
-            ).fetchall()
+            if lang_filter in ("ja", "en"):
+                rows = self._conn.execute(
+                    """
+                    SELECT id, title, priority, source_path
+                    FROM dictionaries
+                    WHERE enabled = 1 AND source_type = 'mdx' AND source_path != ''
+                      AND language IN (?, 'all')
+                    ORDER BY priority ASC, id ASC
+                    """,
+                    (lang_filter,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, title, priority, source_path
+                    FROM dictionaries
+                    WHERE enabled = 1 AND source_type = 'mdx' AND source_path != ''
+                    ORDER BY priority ASC, id ASC
+                    """
+                ).fetchall()
 
         sources: list[tuple[int, str, int, Any]] = []
         for row in rows:
@@ -705,6 +798,7 @@ class DictionaryDatabase:
 
                 # Term banks (v1, v2, v3): decompress/parse outside lock, insert per-bank under brief lock
                 term_count = 0
+                sample_expressions: list[str] = []
                 for tb in term_banks:
                     raw_terms = json.loads(zf.read(tb).decode("utf-8"))
                     batch: list[tuple[Any, ...]] = []
@@ -713,6 +807,8 @@ class DictionaryDatabase:
                             if not isinstance(item, list) or len(item) < 5:
                                 continue
                             expr = str(item[0])
+                            if len(sample_expressions) < 60 and expr:
+                                sample_expressions.append(expr)
                             reading = str(item[1] or "")
                             def_tags = str(item[2] or "")
                             rules = str(item[3] or "")
@@ -824,22 +920,31 @@ class DictionaryDatabase:
                         f"Imported {mb.rsplit('/', 1)[-1]} ({meta_count} meta)",
                     )
 
+                from hiroba.language import infer_dictionary_language
+
+                inferred_lang = infer_dictionary_language(
+                    title,
+                    description=description,
+                    source_path=str(zip_path),
+                    source_type="yomitan",
+                    sample_expressions=sample_expressions,
+                )
                 with self._lock:
                     with self._conn:
                         self._conn.execute(
                             """
                             UPDATE dictionaries
-                            SET enabled = 1, term_count = ?, meta_count = ?
+                            SET enabled = 1, term_count = ?, meta_count = ?, language = ?
                             WHERE id = ?
                             """,
-                            (term_count, meta_count, dict_id),
+                            (term_count, meta_count, inferred_lang, dict_id),
                         )
                     self._mutation_version += 1
                     row_out = self._conn.execute(
                         """
                         SELECT id, title, revision, format_version, author, description,
                                enabled, priority, term_count, meta_count,
-                               source_type, source_path
+                               source_type, source_path, language
                         FROM dictionaries
                         WHERE id = ?
                         """,
@@ -859,32 +964,55 @@ class DictionaryDatabase:
     def find_terms_by_expressions(
         self,
         expressions: Iterable[str],
+        *,
+        language: str | None = None,
     ) -> list[dict[str, Any]]:
         """Batch-fetch terms matching any expression in enabled Yomitan and MDX dictionaries."""
         unique = list(dict.fromkeys(e for e in expressions if e))
         if not unique:
             return []
 
+        lang_filter = (language or "").strip().lower()
+        use_lang = lang_filter in ("ja", "en")
+
         results: list[dict[str, Any]] = []
         with self._lock:
             for i in range(0, len(unique), _SQL_CHUNK):
                 chunk = unique[i : i + _SQL_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
-                    f"""
-                    SELECT t.id, t.dict_id, d.title AS dict_title, d.priority AS dict_priority,
-                           t.expression, t.reading, t.definition_tags, t.rules,
-                           t.score, t.glossary_json, t.sequence, t.term_tags
-                    FROM terms t
-                    JOIN dictionaries d ON d.id = t.dict_id
-                    WHERE d.enabled = 1 AND t.expression IN ({placeholders})
-                    ORDER BY d.priority ASC, t.score DESC, t.sequence ASC, t.id ASC
-                    """,
-                    chunk,
-                ).fetchall()
+                if use_lang:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT t.id, t.dict_id, d.title AS dict_title, d.priority AS dict_priority,
+                               t.expression, t.reading, t.definition_tags, t.rules,
+                               t.score, t.glossary_json, t.sequence, t.term_tags
+                        FROM terms t
+                        JOIN dictionaries d ON d.id = t.dict_id
+                        WHERE d.enabled = 1 AND d.language IN (?, 'all')
+                          AND t.expression IN ({placeholders})
+                        ORDER BY d.priority ASC, t.score DESC, t.sequence ASC, t.id ASC
+                        """,
+                        [lang_filter, *chunk],
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT t.id, t.dict_id, d.title AS dict_title, d.priority AS dict_priority,
+                               t.expression, t.reading, t.definition_tags, t.rules,
+                               t.score, t.glossary_json, t.sequence, t.term_tags
+                        FROM terms t
+                        JOIN dictionaries d ON d.id = t.dict_id
+                        WHERE d.enabled = 1 AND t.expression IN ({placeholders})
+                        ORDER BY d.priority ASC, t.score DESC, t.sequence ASC, t.id ASC
+                        """,
+                        chunk,
+                    ).fetchall()
                 results.extend(dict(r) for r in rows)
 
-        mdx_rows = self.mdx_source.find_terms_by_expressions(unique)
+        mdx_rows = self.mdx_source.find_terms_by_expressions(
+            unique,
+            language=lang_filter if use_lang else None,
+        )
         if mdx_rows:
             results.extend(mdx_rows)
         if mdx_rows or len(unique) > _SQL_CHUNK:
@@ -901,33 +1029,56 @@ class DictionaryDatabase:
     def find_terms_by_readings(
         self,
         readings_hira: Iterable[str],
+        *,
+        language: str | None = None,
     ) -> list[dict[str, Any]]:
         """Batch-fetch terms matching normalized hiragana reading or expression."""
         unique = list(dict.fromkeys(r for r in readings_hira if r))
         if not unique:
             return []
 
+        lang_filter = (language or "").strip().lower()
+        use_lang = lang_filter in ("ja", "en")
+
         results: list[dict[str, Any]] = []
         with self._lock:
             for i in range(0, len(unique), _SQL_CHUNK):
                 chunk = unique[i : i + _SQL_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
-                    f"""
-                    SELECT t.id, t.dict_id, d.title AS dict_title, d.priority AS dict_priority,
-                           t.expression, t.reading, t.definition_tags, t.rules,
-                           t.score, t.glossary_json, t.sequence, t.term_tags
-                    FROM terms t
-                    JOIN dictionaries d ON d.id = t.dict_id
-                    WHERE d.enabled = 1
-                      AND (t.reading_hira IN ({placeholders}) OR t.expression_hira IN ({placeholders}))
-                    ORDER BY d.priority ASC, t.score DESC, t.sequence ASC, t.id ASC
-                    """,
-                    chunk + chunk,
-                ).fetchall()
+                if use_lang:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT t.id, t.dict_id, d.title AS dict_title, d.priority AS dict_priority,
+                               t.expression, t.reading, t.definition_tags, t.rules,
+                               t.score, t.glossary_json, t.sequence, t.term_tags
+                        FROM terms t
+                        JOIN dictionaries d ON d.id = t.dict_id
+                        WHERE d.enabled = 1 AND d.language IN (?, 'all')
+                          AND (t.reading_hira IN ({placeholders}) OR t.expression_hira IN ({placeholders}))
+                        ORDER BY d.priority ASC, t.score DESC, t.sequence ASC, t.id ASC
+                        """,
+                        [lang_filter, *chunk, *chunk],
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        f"""
+                        SELECT t.id, t.dict_id, d.title AS dict_title, d.priority AS dict_priority,
+                               t.expression, t.reading, t.definition_tags, t.rules,
+                               t.score, t.glossary_json, t.sequence, t.term_tags
+                        FROM terms t
+                        JOIN dictionaries d ON d.id = t.dict_id
+                        WHERE d.enabled = 1
+                          AND (t.reading_hira IN ({placeholders}) OR t.expression_hira IN ({placeholders}))
+                        ORDER BY d.priority ASC, t.score DESC, t.sequence ASC, t.id ASC
+                        """,
+                        chunk + chunk,
+                    ).fetchall()
                 results.extend(dict(r) for r in rows)
 
-        mdx_rows = self.mdx_source.find_terms_by_readings(unique)
+        mdx_rows = self.mdx_source.find_terms_by_readings(
+            unique,
+            language=lang_filter if use_lang else None,
+        )
         if mdx_rows:
             results.extend(mdx_rows)
         if mdx_rows or len(unique) > _SQL_CHUNK:

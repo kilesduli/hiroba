@@ -238,6 +238,7 @@ class MainWindowLookupDrawerMixin:
             self.compound_box.set_visible(False)
 
         # Render exact entries
+        self._sense_pick_buttons: list[tuple[Gtk.Button, str]] = []
         self.lookup_list_scroll.set_visible(has_exact)
         for entry in result.exact_entries[:8]:
             self.lookup_entries_box.append(self._make_entry_row(entry))
@@ -285,6 +286,8 @@ class MainWindowLookupDrawerMixin:
         )
 
     def _make_entry_row(self, entry: TermEntry) -> Gtk.Widget:
+        from hiroba.formatting import get_selectable_english_senses
+
         row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         row.add_css_class("lookup-entry-row")
 
@@ -303,21 +306,145 @@ class MainWindowLookupDrawerMixin:
 
         top.append(head_lbl)
         cur_sent = _get_text(self.sentence_view).strip()
-        if self._language_mode == "en":
-            from hiroba.language import extract_english_pos_from_entries
 
-            pos_label = extract_english_pos_from_entries(
-                [entry],
-                word=entry.expression,
+        en_matched_pos: str | None = None
+        en_sections: list[Any] = []
+        if self._language_mode == "en":
+            en_matched_pos, en_sections = get_selectable_english_senses(
+                entry,
                 sentence=cur_sent,
                 use_external_tagger=bool(self.config.use_english_pos_tagger),
             )
+            if en_matched_pos:
+                pos_label = en_matched_pos
+            elif en_sections:
+                pos_label = " · ".join(s.pos for s in en_sections)
+            else:
+                from hiroba.language import extract_english_pos_from_entries
+
+                pos_label = extract_english_pos_from_entries(
+                    [entry],
+                    word=entry.expression,
+                    sentence=cur_sent,
+                    use_external_tagger=bool(self.config.use_english_pos_tagger),
+                )
             if pos_label:
                 pos_pill = Gtk.Label(label=pos_label)
                 pos_pill.add_css_class("dict-tag")
                 top.append(pos_pill)
         top.append(dict_lbl)
         row.append(top)
+
+        if self._language_mode == "en" and en_sections:
+            if en_matched_pos:
+                primary_secs = [s for s in en_sections if s.pos == en_matched_pos]
+                extra_secs = [s for s in en_sections if s.pos != en_matched_pos]
+            else:
+                primary_secs = list(en_sections)
+                extra_secs = []
+
+            hint_txt = (
+                f"已匹配词性 [{en_matched_pos}] · 点击单条替换，点 + 追加多条"
+                if en_matched_pos
+                else "未确定唯一词性 · 已列出全部释义，点击单条替换，点 + 追加"
+            )
+            hint_lbl = Gtk.Label(label=hint_txt)
+            hint_lbl.set_halign(Gtk.Align.START)
+            hint_lbl.add_css_class("status-caption")
+            row.append(hint_lbl)
+
+            def _build_section_box(sec: Any, show_header: bool) -> Gtk.Box:
+                sec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                if show_header:
+                    hdr = Gtk.Label(label=f"[{sec.pos}] ({len(sec.definitions)} 条)")
+                    hdr.set_halign(Gtk.Align.START)
+                    hdr.add_css_class("sense-pos-header")
+                    sec_box.append(hdr)
+                for idx, d_txt in enumerate(sec.definitions, start=1):
+                    line_key = f"[{sec.pos}] {d_txt}"
+                    item_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+                    pick_lbl = Gtk.Label(label=f"{idx}. {d_txt}")
+                    pick_lbl.set_halign(Gtk.Align.START)
+                    pick_lbl.set_xalign(0.0)
+                    pick_lbl.set_wrap(True)
+                    pick_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    pick_lbl.set_hexpand(True)
+
+                    pick_btn = Gtk.Button()
+                    pick_btn.set_child(pick_lbl)
+                    pick_btn.add_css_class("flat")
+                    pick_btn.add_css_class("sense-pick-btn")
+                    pick_btn.set_hexpand(True)
+                    pick_btn.set_tooltip_text("点击将此释义填入「主要释义」并同步词性")
+                    pick_btn.connect(
+                        "clicked",
+                        lambda *_, e=entry, p=sec.pos, d=d_txt: self.select_english_sense(
+                            e, p, d, append=False
+                        ),
+                    )
+                    self._sense_pick_buttons.append((pick_btn, line_key))
+
+                    add_btn = Gtk.Button(label="+")
+                    add_btn.add_css_class("flat")
+                    add_btn.add_css_class("sense-append-btn")
+                    add_btn.set_valign(Gtk.Align.CENTER)
+                    add_btn.set_tooltip_text("追加此释义到「主要释义」（支持多选）")
+                    add_btn.connect(
+                        "clicked",
+                        lambda *_, e=entry, p=sec.pos, d=d_txt: self.select_english_sense(
+                            e, p, d, append=True
+                        ),
+                    )
+
+                    item_row.append(pick_btn)
+                    item_row.append(add_btn)
+                    sec_box.append(item_row)
+                return sec_box
+
+            show_primary_header = len(primary_secs) > 1 or bool(extra_secs)
+            for sec in primary_secs:
+                row.append(_build_section_box(sec, show_header=show_primary_header))
+
+            if extra_secs:
+                extra_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                extra_box.set_visible(False)
+                for sec in extra_secs:
+                    extra_box.append(_build_section_box(sec, show_header=True))
+
+                extra_desc = " / ".join(f"{s.pos}·{len(s.definitions)}条" for s in extra_secs)
+                toggle_btn = Gtk.Button(label=f"展开其余词性 ({extra_desc})")
+                toggle_btn.add_css_class("flat")
+                toggle_btn.add_css_class("tiny-btn")
+                toggle_btn.set_halign(Gtk.Align.START)
+
+                def _toggle_extra(btn: Gtk.Button, box: Gtk.Box = extra_box, desc: str = extra_desc) -> None:
+                    now_vis = not box.get_visible()
+                    box.set_visible(now_vis)
+                    btn.set_label("收起其余词性" if now_vis else f"展开其余词性 ({desc})")
+
+                toggle_btn.connect("clicked", _toggle_extra)
+                row.append(toggle_btn)
+                row.append(extra_box)
+
+            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            b_both = Gtk.Button(label="填入读音与摘要")
+            b_both.add_css_class("tiny-btn")
+            b_both.connect("clicked", lambda *_, e=entry: self._apply_entry_fill(e, include_reading=True))
+            actions.append(b_both)
+
+            if entry.reading:
+                b_read = Gtk.Button(label="仅填入音标")
+                b_read.add_css_class("tiny-btn")
+                b_read.connect(
+                    "clicked",
+                    lambda *_, r=entry.reading: self._set_reading_programmatic(r, auto=False),
+                )
+                actions.append(b_read)
+
+            row.append(actions)
+            self._sync_sense_pick_highlights()
+            return row
 
         summary = summarize_entry_text(
             entry,
@@ -346,6 +473,62 @@ class MainWindowLookupDrawerMixin:
         actions.append(b_def)
         row.append(actions)
         return row
+
+    def _sync_sense_pick_highlights(self) -> None:
+        buttons = getattr(self, "_sense_pick_buttons", None)
+        if not buttons:
+            return
+        active_lines = {ln.strip() for ln in _get_text(self.main_def_view).splitlines() if ln.strip()}
+        for btn, line_key in buttons:
+            if line_key in active_lines:
+                btn.add_css_class("sense-pick-btn-active")
+            else:
+                btn.remove_css_class("sense-pick-btn-active")
+
+    def select_english_sense(
+        self,
+        entry: TermEntry,
+        pos: str,
+        definition: str,
+        *,
+        append: bool = False,
+    ) -> None:
+        """Pick one specific English sense from the lookup drawer (replace or append)."""
+        pos_clean = (pos or "").strip()
+        def_clean = (definition or "").strip()
+        if not def_clean:
+            return
+        formatted = f"[{pos_clean}] {def_clean}" if pos_clean else def_clean
+
+        if append:
+            existing_lines = [ln.strip() for ln in _get_text(self.main_def_view).splitlines() if ln.strip()]
+            if formatted not in existing_lines:
+                existing_lines.append(formatted)
+            _set_text(self.main_def_view, "\n".join(existing_lines))
+            if pos_clean:
+                cur_pos_parts = [p.strip() for p in self.pos_entry.get_text().split("·") if p.strip()]
+                if pos_clean not in cur_pos_parts:
+                    cur_pos_parts.append(pos_clean)
+                self.pos_entry.set_text(" · ".join(cur_pos_parts))
+        else:
+            _set_text(self.main_def_view, formatted)
+            if pos_clean:
+                self.pos_entry.set_text(pos_clean)
+
+        if entry.reading and not self.reading_entry.get_text().strip():
+            self._set_reading_programmatic(entry.reading, auto=True)
+
+        if not _get_text(self.glossary_view).strip():
+            all_entries = (
+                self._last_lookup.exact_entries if self._last_lookup and self._last_lookup.exact_entries else [entry]
+            )
+            glossary_html = safe_format_glossary_html(all_entries)
+            if glossary_html:
+                _set_text(self.glossary_view, glossary_html)
+
+        self._sync_sense_pick_highlights()
+        verb_txt = "已追加释义" if append else "已选择释义"
+        self.status_label.set_text(f"{verb_txt}: {formatted[:48]}")
 
     def _apply_entry_fill(
         self,
@@ -388,6 +571,7 @@ class MainWindowLookupDrawerMixin:
         if glossary_html:
             _set_text(self.glossary_view, glossary_html)
 
+        self._sync_sense_pick_highlights()
         self.status_label.set_text(f"已填入: {entry.expression}")
         if auto_fetch_audio:
             self._maybe_auto_fetch_audio()
@@ -550,7 +734,14 @@ class MainWindowLookupDrawerMixin:
 
         self._set_busy(True, f"正在查询「{expr[:14]}」...")
 
+        cur_sent = _get_text(self.sentence_view).strip()
+
         def _work() -> LookupResult:
+            if cur_sent:
+                try:
+                    return engine.lookup(expr, sentence=cur_sent)
+                except TypeError:
+                    pass
             return engine.lookup(expr)
 
         def _ok(result: LookupResult) -> None:

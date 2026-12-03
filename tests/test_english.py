@@ -826,6 +826,348 @@ class TestEnglishSupport(unittest.TestCase):
             )
         )
 
+    def test_dictionary_language_classification_filtering_and_settings_groups(self) -> None:
+        import json
+        import zipfile
+        from hiroba.language import infer_dictionary_language
+        from hiroba.yomitan.database import DictionaryDatabase
+        from hiroba.yomitan.lookup import YomitanLookupEngine
+
+        # 1) Language auto-detection heuristics
+        self.assertEqual(infer_dictionary_language("OALDPE En-Cn 精装版 V2025.02.14"), "en")
+        self.assertEqual(infer_dictionary_language("LDOCE5++ En-Cn V2.15"), "en")
+        self.assertEqual(infer_dictionary_language("小学館日中辞典"), "ja")
+        self.assertEqual(infer_dictionary_language("明鏡日汉双解辞典"), "ja")
+        self.assertEqual(infer_dictionary_language("Custom Glossary"), "all")
+
+        # 2) Real SQLite database language filtering: JA dict indexing "race" must NOT leak into EN lookup
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ja_zip = tmp_path / "shogakukan_ja.zip"
+            with zipfile.ZipFile(ja_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "小学館日中辞典", "revision": "1", "format": 3}))
+                zf.writestr(
+                    "term_bank_1.json",
+                    json.dumps([
+                        ["race", "レース", "n", "", 10, ["レース〔race〕速度比赛"], 1, ""],
+                        ["レース", "れーす", "n", "", 10, ["速度比赛；竞赛"], 2, ""],
+                    ]),
+                )
+            en_zip = tmp_path / "oald_en.zip"
+            with zipfile.ZipFile(en_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "OALDPE En-Cn", "revision": "1", "format": 3}))
+                zf.writestr(
+                    "term_bank_1.json",
+                    json.dumps([
+                        ["race", "/reɪs/", "v", "", 10, ["to move very fast （使）快速移动"], 1, ""],
+                    ]),
+                )
+
+            db = DictionaryDatabase(tmp_path / "dicts.db")
+            try:
+                ja_info = db.import_zip(ja_zip)
+                en_info = db.import_zip(en_zip)
+                self.assertEqual(ja_info.language, "ja")
+                self.assertEqual(en_info.language, "en")
+
+                engine = YomitanLookupEngine(db)
+                en_res = engine.lookup("race")
+                self.assertEqual([e.dictionary for e in en_res.exact_entries], ["OALDPE En-Cn"])
+
+                ja_res = engine.lookup("レース")
+                self.assertEqual({e.dictionary for e in ja_res.exact_entries}, {"小学館日中辞典"})
+                self.assertTrue(len(ja_res.exact_entries) >= 1)
+
+                # Changing language to 'all' makes it visible again & bumps mutation_version
+                ver_before = db.mutation_version
+                db.set_language(ja_info.id, "all")
+                self.assertGreater(db.mutation_version, ver_before)
+                en_res_after = engine.lookup("race")
+                self.assertIn("小学館日中辞典", [e.dictionary for e in en_res_after.exact_entries])
+
+                # Reset to 'ja' and verify SettingsWindow manage & sort subpages
+                db.set_language(ja_info.id, "ja")
+                services = UIServices(config=AppConfig(), db=db, audio_detect_fn=lambda _c: {})
+                sw = SettingsWindow(services=services)
+                try:
+                    self.assertIn("已启用 2 / 共 2 本", sw.dict_manage_nav_row.get_subtitle())
+                    self.assertIn("英语:", sw.dict_sort_nav_row.get_subtitle())
+                    self.assertIn("日语:", sw.dict_sort_nav_row.get_subtitle())
+
+                    sw.open_dict_manage_subpage()
+                    self.assertTrue(sw._dict_manage_groups["en"].get_visible())
+                    self.assertTrue(sw._dict_manage_groups["ja"].get_visible())
+                    self.assertFalse(sw._dict_manage_groups["all"].get_visible())
+                    self.assertEqual(len(sw._dict_manage_rows["en"]), 1)
+                    self.assertEqual(len(sw._dict_manage_rows["ja"]), 1)
+                    sw._set_dict_language(ja_info.id, "all")
+                    self.assertFalse(sw._dict_manage_groups["ja"].get_visible())
+                    self.assertTrue(sw._dict_manage_groups["all"].get_visible())
+                    sw._set_dict_language(ja_info.id, "ja")
+
+                    sw.open_dict_sort_subpage()
+                    self.assertTrue(sw._dict_sort_groups["en"].get_visible())
+                    self.assertTrue(sw._dict_sort_groups["ja"].get_visible())
+                    self.assertEqual(len(sw._dict_sort_rows["en"]), 1)
+                    self.assertEqual(len(sw._dict_sort_rows["ja"]), 1)
+                finally:
+                    sw.destroy()
+            finally:
+                db.close()
+
+    def test_english_lemmatization_rejects_bogus_acronym_rac_and_picks_winning_lemma(self) -> None:
+        import json
+        import zipfile
+        from hiroba.yomitan.database import DictionaryDatabase
+        from hiroba.yomitan.lookup import YomitanLookupEngine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            en_zip = tmp_path / "oald_en.zip"
+            rac_html = (
+                '<div class="mdx-entry"><div class="entry">'
+                '<span class="pos">abbreviation</span>'
+                '<span class="def">a British organization that provides services for car owners</span>'
+                "<deft><chn>（英国）皇家汽车俱乐部</chn></deft></div></div>"
+            )
+            race_html = (
+                '<div class="mdx-entry"><div class="entry">'
+                '<span class="pos">verb</span>'
+                '<span class="def">to move very fast</span><deft><chn>（使）快速移动</chn></deft>'
+                "</div></div>"
+            )
+            car_html = (
+                '<div class="mdx-entry"><div class="entry">'
+                '<span class="pos">noun</span>'
+                '<span class="def">a road vehicle</span><deft><chn>汽车</chn></deft>'
+                "</div></div>"
+            )
+            care_html = (
+                '<div class="mdx-entry"><div class="entry">'
+                '<span class="pos">verb</span>'
+                '<span class="def">to feel that something is important</span><deft><chn>关心；在意</chn></deft>'
+                "</div></div>"
+            )
+            with zipfile.ZipFile(en_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "OALDPE En-Cn", "revision": "1", "format": 3}))
+                zf.writestr(
+                    "term_bank_1.json",
+                    json.dumps([
+                        ["RAC", "/ˌɑːr eɪ ˈsiː/", "abbr", "", 10, [{"type": "mdx-html", "text": ["abbreviation", "Royal Automobile Club"], "html": rac_html}], 1, ""],
+                        ["rac", "/ˌɑːr eɪ ˈsiː/", "abbr", "", 10, [{"type": "mdx-html", "text": ["the RAC", "abbreviation", "Royal Automobile Club"], "html": rac_html}], 2, ""],
+                        ["race", "/reɪs/", "v", "", 10, [{"type": "mdx-html", "text": ["race", "verb", "to move very fast"], "html": race_html}], 3, ""],
+                        ["car", "/kɑːr/", "n", "", 10, [{"type": "mdx-html", "text": ["car", "noun", "a road vehicle"], "html": car_html}], 4, ""],
+                        ["care", "/keər/", "v", "", 10, [{"type": "mdx-html", "text": ["care", "verb", "to feel that something is important"], "html": care_html}], 5, ""],
+                    ]),
+                )
+
+            db = DictionaryDatabase(tmp_path / "en_lemma.db")
+            try:
+                db.import_zip(en_zip)
+                engine = YomitanLookupEngine(db)
+
+                # 1) "raced" must match ONLY "race", NEVER "RAC" (Royal Automobile Club)!
+                res_raced = engine.lookup("raced")
+                self.assertEqual([e.expression for e in res_raced.exact_entries], ["race"])
+
+                # 2) Browser hover prefix lookup on "Annie raced alone into the woods."
+                res_hover = engine.lookup_sentence_prefix("Annie raced alone into the woods.", 6)
+                self.assertEqual([e.expression for e in res_hover.exact_entries], ["race"])
+
+                # 3) Explicit "RAC" query still works
+                res_rac = engine.lookup("RAC")
+                self.assertIn("RAC", [e.expression for e in res_rac.exact_entries])
+                self.assertNotIn("race", [e.expression for e in res_rac.exact_entries])
+
+                # 4) "cared" must match ONLY "care" (verb + silent-e), NEVER "car" (noun)
+                res_cared = engine.lookup("cared")
+                self.assertEqual([e.expression for e in res_cared.exact_entries], ["care"])
+            finally:
+                db.close()
+
+        # 5) NLTK POS + WordNetLemmatizer & spaCy NLP-first lemmatization (never emits 'rac')
+        from types import SimpleNamespace
+        from hiroba.english_pos import EnglishPOSTagger
+
+        class FakeWordNet:
+            _MAP = {
+                ("raced", "v"): "race",
+                ("cared", "v"): "care",
+                ("used", "v"): "use",
+                ("mice", "n"): "mouse",
+            }
+
+            def lemmatize(self, word: str, pos: str = "n") -> str:
+                return self._MAP.get((word, pos), word)
+
+        def fake_nltk_tag(words: list[str]) -> list[tuple[str, str]]:
+            tags = {
+                "Annie": "NNP",
+                "raced": "VBD",
+                "alone": "RB",
+                "into": "IN",
+                "the": "DT",
+                "woods": "NNS",
+                "She": "PRP",
+                "used": "VBD",
+                "a": "DT",
+                "pen": "NN",
+                "He": "PRP",
+                "bought": "VBD",
+                "car": "NN",
+            }
+            out = []
+            for i, w in enumerate(words):
+                if w == "used" and i + 1 < len(words) and words[i + 1] == "car":
+                    out.append((w, "JJ"))
+                else:
+                    out.append((w, tags.get(w, "NN")))
+            return out
+
+        wn_tagger = EnglishPOSTagger(
+            backend_override="nltk",
+            nltk_tagger_fn=fake_nltk_tag,
+            wordnet_lemmatizer=FakeWordNet(),
+        )
+        self.assertTrue(wn_tagger.has_wordnet_lemmatizer)
+        # Contextual verb -> lemma first, NEVER emits 'rac'
+        self.assertEqual(
+            wn_tagger.lemmatize("raced", sentence="Annie raced alone into the woods."),
+            ["race", "raced"],
+        )
+        self.assertEqual(
+            wn_tagger.lemmatize("used", sentence="She used a pen."),
+            ["use", "used"],
+        )
+        # Contextual adjective "used car" -> keeps "used" first
+        self.assertEqual(
+            wn_tagger.lemmatize("used", sentence="He bought a used car."),
+            ["used", "use"],
+        )
+        # Standalone -> exact + real WordNet lemma only
+        self.assertEqual(wn_tagger.lemmatize("raced"), ["raced", "race"])
+        self.assertEqual(wn_tagger.lemmatize("mice"), ["mice", "mouse"])
+        self.assertEqual(wn_tagger.lemmatize("RAC"), ["RAC", "rac"])
+
+        # spaCy lemmatizer path
+        def fake_spacy(text: str):
+            mapping = {
+                "Annie": ("PROPN", "Annie"),
+                "raced": ("VERB", "race"),
+                "alone": ("ADV", "alone"),
+                "into": ("ADP", "into"),
+                "the": ("DET", "the"),
+                "woods": ("NOUN", "wood"),
+            }
+            return [
+                SimpleNamespace(pos_=mapping.get(w, ("NOUN", w))[0], tag_="", lemma_=mapping.get(w, ("NOUN", w))[1])
+                for w in text.split()
+            ]
+
+        sp_tagger = EnglishPOSTagger(backend_override="spacy", spacy_nlp=fake_spacy)
+        self.assertEqual(
+            sp_tagger.lemmatize("raced", sentence="Annie raced alone into the woods."),
+            ["race", "raced"],
+        )
+
+    def test_inflected_pos_matching_uncapped_senses_and_interactive_sense_picker(self) -> None:
+        from hiroba.dictionaries.parsers import OaldpeEntryParser
+        from hiroba.formatting import get_selectable_english_senses
+        from hiroba.language import infer_english_pos_in_sentence
+
+        # 1) Inflected form "raced" in sentence must match lemma "race" and infer 'verb'
+        self.assertEqual(
+            infer_english_pos_in_sentence("race", "Annie raced alone into the woods.", ["noun", "verb"]),
+            "verb",
+        )
+
+        # 2) OALDPE entry with 6 verb senses + 2 noun senses must NOT be truncated at 4
+        race_html = (
+            '<div class="mdx-entry">'
+            '<div class="entry">'
+            '<span class="pos">noun</span>'
+            '<span class="def">a competition between people, animals, vehicles, etc.</span><deft><chn>赛跑；速度比赛</chn></deft>'
+            '<span class="def">one of the main groups that humans can be divided into</span><deft><chn>人种；种族</chn></deft>'
+            "</div>"
+            '<div class="entry">'
+            '<span class="pos">verb</span>'
+            '<span class="def">to compete against somebody/something to see who is fastest</span><deft><chn>参加比赛；与…赛跑</chn></deft>'
+            '<span class="def">to move very fast; to move somebody/something very fast</span><deft><chn>（使）快速移动，快速运转</chn></deft>'
+            '<span class="def">to cause an engine to run too fast</span><deft><chn>使（发动机）空转</chn></deft>'
+            '<span class="def">to beat or work very quickly</span><deft><chn>（心脏）剧烈跳动；（头脑）飞速运转</chn></deft>'
+            '<span class="def">to rush to finish something before a deadline</span><deft><chn>抢着完成</chn></deft>'
+            '<span class="def">to hurry along a path</span><deft><chn>疾驰而过</chn></deft>'
+            "</div>"
+            "</div>"
+        )
+        race_entry = TermEntry(
+            expression="race",
+            reading="/reɪs/",
+            dictionary="OALDPE En-Cn",
+            glossary_text=["race"],
+            glossary_html=race_html,
+        )
+        parsed = OaldpeEntryParser().parse(race_entry)
+        verb_sec = next(s for s in parsed.sections if s.pos == "verb")
+        self.assertEqual(len(verb_sec.definitions), 6)
+        self.assertTrue(any("（使）快速移动，快速运转" in d for d in verb_sec.definitions))
+
+        matched_pos, ranked = get_selectable_english_senses(
+            race_entry, sentence="Annie raced alone into the woods."
+        )
+        self.assertEqual(matched_pos, "verb")
+        self.assertEqual(ranked[0].pos, "verb")
+        self.assertEqual(len(ranked[0].definitions), 6)
+
+        # 3) MainWindow interactive sense picker: click to replace, '+' to append
+        class RaceLookup:
+            def is_sentence(self, text: str) -> bool:
+                return is_english_sentence(text)
+
+            def analyze_sentence_tokens(self, sentence: str):
+                return tokenize_english_sentence(sentence)
+
+            def lookup(self, query: str) -> LookupResult:
+                return LookupResult(query="race", exact_entries=[race_entry], suggested_reading="/reɪs/")
+
+        cfg = AppConfig(default_deck="japanese", english_deck="english", english_model="Hiroba English")
+        services = UIServices(
+            config=cfg,
+            lookup_engine=RaceLookup(),
+            audio_detect_fn=lambda _c: {},
+            run_async=lambda fn, ok=None, err=None: ok(fn()) if ok else fn(),
+        )
+        win = MainWindow(services=services, auto_refresh_anki=False)
+        try:
+            # Case A: Context sentence determines POS -> verb senses all selectable
+            win.stage_sentence("Annie raced alone into the woods.")
+            win.select_sentence_token(1)  # "raced"
+            self.assertEqual(win.pos_entry.get_text(), "verb")
+            self.assertGreaterEqual(len(win._sense_pick_buttons), 8)  # 6 verb + 2 hidden noun
+
+            # Pick sense #2 directly (replace)
+            sense2 = verb_sec.definitions[1]
+            win.select_english_sense(race_entry, "verb", sense2, append=False)
+            self.assertEqual(_get_text(win.main_def_view), f"[verb] {sense2}")
+            self.assertEqual(win.pos_entry.get_text(), "verb")
+
+            # Append sense #4 via '+'
+            sense4 = verb_sec.definitions[3]
+            win.select_english_sense(race_entry, "verb", sense4, append=True)
+            lines = _get_text(win.main_def_view).splitlines()
+            self.assertEqual(lines, [f"[verb] {sense2}", f"[verb] {sense4}"])
+
+            # Case B: Standalone lookup (no sentence) -> unmatched POS lists ALL senses across noun + verb
+            win.clear_fields()
+            win.expression_entry.set_text("race")
+            win.trigger_lookup()
+            all_keys = [k for _btn, k in win._sense_pick_buttons]
+            self.assertEqual(len(all_keys), 8)
+            self.assertTrue(any(k.startswith("[noun]") for k in all_keys))
+            self.assertTrue(any("（使）快速移动，快速运转" in k for k in all_keys))
+        finally:
+            win.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

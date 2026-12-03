@@ -283,28 +283,46 @@ def lemmatize_english_candidates(word: str) -> list[str]:
         _add(low[:-1])
     if len(low) > 4 and low.endswith("ing"):
         stem = low[:-3]
-        _add(stem)
-        _add(stem + "e")
         if len(stem) >= 2 and stem[-1] == stem[-2]:
             _add(stem[:-1])
+        # English CVC silent-e preference (e.g. making -> make, hoping -> hope, caring -> care)
+        if re.search(r"[aeiou][^aeiouwxy]$", stem):
+            _add(stem + "e")
+            _add(stem)
+        else:
+            _add(stem)
+            _add(stem + "e")
     if len(low) > 3 and low.endswith("ed"):
         stem = low[:-2]
-        _add(stem)
-        _add(stem + "e")
         if len(stem) >= 2 and stem[-1] == stem[-2]:
             _add(stem[:-1])
+        # English CVC silent-e preference (e.g. raced -> race, cared -> care, used -> use)
+        if re.search(r"[aeiou][^aeiouwxy]$", stem):
+            _add(stem + "e")
+            _add(stem)
+        else:
+            _add(stem)
+            _add(stem + "e")
     if len(low) > 4 and low.endswith("er"):
         stem = low[:-2]
-        _add(stem)
-        _add(stem + "e")
         if len(stem) >= 2 and stem[-1] == stem[-2]:
             _add(stem[:-1])
+        if re.search(r"[aeiou][^aeiouwxy]$", stem):
+            _add(stem + "e")
+            _add(stem)
+        else:
+            _add(stem)
+            _add(stem + "e")
     if len(low) > 5 and low.endswith("est"):
         stem = low[:-3]
-        _add(stem)
-        _add(stem + "e")
         if len(stem) >= 2 and stem[-1] == stem[-2]:
             _add(stem[:-1])
+        if re.search(r"[aeiou][^aeiouwxy]$", stem):
+            _add(stem + "e")
+            _add(stem)
+        else:
+            _add(stem)
+            _add(stem + "e")
 
     return cands
 
@@ -392,3 +410,129 @@ def extract_english_ipa_from_text(lines: list[str]) -> str:
     if "$" in ipas[0]:
         return ipas[0]
     return f"UK {ipas[0]} · US {ipas[1]}"
+
+
+_DICT_LANG_VALUES = frozenset({"ja", "en", "all"})
+
+_DICT_JA_CJK_HINTS = (
+    "日中",
+    "日汉",
+    "日漢",
+    "和英",
+    "日英",
+    "国語",
+    "国语",
+    "國語",
+    "大辞林",
+    "大辞泉",
+    "広辞苑",
+    "广辞苑",
+    "明鏡",
+    "明镜",
+    "新明解",
+    "小学館",
+    "小学馆",
+    "三省堂",
+    "岩波",
+    "旺文社",
+    "角川",
+    "日本語",
+    "日语",
+    "日文",
+)
+_DICT_JA_ASCII_RE = re.compile(
+    r"\b(?:jmdict|jitendex|kanjidic|jpdb|bccwj|nhk|ojad|japanese|yomichan|yomitan|kanken|wadoku)\b",
+    re.IGNORECASE,
+)
+
+_DICT_EN_CJK_HINTS = (
+    "英汉",
+    "英漢",
+    "英英",
+    "英和",
+    "牛津",
+    "朗文",
+    "柯林斯",
+    "剑桥",
+    "劍橋",
+    "韦氏",
+    "韋氏",
+    "麦克米伦",
+    "麦克米兰",
+    "英语",
+    "英語",
+    "英文",
+)
+_DICT_EN_ASCII_RE = re.compile(
+    r"\b(?:oald\w*|ldoce\w*|oxford|longman|collins|cambridge|merriam|webster|macmillan|"
+    r"american\s+heritage|ahd|ode|cobuild|cald\w*|en[-_ ]?cn|en[-_ ]?en|en[-_ ]?zh|english)\b",
+    re.IGNORECASE,
+)
+
+
+def _matches_ja_dict_hint(text: str) -> bool:
+    return any(tok in text for tok in _DICT_JA_CJK_HINTS) or bool(_DICT_JA_ASCII_RE.search(text))
+
+
+def _matches_en_dict_hint(text: str) -> bool:
+    return any(tok in text for tok in _DICT_EN_CJK_HINTS) or bool(_DICT_EN_ASCII_RE.search(text))
+
+
+def normalize_dictionary_language(lang: str | None) -> str:
+    """Normalize a dictionary language tag to ``'ja'``, ``'en'``, or ``'all'``."""
+    raw = (lang or "").strip().lower()
+    if raw in _DICT_LANG_VALUES:
+        return raw
+    if raw in ("jp", "jpn", "japanese", "日", "日语", "日文"):
+        return "ja"
+    if raw in ("eng", "english", "英", "英语", "英文"):
+        return "en"
+    return "all"
+
+
+def infer_dictionary_language(
+    title: str = "",
+    *,
+    description: str = "",
+    source_path: str = "",
+    source_type: str = "yomitan",
+    sample_expressions: list[str] | None = None,
+) -> str:
+    """Infer whether a dictionary is Japanese (``'ja'``), English (``'en'``), or universal (``'all'``)."""
+    haystack_primary = f"{title} {source_path}"
+    haystack_full = f"{title} {source_path} {description[:400]}"
+
+    ja_primary = _matches_ja_dict_hint(haystack_primary)
+    en_primary = _matches_en_dict_hint(haystack_primary)
+    if ja_primary and not en_primary:
+        return "ja"
+    if en_primary and not ja_primary:
+        return "en"
+
+    # Disambiguate cases where title+path matched neither or both using sample headwords
+    if sample_expressions:
+        ja_cnt = 0
+        en_cnt = 0
+        for expr in sample_expressions[:80]:
+            s = (expr or "").strip()
+            if not s:
+                continue
+            if _KANA_RE.search(s) or _CJK_RE.search(s):
+                ja_cnt += 1
+            elif _LATIN_RE.search(s):
+                en_cnt += 1
+        total = ja_cnt + en_cnt
+        if total >= 5:
+            if ja_cnt / total >= 0.65:
+                return "ja"
+            if en_cnt / total >= 0.75:
+                return "en"
+
+    ja_full = _matches_ja_dict_hint(haystack_full)
+    en_full = _matches_en_dict_hint(haystack_full)
+    if ja_full and not en_full:
+        return "ja"
+    if en_full and not ja_full:
+        return "en"
+
+    return "all"

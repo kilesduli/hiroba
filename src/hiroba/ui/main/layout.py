@@ -358,7 +358,7 @@ class MainWindowLayoutMixin:
         self.lookup_list_scroll = Gtk.ScrolledWindow()
         self.lookup_list_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.lookup_list_scroll.set_propagate_natural_height(True)
-        self.lookup_list_scroll.set_max_content_height(155)
+        self.lookup_list_scroll.set_max_content_height(260)
 
         self.lookup_entries_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         self.lookup_list_scroll.set_child(self.lookup_entries_box)

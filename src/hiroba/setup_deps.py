@@ -43,6 +43,23 @@ def _check_gtk4() -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _check_nltk_wordnet() -> bool:
+    if not _has_module("nltk"):
+        return False
+    try:
+        import nltk
+
+        for path in ("corpora/wordnet", "corpora/wordnet.zip"):
+            try:
+                nltk.data.find(path)
+                return True
+            except LookupError:
+                continue
+        return False
+    except Exception:
+        return False
+
+
 def _check_nltk_tagger() -> bool:
     if not _has_module("nltk"):
         return False
@@ -166,7 +183,11 @@ def inspect_environment() -> dict[str, Any]:
             "requests": {"ok": _has_module("requests"), "detail": "requests"},
         },
         "python_optional": {
-            "nltk": {"ok": _has_module("nltk"), "tagger_data": _check_nltk_tagger()},
+            "nltk": {
+                "ok": _has_module("nltk"),
+                "tagger_data": _check_nltk_tagger(),
+                "wordnet_data": _check_nltk_wordnet(),
+            },
             "spacy": {"ok": _has_module("spacy")},
             "sudachipy": {"ok": _has_module("sudachipy")},
             "fugashi": {"ok": _has_module("fugashi")},
@@ -218,9 +239,11 @@ def install_python_packages(packages: list[str], *, python_exe: str | None = Non
 
 
 def ensure_nltk_tagger_data() -> bool:
-    """Download NLTK ``averaged_perceptron_tagger_eng`` with the ``nltk.pathsec`` compatibility patch."""
-    if _check_nltk_tagger():
-        print("[hiroba-setup] ✓ NLTK averaged_perceptron_tagger_eng 数据已就绪")
+    """Download NLTK ``averaged_perceptron_tagger_eng`` & ``wordnet`` with ``nltk.pathsec`` patch."""
+    has_tagger = _check_nltk_tagger()
+    has_wordnet = _check_nltk_wordnet()
+    if has_tagger and has_wordnet:
+        print("[hiroba-setup] ✓ NLTK averaged_perceptron_tagger_eng + wordnet 数据已就绪")
         return True
     try:
         import nltk
@@ -237,16 +260,25 @@ def ensure_nltk_tagger_data() -> bool:
             pass
 
         try:
-            print("[hiroba-setup] 正在下载 NLTK averaged_perceptron_tagger_eng 模型数据...")
-            ok = bool(nltk.download("averaged_perceptron_tagger_eng", quiet=False))
+            if not has_tagger:
+                print("[hiroba-setup] 正在下载 NLTK averaged_perceptron_tagger_eng 模型数据...")
+                nltk.download("averaged_perceptron_tagger_eng", quiet=False)
+            if not has_wordnet:
+                print("[hiroba-setup] 正在下载 NLTK wordnet 词元还原语料...")
+                nltk.download("wordnet", quiet=False)
         finally:
             if ps_mod is not None and prev_enforce is not None:
                 try:
                     ps_mod.ENFORCE = prev_enforce
                 except Exception:
                     pass
-        if ok or _check_nltk_tagger():
-            print("[hiroba-setup] ✓ NLTK 词性模型下载完成")
+        tagger_ok = _check_nltk_tagger()
+        wordnet_ok = _check_nltk_wordnet()
+        if tagger_ok and wordnet_ok:
+            print("[hiroba-setup] ✓ NLTK 词性标注 + WordNet 词元模型下载完成")
+            return True
+        if tagger_ok:
+            print("[hiroba-setup] ⚠ 词性模型就绪，但 wordnet 下载失败，将回退内置词元规则")
             return True
         print("[hiroba-setup] ✗ NLTK 词性模型下载失败，请检查网络连接")
         return False
@@ -269,9 +301,18 @@ def print_status_report(env: dict[str, Any] | None = None) -> None:
     opt = info["python_optional"]
     nltk_ok = opt["nltk"]["ok"]
     nltk_data = opt["nltk"]["tagger_data"]
+    nltk_wn = opt["nltk"].get("wordnet_data", False)
+    if nltk_ok and nltk_data and nltk_wn:
+        nltk_status = "已安装 + POS & WordNet 就绪"
+    elif nltk_ok and nltk_data:
+        nltk_status = "已安装 + POS 就绪（缺少 wordnet，可运行 hiroba-setup 补装）"
+    elif nltk_ok:
+        nltk_status = "已安装但缺少模型数据"
+    else:
+        nltk_status = "未安装"
     print(
-        f"  {'✓' if (nltk_ok and nltk_data) else ('⚠' if nltk_ok else '·')} "
-        f"nltk (英文词性推断): {'已安装 + 模型就绪' if (nltk_ok and nltk_data) else ('已安装但缺少模型数据' if nltk_ok else '未安装')}"
+        f"  {'✓' if (nltk_ok and nltk_data and nltk_wn) else ('⚠' if nltk_ok else '·')} "
+        f"nltk (英文词性 & 词元还原): {nltk_status}"
     )
     for key, label in (
         ("spacy", "spaCy (英文词性推断)"),

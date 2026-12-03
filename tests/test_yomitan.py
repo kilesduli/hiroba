@@ -639,6 +639,71 @@ class TestYomitanImportAndLookup(unittest.TestCase):
         # Out-of-bounds offset safety
         self.assertEqual(self.engine.lookup_sentence_prefix("中国", offset=99).query, "")
 
+    def test_mecab_first_japanese_conjugation_and_idiom_hover(self) -> None:
+        from hiroba.yomitan.tokenizer import MorphToken
+
+        class FakeMeCabTokenizer:
+            is_available = True
+            backend_name = "mecab"
+
+            def tokenize(self, text: str) -> list[MorphToken]:
+                mapping = {
+                    "食べさせられた": [
+                        MorphToken("食べ", "食べる", "たべ", "動詞", "自立"),
+                        MorphToken("させ", "させる", "させ", "動詞", "接尾"),
+                        MorphToken("られ", "られる", "られ", "動詞", "接尾"),
+                        MorphToken("た", "た", "た", "助動詞", ""),
+                    ],
+                    "食べていた": [
+                        MorphToken("食べ", "食べる", "たべ", "動詞", "自立"),
+                        MorphToken("て", "て", "て", "助詞", "接続助詞"),
+                        MorphToken("い", "いる", "い", "動詞", "非自立"),
+                        MorphToken("た", "た", "た", "助動詞", ""),
+                    ],
+                    "お兄さんが来た": [
+                        MorphToken("お", "お", "お", "接頭詞", ""),
+                        MorphToken("兄さん", "兄さん", "にいさん", "名詞", "一般"),
+                        MorphToken("が", "が", "が", "助詞", "格助詞"),
+                        MorphToken("来", "来る", "き", "動詞", "自立"),
+                        MorphToken("た", "た", "た", "助動詞", ""),
+                    ],
+                }
+                return mapping.get(text, [])
+
+        ja_zip = _create_synthetic_zip(
+            self.tmp / "mecab_first_ja.zip",
+            index={"title": "明鏡日汉双解辞典", "format": 3, "revision": "1"},
+            terms=[
+                ["食べる", "たべる", "v1", "v1", 10, ["吃；进食"], 1, ""],
+                ["お兄さん", "おにいさん", "n", "", 10, ["哥哥"], 2, ""],
+                ["兄さん", "にいさん", "n", "", 5, ["兄长"], 3, ""],
+            ],
+        )
+        self.db.import_zip(ja_zip)
+        engine = YomitanLookupEngine(self.db, tokenizer=FakeMeCabTokenizer())
+
+        # 1) Complex causative-passive conjugation resolved directly via MeCab -> 食べる
+        res_caus_pass = engine.lookup("食べさせられた")
+        self.assertFalse(res_caus_pass.is_compound_fallback)
+        self.assertEqual(res_caus_pass.exact_entries[0].expression, "食べる")
+
+        # 2) Progressive subsidiary verb chain resolved directly via MeCab -> 食べる
+        res_prog = engine.lookup("食べていた")
+        self.assertFalse(res_prog.is_compound_fallback)
+        self.assertEqual(res_prog.exact_entries[0].expression, "食べる")
+
+        # 3) Hover prefix on 食べさせられた resolves via MeCab predicate chain
+        hover_pred = engine.lookup_sentence_prefix("昨日食べさせられた。", offset=2)
+        self.assertFalse(hover_pred.is_compound_fallback)
+        self.assertEqual(hover_pred.query, "食べさせられた")
+        self.assertEqual(hover_pred.exact_entries[0].expression, "食べる")
+
+        # 4) Hover prefix on お兄さんが来た preserves whole-word dictionary entry お兄さん (2-token merge)
+        hover_idiom = engine.lookup_sentence_prefix("お兄さんが来た。", offset=0)
+        self.assertFalse(hover_idiom.is_compound_fallback)
+        self.assertEqual(hover_idiom.query, "お兄さん")
+        self.assertEqual(hover_idiom.exact_entries[0].expression, "お兄さん")
+
 
 if __name__ == "__main__":
     unittest.main()

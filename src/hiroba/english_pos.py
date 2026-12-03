@@ -226,6 +226,16 @@ def _find_target_token_index(
     for i, t in enumerate(tokens):
         if not t.is_punctuation and t.base_form.lower() == target_low:
             return i
+
+    from hiroba.language import lemmatize_english_candidates
+
+    target_lemmas = set(lemmatize_english_candidates(target_low))
+    for i, t in enumerate(tokens):
+        if t.is_punctuation:
+            continue
+        surf_low = t.surface.lower()
+        if surf_low in target_lemmas or target_low in lemmatize_english_candidates(surf_low):
+            return i
     return None
 
 
@@ -424,7 +434,14 @@ def infer_pos_builtin_rules(
 
 
 class EnglishPOSTagger:
-    """Dictionary-free English contextual POS tagger (spaCy -> NLTK -> builtin rules)."""
+    """Dictionary-free English contextual POS tagger & lemmatizer (spaCy -> NLTK/WordNet -> builtin)."""
+
+    _CANONICAL_TO_WORDNET_POS: dict[str, str] = {
+        "verb": "v",
+        "noun": "n",
+        "adjective": "a",
+        "adverb": "r",
+    }
 
     def __init__(
         self,
@@ -432,14 +449,18 @@ class EnglishPOSTagger:
         backend_override: str | None = None,
         nltk_tagger_fn: Callable[[list[str]], list[tuple[str, str]]] | None = None,
         spacy_nlp: Any | None = None,
+        wordnet_lemmatizer: Any | None = None,
     ) -> None:
         self._backend: str = "builtin"
         self._detail: str = ""
         self._nltk_tagger_fn = nltk_tagger_fn
         self._spacy_nlp = spacy_nlp
+        self._wordnet_lemmatizer = wordnet_lemmatizer
         self._cache_lock = threading.Lock()
         self._infer_cache: OrderedDict[tuple[str, str, tuple[str, ...], bool], tuple[str | None, str]] = OrderedDict()
         self._detect_backend(backend_override=backend_override)
+        if self._wordnet_lemmatizer is None and self._backend != "builtin" and backend_override != "builtin":
+            self._detect_wordnet()
 
     @property
     def backend_name(self) -> str:
@@ -450,8 +471,34 @@ class EnglishPOSTagger:
         return self._backend in ("spacy", "nltk")
 
     @property
+    def has_wordnet_lemmatizer(self) -> bool:
+        return self._wordnet_lemmatizer is not None
+
+    @property
     def detail(self) -> str:
         return self._detail
+
+    def _detect_wordnet(self) -> None:
+        try:
+            import nltk  # type: ignore[import-not-found]
+            from nltk.stem import WordNetLemmatizer  # type: ignore[import-not-found]
+
+            found = False
+            for res in ("corpora/wordnet", "corpora/wordnet.zip"):
+                try:
+                    nltk.data.find(res)
+                    found = True
+                    break
+                except LookupError:
+                    continue
+            if found:
+                wnl = WordNetLemmatizer()
+                wnl.lemmatize("raced", "v")
+                self._wordnet_lemmatizer = wnl
+                if self._backend == "nltk":
+                    self._detail = "NLTK 平均感知机 + WordNet 词元还原已就绪（离线统计标注与原型还原）"
+        except Exception:
+            self._wordnet_lemmatizer = None
 
     def _detect_backend(self, backend_override: str | None = None) -> None:
         wanted = (backend_override or "").strip().lower()
@@ -466,7 +513,7 @@ class EnglishPOSTagger:
 
                 for model_name in _SPACY_MODEL_CANDIDATES:
                     try:
-                        self._spacy_nlp = spacy.load(model_name, disable=["ner", "lemmatizer"])
+                        self._spacy_nlp = spacy.load(model_name, disable=["ner"])
                         self._backend = "spacy"
                         self._detail = f"spaCy 已就绪 ({model_name})"
                         return
@@ -502,13 +549,13 @@ class EnglishPOSTagger:
                 if has_data:
                     self._nltk_tagger_fn = nltk.pos_tag
                     self._backend = "nltk"
-                    self._detail = "NLTK 平均感知机已就绪（离线统计标注，~96.5% 准确率）"
+                    self._detail = "NLTK 平均感知机已就绪（运行 hiroba-setup 可补装 WordNet 词元还原）"
                     return
                 self._backend = "builtin"
                 self._detail = (
-                    "已安装 nltk，但缺少词性数据包；请运行："
+                    "已安装 nltk，但缺少词性数据包；请运行 hiroba-setup 或："
                     "python3 -c \"import nltk, nltk.pathsec as ps; ps.ENFORCE = False; "
-                    "nltk.download('averaged_perceptron_tagger_eng')\""
+                    "nltk.download('averaged_perceptron_tagger_eng'); nltk.download('wordnet')\""
                 )
                 return
             except Exception:
@@ -517,16 +564,14 @@ class EnglishPOSTagger:
                 self._backend = "builtin"
                 self._detail = (
                     "未安装 NLTK。推荐安装（纯 Python，兼容 Python 3.15）："
-                    "pip install nltk && python3 -c \"import nltk, nltk.pathsec as ps; "
-                    "ps.ENFORCE = False; nltk.download('averaged_perceptron_tagger_eng')\""
+                    "pip install nltk && hiroba-setup"
                 )
                 return
 
         self._backend = "builtin"
         self._detail = (
             "未安装 NLTK / spaCy，当前使用内置零依赖句法规则。"
-            "安装推荐：pip install nltk && python3 -c \"import nltk, nltk.pathsec as ps; "
-            "ps.ENFORCE = False; nltk.download('averaged_perceptron_tagger_eng')\""
+            "安装推荐：pip install nltk && hiroba-setup"
         )
 
     def tag_tokens(self, tokens: list[SentenceToken]) -> list[str]:
@@ -632,6 +677,124 @@ class EnglishPOSTagger:
             if len(self._infer_cache) > 128:
                 self._infer_cache.popitem(last=False)
         return result
+
+    def lemmatize(
+        self,
+        word: str,
+        *,
+        sentence: str = "",
+        tokens: list[SentenceToken] | None = None,
+        use_external: bool = True,
+    ) -> list[str]:
+        """Return ordered high-confidence dictionary lookup candidates via spaCy / NLTK WordNet."""
+        from hiroba.language import lemmatize_english_candidates, tokenize_english_sentence
+
+        raw = (word or "").strip()
+        if not raw:
+            return []
+        low = raw.lower()
+
+        # Multi-word phrases (e.g. "took off", "real things") use phrase rules directly
+        if " " in raw or not use_external:
+            return lemmatize_english_candidates(raw)
+
+        # Preserve exact all-caps acronyms (e.g. "RAC", "NASA", "US") without inflecting them
+        if raw.isupper() and len(raw) >= 2:
+            return [raw] if raw == low else [raw, low]
+
+        cands: list[str] = []
+
+        def _add(val: str) -> None:
+            v = (val or "").strip()
+            if v and v not in cands:
+                cands.append(v)
+
+        sent_clean = (sentence or "").strip()
+        sent_tokens: list[SentenceToken] = []
+        target_idx: int | None = None
+        if sent_clean:
+            sent_tokens = list(tokens) if tokens is not None else tokenize_english_sentence(sent_clean)
+            target_idx = _find_target_token_index(sent_tokens, raw, sent_clean)
+
+        # 1) spaCy contextual or standalone lemmatization
+        if self._backend == "spacy" and self._spacy_nlp is not None:
+            try:
+                doc_words = [t.surface for t in sent_tokens] if (sent_tokens and target_idx is not None) else [raw]
+                idx = target_idx if (sent_tokens and target_idx is not None) else 0
+                doc = self._spacy_nlp(" ".join(doc_words))
+                if idx < len(doc):
+                    sp_tok = doc[idx]
+                    sp_lemma = (getattr(sp_tok, "lemma_", "") or "").strip().lower()
+                    sp_pos = map_tag_to_canonical_pos(
+                        getattr(sp_tok, "tag_", "") or getattr(sp_tok, "pos_", "")
+                    )
+                    if sp_lemma and sp_lemma.isalpha() and sp_lemma != low:
+                        if sent_clean and sp_pos == "verb":
+                            _add(sp_lemma)
+                            _add(raw)
+                            _add(low)
+                        else:
+                            _add(raw)
+                            _add(low)
+                            _add(sp_lemma)
+                        return cands
+                    if sp_lemma and sp_lemma == low:
+                        _add(raw)
+                        _add(low)
+                        return cands
+            except Exception as exc:
+                logger.debug("[英文词元:spacy] 还原异常，回退下一步: %s", exc)
+
+        # 2) NLTK POS Tagger + WordNetLemmatizer
+        wnl = self._wordnet_lemmatizer
+        if wnl is not None:
+            try:
+                ctx_wn_pos = ""
+                if sent_tokens and target_idx is not None and self._nltk_tagger_fn is not None:
+                    tagged_poses = self.tag_tokens(sent_tokens)
+                    if target_idx < len(tagged_poses):
+                        ctx_wn_pos = self._CANONICAL_TO_WORDNET_POS.get(tagged_poses[target_idx], "")
+
+                if ctx_wn_pos:
+                    lemma = str(wnl.lemmatize(low, ctx_wn_pos) or "").strip().lower()
+                    if lemma and lemma != low:
+                        if ctx_wn_pos == "v":
+                            _add(lemma)
+                            _add(raw)
+                            _add(low)
+                        else:
+                            _add(raw)
+                            _add(low)
+                            _add(lemma)
+                        return cands
+
+                # Standalone word (or unchanged under contextual POS): probe WordNet POSes in order
+                _add(raw)
+                _add(low)
+                for wn_pos in ("v", "n", "a", "r"):
+                    if wn_pos == ctx_wn_pos:
+                        continue
+                    lemma = str(wnl.lemmatize(low, wn_pos) or "").strip().lower()
+                    if lemma and lemma != low:
+                        _add(lemma)
+                return cands
+            except Exception as exc:
+                logger.debug("[英文词元:wordnet] 还原异常，回退内置规则: %s", exc)
+
+        # 3) Zero-dependency builtin fallback
+        return lemmatize_english_candidates(raw)
+
+
+def lemmatize_english_with_nlp(
+    word: str,
+    *,
+    sentence: str = "",
+    use_external: bool = True,
+    tagger: EnglishPOSTagger | None = None,
+) -> list[str]:
+    """Generate ordered English lemma candidates using spaCy/NLTK WordNet first, then builtin rules."""
+    eng = tagger or get_english_pos_tagger()
+    return eng.lemmatize(word, sentence=sentence, use_external=use_external)
 
 
 _DEFAULT_TAGGER: EnglishPOSTagger | None = None
