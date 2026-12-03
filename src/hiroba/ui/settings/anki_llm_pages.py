@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import logging
-import threading
-from pathlib import Path
+from copy import deepcopy
 from typing import Any
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, GLib, Gtk
 
 from hiroba.config import AppConfig
-from hiroba.ui.main_window import CARD_TYPE_ITEMS
+from hiroba.models import CardType
+from hiroba.ui.main.helpers import CARD_TYPE_ITEMS
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +223,38 @@ class SettingsAnkiLlmMixin:
         page.add(auto_group)
         self.add(page)
 
+    def _apply_anki_llm_to_config(self, cfg: AppConfig) -> None:
+        """Persist Anki, Lapis/English model, and LLM tab widget values into ``cfg``."""
+        cfg.ankiconnect_url = self.anki_url_row.get_text().strip() or "http://127.0.0.1:8765"
+        cfg.ankiconnect_api_key = self.anki_key_row.get_text().strip()
+        cfg.default_deck = self.default_deck_row.get_text().strip() or "japanese"
+        cfg.default_model = self.default_model_row.get_text().strip() or "Lapis"
+        cfg.auto_detect_language = bool(self.auto_detect_lang_row.get_active())
+        cfg.english_deck = self.english_deck_row.get_text().strip() or "english"
+        cfg.english_model = self.english_model_row.get_text().strip() or "Hiroba English"
+
+        ct_idx = self.default_card_type_row.get_selected()
+        if 0 <= ct_idx < len(CARD_TYPE_ITEMS):
+            cfg.default_card_type = CARD_TYPE_ITEMS[ct_idx][0].value
+        else:
+            cfg.default_card_type = CardType.VOCAB.value
+
+        cfg.default_tags = [t for t in self.default_tags_row.get_text().split() if t]
+
+        cfg.llm_base_url = (
+            self.llm_base_url_row.get_text().strip() or "https://api.openai.com/v1"
+        )
+        cfg.llm_api_key = self.llm_api_key_row.get_text().strip()
+        cfg.llm_model = self.llm_model_row.get_text().strip() or "gpt-4o-mini"
+        cfg.llm_vision_model = self.llm_vision_model_row.get_text().strip()
+        lang_idx = self.llm_lang_row.get_selected()
+        if 0 <= lang_idx < len(self._target_langs):
+            cfg.llm_target_lang = self._target_langs[lang_idx]
+        cfg.llm_auto_pitch_after_add = bool(self.llm_auto_pitch_row.get_active())
+        cfg.llm_auto_translate_sentence_after_add = bool(
+            self.llm_auto_translate_sentence_row.get_active()
+        )
+
     def _detect_llm_preset_index(self) -> int:
         cur = (self.config.llm_base_url or "").rstrip("/")
         for idx, (_name, url, _m, _vm) in enumerate(LLM_PRESETS):
@@ -335,6 +367,7 @@ class SettingsAnkiLlmMixin:
     def _run_backfill_pitch(self) -> None:
         from hiroba.audio import AudioService
         from hiroba.llm import LLMClient
+        from hiroba.ui.async_runner import TaskHandle
         from hiroba.ui.services import backfill_hiroba_pitch_and_audio
 
         anki = self.services.anki
@@ -342,33 +375,33 @@ class SettingsAnkiLlmMixin:
             self._show_toast("AnkiConnect 客户端未初始化")
             return
 
-        self.apply_to_config()
-        llm = self.services.llm if self.services.llm is not None else LLMClient(self.config)
+        cfg_snapshot = deepcopy(self.apply_to_config())
+        llm = self.services.llm if self.services.llm is not None else LLMClient(cfg_snapshot)
         audio_service = (
-            self.services.audio if self.services.audio is not None else AudioService(self.config)
+            self.services.audio if self.services.audio is not None else AudioService(cfg_snapshot)
         )
-        ja_model = self.config.default_model or "Lapis"
-        en_model = getattr(self.config, "english_model", "") or "Hiroba English"
+        ja_model = cfg_snapshot.default_model or "Lapis"
+        en_model = getattr(cfg_snapshot, "english_model", "") or "Hiroba English"
 
         self.backfill_pitch_btn.set_sensitive(False)
         self.backfill_pitch_row.set_subtitle("正在扫描 Anki 中缺少声调或音频的 Hiroba 卡片...")
 
-        import threading
+        def _work(handle: TaskHandle) -> dict[str, Any]:
+            cancel_ev = handle.cancel_event
 
-        cancel_ev = threading.Event()
-        self._backfill_cancel = cancel_ev
+            def _on_progress(done: int, total: int, expr: str) -> None:
+                if self._destroyed or cancel_ev.is_set():
+                    return
+                GLib.idle_add(
+                    lambda d=done, t=total, e=expr: (
+                        (not self._destroyed)
+                        and self.backfill_pitch_row.set_subtitle(
+                            f"正在补充声调/音频 ({d}/{t})：{e}"
+                        ),
+                        False,
+                    )[1]
+                )
 
-        def _on_progress(done: int, total: int, expr: str) -> None:
-            if self._destroyed or cancel_ev.is_set():
-                return
-            GLib.idle_add(
-                lambda d=done, t=total, e=expr: (
-                    (not self._destroyed) and self.backfill_pitch_row.set_subtitle(f"正在补充声调/音频 ({d}/{t})：{e}"),
-                    False,
-                )[1]
-            )
-
-        def _work() -> dict[str, Any]:
             return backfill_hiroba_pitch_and_audio(
                 anki=anki,
                 llm=llm,
@@ -412,4 +445,11 @@ class SettingsAnkiLlmMixin:
             self.backfill_pitch_row.set_subtitle(f"批量补充失败: {exc}")
             self._show_toast(f"批量补充失败: {exc}")
 
-        self._tasks.submit(_work, _ok, _err, key="backfill")
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="backfill",
+            on_discard=lambda: self.backfill_pitch_btn.set_sensitive(True),
+            pass_handle=True,
+        )

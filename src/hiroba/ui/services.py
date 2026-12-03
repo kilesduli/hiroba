@@ -145,11 +145,11 @@ class UIServices:
     """Dependency-injection bundle connecting MainWindow / SettingsWindow to backends."""
 
     config: AppConfig = field(default_factory=AppConfig)
-    db: DictionaryDBProtocol | Any | None = None
-    lookup_engine: LookupEngineProtocol | Any | None = None
-    anki: AnkiClientProtocol | Any | None = None
-    llm: LLMClientProtocol | Any | None = None
-    audio: AudioServiceProtocol | Any | None = None
+    db: DictionaryDBProtocol | None = None
+    lookup_engine: LookupEngineProtocol | None = None
+    anki: AnkiClientProtocol | None = None
+    llm: LLMClientProtocol | None = None
+    audio: AudioServiceProtocol | None = None
     bridge: Any | None = None
     ocr_capture_fn: Callable[[], Path] = default_capture_screenshot
     ocr_clipboard_fn: Callable[[], Path | None] = default_clipboard_image

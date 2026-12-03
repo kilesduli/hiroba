@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from typing import Any
+from typing import Any, Callable
 
 import gi
 
@@ -19,13 +19,18 @@ from hiroba.logging_utils import get_log_buffer
 class LogWindow(Adw.Window):
     """Compact live log viewer showing lookup, segmentation, MDX, OCR, audio, and LLM logs."""
 
-    def __init__(self, transient_for: Gtk.Window | None = None) -> None:
+    def __init__(
+        self,
+        transient_for: Gtk.Window | None = None,
+        on_closed: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(transient_for=transient_for)
         self.set_title("Hiroba 处理日志")
         self.set_default_size(640, 420)
         self.set_size_request(420, 280)
 
         self._buffer_handler = get_log_buffer()
+        self._on_closed = on_closed
         self._closed = False
         self._max_lines = 800
         self._pending_lock = threading.Lock()
@@ -78,6 +83,7 @@ class LogWindow(Adw.Window):
 
         self._buffer_handler.add_listener(self._on_new_log_line)
         self.connect("close-request", self._on_close)
+        self.connect("destroy", self._on_destroy)
 
     def _on_new_log_line(self, line: str) -> None:
         if self._closed:
@@ -129,7 +135,7 @@ class LogWindow(Adw.Window):
         self.text_view.get_buffer().set_text("")
         self._toast_overlay.add_toast(Adw.Toast.new("日志已清空"))
 
-    def _on_close(self, *_args: Any) -> bool:
+    def _cleanup(self) -> None:
         self._closed = True
         self._buffer_handler.remove_listener(self._on_new_log_line)
         with self._pending_lock:
@@ -141,4 +147,18 @@ class LogWindow(Adw.Window):
                 GLib.source_remove(sid)
             except Exception:
                 pass
+        cb = self._on_closed
+        self._on_closed = None
+        if cb is not None:
+            cb()
+
+    def _on_close(self, *_args: Any) -> bool:
+        self._cleanup()
         return False
+
+    def _on_destroy(self, *_args: Any) -> None:
+        self._cleanup()
+
+    def destroy(self) -> None:
+        self._cleanup()
+        super().destroy()

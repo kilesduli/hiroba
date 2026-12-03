@@ -2,6 +2,7 @@
 
 from hiroba.ui.main.anki_workflow import MainWindowAnkiWorkflowMixin
 from hiroba.ui.main.audio_controller import MainWindowAudioMixin
+from hiroba.ui.main.capture_actions import MainWindowCaptureActionsMixin
 from hiroba.ui.main.helpers import (
     CARD_TYPE_ITEMS,
     QUICK_AUDIO_SOURCES,
@@ -25,6 +26,7 @@ __all__ = [
     "load_css",
     "MainWindowAnkiWorkflowMixin",
     "MainWindowAudioMixin",
+    "MainWindowCaptureActionsMixin",
     "MainWindowLayoutMixin",
     "MainWindowLookupDrawerMixin",
     "MainWindowSentenceTokensMixin",

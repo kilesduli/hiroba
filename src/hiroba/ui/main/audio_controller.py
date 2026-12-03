@@ -4,45 +4,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Callable
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Gtk
 
-from hiroba.hotkeys import format_accel_human
-from hiroba.models import (
-    CapturePayload,
-    CardType,
-    LLMAnalysisResult,
-    LapisNoteDraft,
-    LookupResult,
-    OCRResult,
-    PitchAccentEntry,
-    SentenceToken,
-    apply_bold_span,
-    strip_bold_tags,
-)
 from hiroba.services.enrichment import resolve_word_audio_file
 from hiroba.ui.main.helpers import (
-    CARD_TYPE_ITEMS,
-    QUICK_AUDIO_SOURCES,
     _CONCRETE_AUDIO_SOURCE_IDS,
     _InFlightAudioFetch,
-    _get_text,
-    _set_text,
-)
-from hiroba.ui.services import (
-    extract_local_mdx_audio,
-    safe_build_furigana,
-    safe_format_frequency_fields,
-    safe_format_glossary_html,
-    safe_format_pitch_fields,
-    safe_parse_pitch_hint,
-    summarize_compound_result,
-    summarize_entry_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,7 +25,6 @@ class MainWindowAudioMixin:
 
     def _on_clear_audio_clicked(self) -> None:
         """User explicitly removed the audio attachment via the badge close button."""
-        self._audio_fetch_gen += 1
         self._inflight_audio_fetch = None
         self._audio_cleared_by_user = True
         self._tasks.invalidate("audio")
@@ -272,28 +243,6 @@ class MainWindowAudioMixin:
             return
         self.trigger_fetch_audio(auto_triggered=True, reading_override=reading)
 
-    def _try_extract_local_mdx_audio(self, expr: str) -> Path | None:
-        """Extract word pronunciation directly from sibling ``.mdd`` files (zero network calls)."""
-        from hiroba.ui.services import extract_local_mdx_audio
-
-        entries = None
-        if (
-            self._last_lookup is not None
-            and self._last_lookup.exact_entries
-            and (self._last_lookup.query or "").strip().lower() == expr.strip().lower()
-        ):
-            entries = list(self._last_lookup.exact_entries)
-        pref_accent = (
-            getattr(self.config, "english_accent", "us") if self._language_mode == "en" else ""
-        )
-        return extract_local_mdx_audio(
-            self.services.db,
-            self.services.lookup_engine,
-            expr,
-            entries=entries,
-            preferred_accent=pref_accent,
-        )
-
     def trigger_fetch_audio(
         self,
         auto_triggered: bool = False,
@@ -353,8 +302,6 @@ class MainWindowAudioMixin:
             self._set_busy(True, "正在获取音频...")
 
         self._audio_cleared_by_user = False
-        self._audio_fetch_gen += 1
-        fetch_gen = self._audio_fetch_gen
         fetch_lang = self._language_mode
         try_mdx = bool(expr) and (
             req_source == "mdx"
@@ -379,7 +326,6 @@ class MainWindowAudioMixin:
             else self._current_audio_source
         )
         inflight = _InFlightAudioFetch(
-            gen=fetch_gen,
             expr=expr,
             reading=reading,
             language=fetch_lang,
@@ -412,7 +358,7 @@ class MainWindowAudioMixin:
                 inflight.error = exc
                 raise
             finally:
-                inflight.done.set()
+                inflight.finish()
 
         def _ok(res: tuple[Path, str, str]) -> None:
             from hiroba.audio.service import get_audio_source_spec
@@ -422,8 +368,6 @@ class MainWindowAudioMixin:
             path, actual_source, eff_reading = res
             if not auto_triggered:
                 self._set_busy(False)
-            if fetch_gen != self._audio_fetch_gen or self._destroyed:
-                return
             cur_expr = self.expression_entry.get_text().strip()
             if expr and cur_expr != expr:
                 return
@@ -451,8 +395,7 @@ class MainWindowAudioMixin:
                 self._inflight_audio_fetch = None
             if not auto_triggered:
                 self._set_busy(False, "音频获取失败")
-                if fetch_gen == self._audio_fetch_gen and not self._destroyed:
-                    self.show_toast(f"音频获取失败: {exc}")
+                self.show_toast(f"音频获取失败: {exc}")
 
         def _discard() -> None:
             if self._inflight_audio_fetch is inflight:
