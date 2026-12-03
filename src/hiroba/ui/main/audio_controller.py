@@ -25,7 +25,6 @@ class MainWindowAudioMixin:
 
     def _on_clear_audio_clicked(self) -> None:
         """User explicitly removed the audio attachment via the badge close button."""
-        self._audio_fetch_gen += 1
         self._inflight_audio_fetch = None
         self._audio_cleared_by_user = True
         self._tasks.invalidate("audio")
@@ -303,8 +302,6 @@ class MainWindowAudioMixin:
             self._set_busy(True, "正在获取音频...")
 
         self._audio_cleared_by_user = False
-        self._audio_fetch_gen += 1
-        fetch_gen = self._audio_fetch_gen
         fetch_lang = self._language_mode
         try_mdx = bool(expr) and (
             req_source == "mdx"
@@ -329,7 +326,6 @@ class MainWindowAudioMixin:
             else self._current_audio_source
         )
         inflight = _InFlightAudioFetch(
-            gen=fetch_gen,
             expr=expr,
             reading=reading,
             language=fetch_lang,
@@ -362,7 +358,7 @@ class MainWindowAudioMixin:
                 inflight.error = exc
                 raise
             finally:
-                inflight.done.set()
+                inflight.finish()
 
         def _ok(res: tuple[Path, str, str]) -> None:
             from hiroba.audio.service import get_audio_source_spec
@@ -372,8 +368,6 @@ class MainWindowAudioMixin:
             path, actual_source, eff_reading = res
             if not auto_triggered:
                 self._set_busy(False)
-            if fetch_gen != self._audio_fetch_gen or self._destroyed:
-                return
             cur_expr = self.expression_entry.get_text().strip()
             if expr and cur_expr != expr:
                 return
@@ -401,8 +395,7 @@ class MainWindowAudioMixin:
                 self._inflight_audio_fetch = None
             if not auto_triggered:
                 self._set_busy(False, "音频获取失败")
-                if fetch_gen == self._audio_fetch_gen and not self._destroyed:
-                    self.show_toast(f"音频获取失败: {exc}")
+                self.show_toast(f"音频获取失败: {exc}")
 
         def _discard() -> None:
             if self._inflight_audio_fetch is inflight:

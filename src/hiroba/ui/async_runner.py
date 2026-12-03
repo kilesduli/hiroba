@@ -103,27 +103,30 @@ class AsyncTaskRunner:
 
     def submit(
         self,
-        work: Callable[[], Any],
+        work: Callable[..., Any],
         on_success: Callable[[Any], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         *,
         key: str | None = None,
         on_discard: Callable[[], None] | None = None,
+        pass_handle: bool = False,
     ) -> TaskHandle:
         """Schedule ``work`` and deliver ``on_success`` / ``on_error`` only if still current & alive."""
-        gen = 0
         prev_handle: TaskHandle | None = None
         if key is not None:
             with self._lock:
                 gen = self._generations.get(key, 0) + 1
                 self._generations[key] = gen
                 prev_handle = self._active_handles.get(key)
-        handle = TaskHandle(key=key, generation=gen)
-        if key is not None:
-            with self._lock:
+                handle = TaskHandle(key=key, generation=gen)
                 self._active_handles[key] = handle
+        else:
+            handle = TaskHandle(key=None, generation=0)
         if prev_handle is not None:
             prev_handle.cancel()
+
+        def _invoke_work() -> Any:
+            return work(handle) if pass_handle else work()
 
         def _alive() -> bool:
             if self._is_alive is None:
@@ -157,12 +160,12 @@ class AsyncTaskRunner:
 
         custom_runner = self._run_async_getter() if self._run_async_getter is not None else None
         if custom_runner is not None:
-            custom_runner(work, _guarded_success, _guarded_error)
+            custom_runner(_invoke_work if pass_handle else work, _guarded_success, _guarded_error)
             return handle
 
         def _worker() -> None:
             try:
-                result = work()
+                result = _invoke_work()
             except Exception as exc:  # noqa: BLE001
                 GLib.idle_add(lambda e=exc: (_guarded_error(e), False)[1])
                 return

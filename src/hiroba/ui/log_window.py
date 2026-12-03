@@ -78,6 +78,7 @@ class LogWindow(Adw.Window):
 
         self._buffer_handler.add_listener(self._on_new_log_line)
         self.connect("close-request", self._on_close)
+        self.connect("destroy", self._on_destroy)
 
     def _on_new_log_line(self, line: str) -> None:
         if self._closed:
@@ -129,7 +130,7 @@ class LogWindow(Adw.Window):
         self.text_view.get_buffer().set_text("")
         self._toast_overlay.add_toast(Adw.Toast.new("日志已清空"))
 
-    def _on_close(self, *_args: Any) -> bool:
+    def _cleanup(self) -> None:
         self._closed = True
         self._buffer_handler.remove_listener(self._on_new_log_line)
         with self._pending_lock:
@@ -141,4 +142,14 @@ class LogWindow(Adw.Window):
                 GLib.source_remove(sid)
             except Exception:
                 pass
+
+    def _on_close(self, *_args: Any) -> bool:
+        self._cleanup()
         return False
+
+    def _on_destroy(self, *_args: Any) -> None:
+        self._cleanup()
+
+    def destroy(self) -> None:
+        self._cleanup()
+        super().destroy()

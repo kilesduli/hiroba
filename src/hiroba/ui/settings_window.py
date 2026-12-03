@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,13 +42,16 @@ class SettingsWindow(
         services: UIServices | None = None,
         transient_for: Gtk.Window | None = None,
         on_saved: Callable[[AppConfig], None] | None = None,
+        on_audio_sources_changed: Callable[[AppConfig], None] | None = None,
     ) -> None:
         super().__init__(transient_for=transient_for, modal=transient_for is not None)
         load_css()
 
         self.services = services or UIServices()
-        self.config = self.services.config
+        self._live_config = self.services.config
+        self.config = deepcopy(self._live_config)
         self._on_saved = on_saved
+        self._on_audio_sources_changed = on_audio_sources_changed
         self._destroyed = False
         self._tasks = AsyncTaskRunner(
             is_alive=lambda: not self._destroyed,
@@ -55,7 +59,6 @@ class SettingsWindow(
                 None if self.services.run_async is default_run_async else self.services.run_async
             ),
         )
-        self._backfill_cancel = None
         self._dict_rows: list[Gtk.Widget] = []
         self._folder_rows: list[Gtk.Widget] = []
         self._ocr_status_rows: list[Gtk.Widget] = []
@@ -75,6 +78,7 @@ class SettingsWindow(
         self._build_shortcuts_page()
 
         self.connect("close-request", self._on_close_request)
+        self.connect("destroy", self._on_destroy)
 
     def apply_to_config(self) -> AppConfig:
         """Read all form values back into self.config."""
@@ -158,7 +162,13 @@ class SettingsWindow(
             if hasattr(self.config, field_name):
                 setattr(self.config, field_name, accel)
 
-        return self.config
+        self._commit_draft_to_live()
+        return self._live_config
+
+    def _commit_draft_to_live(self) -> None:
+        """Atomically copy draft config fields back onto the live shared AppConfig."""
+        snapshot = deepcopy(self.config)
+        self._live_config.__dict__.update(snapshot.__dict__)
 
     def _show_toast(self, message: str, timeout: int = 4) -> None:
         """Show a Libadwaita toast notification inside SettingsWindow."""
@@ -167,23 +177,26 @@ class SettingsWindow(
         self.add_toast(toast)
 
     def save_settings(self, path: Path | None = None) -> AppConfig:
-        self.apply_to_config()
-        self.config.save(path)
+        cfg = self.apply_to_config()
+        cfg.save(path)
         if self._on_saved is not None:
-            self._on_saved(self.config)
-        return self.config
+            self._on_saved(cfg)
+        return cfg
+
+    def _on_destroy(self, *_args: Any) -> None:
+        self._destroyed = True
+        self._tasks.invalidate_all()
+
+    def destroy(self) -> None:
+        self._on_destroy()
+        super().destroy()
 
     def _on_close_request(self, *_args: Any) -> bool:
-        self._destroyed = True
-        if self._backfill_cancel is not None:
-            self._backfill_cancel.set()
-        self._tasks.invalidate_all()
+        self._on_destroy()
         try:
             self.save_settings()
         except Exception as exc:  # noqa: BLE001
-            import logging
-
-            logging.getLogger(__name__).warning("Failed to save settings on close: %s", exc)
+            logger.warning("Failed to save settings on close: %s", exc)
         return False
 
 

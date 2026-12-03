@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 import gi
 
@@ -13,6 +15,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Gdk, Gtk
 
 from hiroba.models import CardType
+
+logger = logging.getLogger(__name__)
 
 CARD_TYPE_ITEMS: list[tuple[CardType, str, str]] = [
     (CardType.VOCAB, "词汇", "Lapis 词汇卡 (Vocab)"),
@@ -68,7 +72,6 @@ def _set_text(text_view: Gtk.TextView, text: str) -> None:
 class _InFlightAudioFetch:
     """Tracks an active background word-audio fetch so a fast Add can reuse its result."""
 
-    gen: int
     expr: str
     reading: str
     language: str
@@ -78,5 +81,32 @@ class _InFlightAudioFetch:
     actual_source: str = ""
     eff_reading: str = ""
     error: Exception | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _callbacks: list[Callable[[_InFlightAudioFetch], None]] = field(
+        default_factory=list, repr=False
+    )
+
+    def add_done_callback(self, cb: Callable[[_InFlightAudioFetch], None]) -> None:
+        """Run ``cb(self)`` immediately if already finished, or right after ``finish()``."""
+        run_now = False
+        with self._lock:
+            if self.done.is_set():
+                run_now = True
+            else:
+                self._callbacks.append(cb)
+        if run_now:
+            cb(self)
+
+    def finish(self) -> None:
+        """Mark the fetch complete and invoke registered completion callbacks."""
+        with self._lock:
+            self.done.set()
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for cb in callbacks:
+            try:
+                cb(self)
+            except Exception:  # noqa: BLE001
+                logger.exception("Error in _InFlightAudioFetch completion callback")
 
 

@@ -99,7 +99,6 @@ class MainWindow(
         self._last_audio_key: tuple[str, str, str] | None = None
         self._current_audio_source: str = self._default_concrete_audio_source()
         self._audio_source_overridden: bool = False
-        self._audio_fetch_gen: int = 0
         self._inflight_audio_fetch: _InFlightAudioFetch | None = None
         self._audio_cleared_by_user: bool = False
         self._recording_session: Any | None = None
@@ -114,6 +113,7 @@ class MainWindow(
         self._duplicate_allow_auto: bool = False
         self._last_dup_dialog: Any | None = None
         self._last_lookup: LookupResult | None = None
+        self._sense_pick_buttons: list[tuple[Gtk.Button, str]] = []
         self._sentence_tokens: list[SentenceToken] = []
         self._token_buttons: list[Gtk.Button | None] = []
         self._selected_token_range: tuple[int, int] | None = None
@@ -121,6 +121,7 @@ class MainWindow(
         self._sentence_token_timeout_id: int | None = None
         self._language_mode: str = "ja"  # "ja" | "en"
         self._settings_window: Any | None = None
+        self._log_window: Any | None = None
         self._anki_poll_interval_sec: int = 4
         self._anki_poll_timeout_id: int | None = None
         self._anki_poll_in_flight: bool = False
@@ -378,7 +379,7 @@ class MainWindow(
             if self._current_audio_source != "local":
                 self.set_audio_attachment(None)
         if self._inflight_audio_fetch is not None and self._inflight_audio_fetch.expr != expr:
-            self._audio_fetch_gen += 1
+            self._tasks.invalidate("audio")
             self._inflight_audio_fetch = None
         self._audio_cleared_by_user = False
         if not expr:
@@ -538,12 +539,13 @@ class MainWindow(
         self._frequency_html = ""
         self._freq_sort = ""
         self._last_lookup = None
+        self._sense_pick_buttons.clear()
 
         self.pitch_badge.set_visible(False)
         self.freq_badge.set_visible(False)
         self.dup_badge.set_visible(False)
         self.lookup_revealer.set_reveal_child(False)
-        self._audio_fetch_gen += 1
+        self._tasks.invalidate("audio")
         self._inflight_audio_fetch = None
         self._audio_cleared_by_user = False
         self.set_audio_attachment(None)
@@ -575,6 +577,14 @@ class MainWindow(
             existing.present()
             return existing
         win = LogWindow(transient_for=self)
+
+        def _clear_log_ref(*_args: Any) -> bool:
+            if getattr(self, "_log_window", None) is win:
+                self._log_window = None
+            return False
+
+        win.connect("close-request", _clear_log_ref)
+        win.connect("destroy", _clear_log_ref)
         self._log_window = win
         win.present()
         return win
@@ -590,6 +600,7 @@ class MainWindow(
             services=self.services,
             transient_for=self,
             on_saved=self._on_settings_saved,
+            on_audio_sources_changed=self._on_audio_sources_changed,
         )
 
         def _clear_ref(*_args: Any) -> bool:
@@ -598,9 +609,18 @@ class MainWindow(
             return False
 
         win.connect("close-request", _clear_ref)
+        win.connect("destroy", _clear_ref)
         self._settings_window = win
         win.present()
         return win
+
+    def _on_audio_sources_changed(self, new_config: Any) -> None:
+        """Lightweight sync when audio source switches/order change inside SettingsWindow."""
+        self.config = new_config
+        self._last_audio_key = None
+        if not self._audio_source_overridden:
+            self._current_audio_source = self._default_concrete_audio_source()
+        self._sync_audio_source_button()
 
     def _on_settings_saved(self, new_config: Any) -> None:
         self.config = new_config

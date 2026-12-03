@@ -333,6 +333,7 @@ class SettingsAnkiLlmMixin:
     def _run_backfill_pitch(self) -> None:
         from hiroba.audio import AudioService
         from hiroba.llm import LLMClient
+        from hiroba.ui.async_runner import TaskHandle
         from hiroba.ui.services import backfill_hiroba_pitch_and_audio
 
         anki = self.services.anki
@@ -340,33 +341,33 @@ class SettingsAnkiLlmMixin:
             self._show_toast("AnkiConnect 客户端未初始化")
             return
 
-        self.apply_to_config()
-        llm = self.services.llm if self.services.llm is not None else LLMClient(self.config)
+        cfg_snapshot = deepcopy(self.apply_to_config())
+        llm = self.services.llm if self.services.llm is not None else LLMClient(cfg_snapshot)
         audio_service = (
-            self.services.audio if self.services.audio is not None else AudioService(self.config)
+            self.services.audio if self.services.audio is not None else AudioService(cfg_snapshot)
         )
-        ja_model = self.config.default_model or "Lapis"
-        en_model = getattr(self.config, "english_model", "") or "Hiroba English"
+        ja_model = cfg_snapshot.default_model or "Lapis"
+        en_model = getattr(cfg_snapshot, "english_model", "") or "Hiroba English"
 
         self.backfill_pitch_btn.set_sensitive(False)
         self.backfill_pitch_row.set_subtitle("正在扫描 Anki 中缺少声调或音频的 Hiroba 卡片...")
 
-        import threading
+        def _work(handle: TaskHandle) -> dict[str, Any]:
+            cancel_ev = handle.cancel_event
 
-        cancel_ev = threading.Event()
-        self._backfill_cancel = cancel_ev
+            def _on_progress(done: int, total: int, expr: str) -> None:
+                if self._destroyed or cancel_ev.is_set():
+                    return
+                GLib.idle_add(
+                    lambda d=done, t=total, e=expr: (
+                        (not self._destroyed)
+                        and self.backfill_pitch_row.set_subtitle(
+                            f"正在补充声调/音频 ({d}/{t})：{e}"
+                        ),
+                        False,
+                    )[1]
+                )
 
-        def _on_progress(done: int, total: int, expr: str) -> None:
-            if self._destroyed or cancel_ev.is_set():
-                return
-            GLib.idle_add(
-                lambda d=done, t=total, e=expr: (
-                    (not self._destroyed) and self.backfill_pitch_row.set_subtitle(f"正在补充声调/音频 ({d}/{t})：{e}"),
-                    False,
-                )[1]
-            )
-
-        def _work() -> dict[str, Any]:
             return backfill_hiroba_pitch_and_audio(
                 anki=anki,
                 llm=llm,
@@ -410,4 +411,11 @@ class SettingsAnkiLlmMixin:
             self.backfill_pitch_row.set_subtitle(f"批量补充失败: {exc}")
             self._show_toast(f"批量补充失败: {exc}")
 
-        self._tasks.submit(_work, _ok, _err, key="backfill")
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="backfill",
+            on_discard=lambda: self.backfill_pitch_btn.set_sensitive(True),
+            pass_handle=True,
+        )

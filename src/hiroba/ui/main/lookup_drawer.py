@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from copy import deepcopy
 from typing import Any
 
 import gi
@@ -803,10 +804,11 @@ class MainWindowLookupDrawerMixin:
 
     def trigger_screenshot_ocr(self) -> None:
         self._set_busy(True, "请选择截图区域...")
+        cfg_snapshot = deepcopy(self.config)
 
         def _work() -> OCRResult:
             img_path = self.services.ocr_capture_fn()
-            return self.services.ocr_run_fn(img_path, self.config, None)
+            return self.services.ocr_run_fn(img_path, cfg_snapshot, None)
 
         def _ok(result: OCRResult) -> None:
             self._set_busy(False)
@@ -816,16 +818,23 @@ class MainWindowLookupDrawerMixin:
             self._set_busy(False, "截图 OCR 取消或失败")
             self.show_toast(f"截图 OCR 失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="ocr",
+            on_discard=lambda: self._set_busy(False),
+        )
 
     def trigger_clipboard_ocr(self) -> None:
         self._set_busy(True, "正在读取剪贴板图片...")
+        cfg_snapshot = deepcopy(self.config)
 
         def _work() -> OCRResult | None:
             img_path = self.services.ocr_clipboard_fn()
             if img_path is None:
                 return None
-            return self.services.ocr_run_fn(img_path, self.config, None)
+            return self.services.ocr_run_fn(img_path, cfg_snapshot, None)
 
         def _ok(result: OCRResult | None) -> None:
             self._set_busy(False)
@@ -838,7 +847,13 @@ class MainWindowLookupDrawerMixin:
             self._set_busy(False, "剪贴板 OCR 失败")
             self.show_toast(f"剪贴板 OCR 失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="ocr",
+            on_discard=lambda: self._set_busy(False),
+        )
 
     def trigger_clipboard_text_capture(self) -> None:
         """Read text from the system clipboard, populate Hiroba, and auto-lookup."""
@@ -869,4 +884,10 @@ class MainWindowLookupDrawerMixin:
             self._set_busy(False, "剪贴板取词失败")
             self.show_toast(f"剪贴板取词失败: {exc}")
 
-        self.services.run_async(_work, _ok, _err)
+        self._tasks.submit(
+            _work,
+            _ok,
+            _err,
+            key="clipboard_text",
+            on_discard=lambda: self._set_busy(False),
+        )

@@ -462,20 +462,30 @@ class SettingsOcrAudioMixin:
             self.audio_group.add(row)
             self._audio_source_rows.append(row)
 
+    def _sync_audio_source_selection_live(self) -> None:
+        """Propagate audio source enable/order edits to MainWindow without full save/toast spam."""
+        order = list(self._audio_order)
+        enabled = [sid for sid in self._audio_order if sid in self._audio_enabled]
+        for target_cfg in (self.config, getattr(self, "_live_config", None)):
+            if target_cfg is None:
+                continue
+            if target_cfg.audio_source != "none":
+                target_cfg.audio_source = "auto"
+            target_cfg.audio_source_order = list(order)
+            target_cfg.audio_enabled_sources = list(enabled)
+        cb = getattr(self, "_on_audio_sources_changed", None)
+        if cb is not None:
+            cb(getattr(self, "_live_config", self.config))
+
     def _toggle_audio_source(self, source_id: str, enabled: bool) -> bool:
         if enabled:
             self._audio_enabled.add(source_id)
         else:
             self._audio_enabled.discard(source_id)
-        # Immediately propagate audio source switch changes to config / MainWindow
-        self.apply_to_config()
-        if self._on_saved is not None:
-            self._on_saved(self.config)
+        self._sync_audio_source_selection_live()
         return False
 
     def _reorder_audio_source(self, src_id: str, dst_id: str) -> None:
         self._audio_order = self._reorder_id_list(self._audio_order, src_id, dst_id)
         self._populate_audio_source_rows()
-        self.apply_to_config()
-        if self._on_saved is not None:
-            self._on_saved(self.config)
+        self._sync_audio_source_selection_live()
