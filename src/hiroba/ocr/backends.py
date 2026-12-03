@@ -7,22 +7,24 @@ from collections import deque
 import importlib.util
 import json
 import logging
+import os
 import re
 import selectors
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from PIL import Image, ImageOps
 
 from hiroba.config import AppConfig, get_data_dir
 from hiroba.llm import LLMClient
 from hiroba.models import OCRResult
-from hiroba.net import is_local_url as _is_local_url, normalize_priority_order
+from hiroba.net import normalize_priority_order
+from hiroba.services.card_builder import is_llm_configured
 
 logger = logging.getLogger(__name__)
 
@@ -34,8 +36,9 @@ _SIDECAR_WORKERS: dict[str, "_SidecarOCRProcess"] = {}
 _SIDECAR_LOCK = threading.Lock()
 _SIDECAR_MODULES_CACHE: tuple[Path | None, float, set[str]] | None = None
 _SIDECAR_MODULES_LOCK = threading.Lock()
-_TESSERACT_LANGS_CACHE: tuple[str, float, list[str]] | None = None
+_TESSERACT_LANGS_CACHE: tuple[str, float, float, float, list[str]] | None = None
 _TESSERACT_LANGS_LOCK = threading.Lock()
+_TESSERACT_LANGS_TTL = 30.0
 _SIDECAR_INFER_TIMEOUT = 120.0
 
 
@@ -128,6 +131,7 @@ class _SidecarOCRProcess:
         self.backend = backend
         self.timeout = float(timeout)
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_buf = bytearray()
         self._stderr_tail: deque[str] = deque(maxlen=64)
         self._stderr_thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -150,6 +154,7 @@ class _SidecarOCRProcess:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
         worker_script = Path(__file__).with_name("_sidecar_worker.py")
+        self._stdout_buf.clear()
         self._stderr_tail = deque(maxlen=64)
         proc = subprocess.Popen(
             [str(self.python_path), str(worker_script), self.backend],
@@ -172,18 +177,39 @@ class _SidecarOCRProcess:
         return proc
 
     def _readline_with_timeout(self, stream: Any, timeout: float) -> tuple[bool, str]:
-        """Read one line from ``stream`` with a wall-clock timeout using selectors."""
+        """Read one UTF-8 line using raw ``os.read`` into a per-instance buffer with a monotonic deadline."""
         try:
             fd = stream.fileno()
         except Exception:
             return True, stream.readline()
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
         sel = selectors.DefaultSelector()
         try:
             sel.register(fd, selectors.EVENT_READ)
-            events = sel.select(timeout=timeout)
-            if not events:
-                return False, ""
-            return True, stream.readline()
+            while True:
+                nl_idx = self._stdout_buf.find(b"\n")
+                if nl_idx != -1:
+                    raw_line = bytes(self._stdout_buf[: nl_idx + 1])
+                    del self._stdout_buf[: nl_idx + 1]
+                    return True, raw_line.decode("utf-8", errors="replace")
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, ""
+
+                events = sel.select(timeout=remaining)
+                if not events:
+                    return False, ""
+
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if self._stdout_buf:
+                        raw_line = bytes(self._stdout_buf)
+                        self._stdout_buf.clear()
+                        return True, raw_line.decode("utf-8", errors="replace")
+                    return True, ""
+                self._stdout_buf.extend(chunk)
         finally:
             sel.close()
 
@@ -245,6 +271,7 @@ class _SidecarOCRProcess:
     def _reset(self) -> None:
         proc = self._proc
         self._proc = None
+        self._stdout_buf.clear()
         if proc is None:
             return
         for stream in (proc.stdin, proc.stdout):
@@ -303,12 +330,39 @@ _LANG_FALLBACK_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _vision_llm_configured(config: AppConfig) -> bool:
-    return bool(config.llm_api_key.strip()) or _is_local_url(config.llm_base_url)
+def _tessdata_dir_mtime(tesseract_bin: str) -> float:
+    """Return latest mtime across known tessdata directories so newly installed langpacks invalidate cache."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("TESSDATA_PREFIX", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+        candidates.append(Path(env_dir) / "tessdata")
+    try:
+        bin_prefix = Path(tesseract_bin).resolve().parent.parent
+        candidates.append(bin_prefix / "share" / "tesseract" / "tessdata")
+        candidates.append(bin_prefix / "share" / "tessdata")
+    except OSError:
+        pass
+    candidates.extend(
+        [
+            Path("/usr/share/tesseract/tessdata"),
+            Path("/usr/share/tesseract-ocr/5/tessdata"),
+            Path("/usr/share/tesseract-ocr/4.00/tessdata"),
+            Path("/usr/local/share/tessdata"),
+        ]
+    )
+    latest = 0.0
+    for directory in candidates:
+        try:
+            if directory.is_dir():
+                latest = max(latest, directory.stat().st_mtime)
+        except OSError:
+            continue
+    return latest
 
 
 def _get_tesseract_langs() -> list[str]:
-    """Return the list of installed Tesseract language codes (cached by binary mtime)."""
+    """Return installed Tesseract language codes (cached by binary/tessdata mtime + short TTL)."""
     global _TESSERACT_LANGS_CACHE
     tesseract = shutil.which("tesseract")
     if not tesseract:
@@ -317,13 +371,17 @@ def _get_tesseract_langs() -> list[str]:
         bin_mtime = Path(tesseract).stat().st_mtime
     except OSError:
         bin_mtime = 0.0
+    tessdata_mtime = _tessdata_dir_mtime(tesseract)
+    now = time.monotonic()
     with _TESSERACT_LANGS_LOCK:
         if (
             _TESSERACT_LANGS_CACHE is not None
             and _TESSERACT_LANGS_CACHE[0] == tesseract
             and _TESSERACT_LANGS_CACHE[1] == bin_mtime
+            and _TESSERACT_LANGS_CACHE[2] == tessdata_mtime
+            and (now - _TESSERACT_LANGS_CACHE[3]) < _TESSERACT_LANGS_TTL
         ):
-            return list(_TESSERACT_LANGS_CACHE[2])
+            return list(_TESSERACT_LANGS_CACHE[4])
     try:
         res = subprocess.run(
             [tesseract, "--list-langs"],
@@ -346,7 +404,7 @@ def _get_tesseract_langs() -> list[str]:
             continue
         langs.append(item)
     with _TESSERACT_LANGS_LOCK:
-        _TESSERACT_LANGS_CACHE = (tesseract, bin_mtime, list(langs))
+        _TESSERACT_LANGS_CACHE = (tesseract, bin_mtime, tessdata_mtime, time.monotonic(), list(langs))
     return langs
 
 
@@ -355,7 +413,7 @@ def detect_available_backends(config: AppConfig) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
     # 1. Vision LLM
-    vision_available = _vision_llm_configured(config)
+    vision_available = is_llm_configured(config)
     vision_model = config.llm_vision_model.strip() or config.llm_model.strip()
     if vision_available:
         vision_detail = f"Configured ({vision_model} @ {config.llm_base_url})"
@@ -510,26 +568,27 @@ def _run_manga_ocr(image_path: Path) -> OCRResult:
 
 def _run_rapidocr(image_path: Path) -> OCRResult:
     global _RAPID_OCR_INSTANCE
+    try:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from rapidocr import RapidOCR  # type: ignore[import-not-found]
+        except ImportError as exc:
+            sidecar_res = _run_sidecar_ocr("rapidocr", image_path)
+            if sidecar_res is not None:
+                return sidecar_res
+            return OCRResult(
+                text="",
+                image_path=str(image_path),
+                backend="rapidocr",
+                error=(
+                    f"rapidocr is not installed ({exc}). "
+                    "Run: hiroba-setup --ocr"
+                ),
+            )
+
     with _RAPID_OCR_LOCK:
         if _RAPID_OCR_INSTANCE is None:
-            try:
-                from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
-            except ImportError:
-                try:
-                    from rapidocr import RapidOCR  # type: ignore[import-not-found]
-                except ImportError as exc:
-                    sidecar_res = _run_sidecar_ocr("rapidocr", image_path)
-                    if sidecar_res is not None:
-                        return sidecar_res
-                    return OCRResult(
-                        text="",
-                        image_path=str(image_path),
-                        backend="rapidocr",
-                        error=(
-                            f"rapidocr is not installed ({exc}). "
-                            "Run: hiroba-setup --ocr"
-                        ),
-                    )
             _RAPID_OCR_INSTANCE = RapidOCR()
         output = _RAPID_OCR_INSTANCE(str(image_path))
     lines: list[str] = []
@@ -558,8 +617,8 @@ def _run_rapidocr(image_path: Path) -> OCRResult:
 
 
 def _run_vision_llm(image_path: Path, config: AppConfig) -> OCRResult:
-    client = LLMClient(config)
-    text = client.ocr_image(image_path)
+    with LLMClient(config) as client:
+        text = client.ocr_image(image_path)
     return OCRResult(text=text.strip(), image_path=str(image_path), backend="vision_llm")
 
 

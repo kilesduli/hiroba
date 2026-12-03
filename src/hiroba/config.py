@@ -10,7 +10,12 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from hiroba.net import normalize_priority_order
+
 logger = logging.getLogger(__name__)
+
+_LEGACY_OCR_BACKENDS: tuple[str, ...] = ("manga_ocr", "rapidocr", "vision_llm", "tesseract")
+_LEGACY_AUDIO_SOURCES: tuple[str, ...] = ("jpod101", "voicevox", "google_tts")
 
 
 def get_config_dir() -> Path:
@@ -145,7 +150,39 @@ class AppConfig:
                 raise ValueError("Config root must be a JSON object")
             valid = {f for f in cls.__dataclass_fields__}
             filtered = {k: v for k, v in data.items() if k in valid}
-            return cls(**filtered)
+            cfg = cls(**filtered)
+
+            # Migrate legacy concrete ocr_backend / audio_source overrides cleanly into
+            # ordered priority lists while keeping explicit "none" intact.
+            raw_ocr = (cfg.ocr_backend or "auto").strip().lower()
+            if raw_ocr in _LEGACY_OCR_BACKENDS:
+                cfg.ocr_backend_order = normalize_priority_order(
+                    [raw_ocr, *(cfg.ocr_backend_order or [])],
+                    _LEGACY_OCR_BACKENDS,
+                )
+                if "ocr_enabled_backends" not in filtered:
+                    cfg.ocr_enabled_backends = [raw_ocr]
+                elif raw_ocr not in {
+                    str(x).strip().lower() for x in (cfg.ocr_enabled_backends or [])
+                }:
+                    cfg.ocr_enabled_backends = [raw_ocr, *list(cfg.ocr_enabled_backends or [])]
+                cfg.ocr_backend = "auto"
+
+            raw_audio = (cfg.audio_source or "auto").strip().lower()
+            if raw_audio in _LEGACY_AUDIO_SOURCES:
+                cfg.audio_source_order = normalize_priority_order(
+                    [raw_audio, *(cfg.audio_source_order or [])],
+                    _LEGACY_AUDIO_SOURCES,
+                )
+                if "audio_enabled_sources" not in filtered:
+                    cfg.audio_enabled_sources = [raw_audio]
+                elif raw_audio not in {
+                    str(x).strip().lower() for x in (cfg.audio_enabled_sources or [])
+                }:
+                    cfg.audio_enabled_sources = [raw_audio, *list(cfg.audio_enabled_sources or [])]
+                cfg.audio_source = "auto"
+
+            return cfg
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to load config from %s: %s", cfg_path, exc)
             try:
