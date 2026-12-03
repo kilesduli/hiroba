@@ -222,6 +222,17 @@ def _capture_via_cli_tool(cmd: list[str], target_path: Path, name: str) -> Path:
         raise ScreenshotError(f"{name} timed out waiting for screenshot.") from exc
     if res.returncode != 0:
         stderr = (res.stderr or "").strip()
+        low_err = stderr.lower()
+        if (
+            "cancel" in low_err
+            or "abort" in low_err
+            or (
+                res.returncode == 1
+                and not stderr
+                and name in ("spectacle", "gnome-screenshot", "scrot")
+            )
+        ):
+            raise _UserCancelledError(f"{name} cancelled by user.")
         raise ScreenshotError(f"{name} failed (exit {res.returncode}): {stderr}")
     if not target_path.is_file() or target_path.stat().st_size == 0:
         raise _UserCancelledError(f"{name} did not produce an image (cancelled?).")
@@ -432,12 +443,15 @@ def get_clipboard_text() -> str | None:
         if not wl_paste:
             return None
         for extra in (["--no-newline", "--type", "text/plain;charset=utf-8"], ["--no-newline"]):
-            res = subprocess.run(
-                [wl_paste, *extra],
-                capture_output=True,
-                check=False,
-                timeout=3,
-            )
+            try:
+                res = subprocess.run(
+                    [wl_paste, *extra],
+                    capture_output=True,
+                    check=False,
+                    timeout=3,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
             if res.returncode == 0 and res.stdout:
                 txt = res.stdout.decode("utf-8", errors="replace").strip()
                 if txt:
@@ -448,12 +462,15 @@ def get_clipboard_text() -> str | None:
         xclip = shutil.which("xclip")
         if not xclip:
             return None
-        res = subprocess.run(
-            [xclip, "-selection", "clipboard", "-o"],
-            capture_output=True,
-            check=False,
-            timeout=3,
-        )
+        try:
+            res = subprocess.run(
+                [xclip, "-selection", "clipboard", "-o"],
+                capture_output=True,
+                check=False,
+                timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
         if res.returncode == 0 and res.stdout:
             txt = res.stdout.decode("utf-8", errors="replace").strip()
             if txt:

@@ -4,49 +4,30 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, GLib
 
-from hiroba.hotkeys import format_accel_human
 from hiroba.models import (
-    CapturePayload,
     CardType,
-    LLMAnalysisResult,
     LapisNoteDraft,
-    LookupResult,
-    OCRResult,
-    PitchAccentEntry,
-    SentenceToken,
-    apply_bold_span,
     strip_bold_tags,
 )
 from hiroba.services.enrichment import (
     attach_audio_to_anki_note,
+    is_word_audio_enabled,
     resolve_word_audio_file,
+    should_auto_translate_sentence,
 )
 from hiroba.ui.main.helpers import (
-    CARD_TYPE_ITEMS,
-    QUICK_AUDIO_SOURCES,
-    _CONCRETE_AUDIO_SOURCE_IDS,
     _InFlightAudioFetch,
     _get_text,
-    _set_text,
 )
-from hiroba.ui.services import (
-    extract_local_mdx_audio,
-    safe_build_furigana,
-    safe_format_frequency_fields,
-    safe_format_glossary_html,
-    safe_format_pitch_fields,
-    safe_parse_pitch_hint,
-    summarize_compound_result,
-    summarize_entry_text,
-)
+from hiroba.ui.services import safe_build_furigana
 
 logger = logging.getLogger(__name__)
 
@@ -154,8 +135,11 @@ class MainWindowAnkiWorkflowMixin:
                 return
             self.set_anki_status(False, detail=str(exc))
 
+        def _discard() -> None:
+            self._anki_poll_in_flight = False
+
         try:
-            self.services.run_async(_work, _ok, _err)
+            self._tasks.submit(_work, _ok, _err, key="anki_status", on_discard=_discard)
         except Exception:
             self._anki_poll_in_flight = False
             raise
@@ -421,7 +405,11 @@ class MainWindowAnkiWorkflowMixin:
             self._set_busy(False, "添加失败")
             self.show_toast(f"添加失败: {msg}", timeout=5)
 
-        self.services.run_async(_work, _ok, _err)
+        def _discard() -> None:
+            self.add_btn.set_sensitive(True)
+            self._set_busy(False)
+
+        self._tasks.submit(_work, _ok, _err, key="add_note", on_discard=_discard)
 
     def _maybe_post_add_audio(
         self,
@@ -454,9 +442,10 @@ class MainWindowAnkiWorkflowMixin:
         ):
             return
 
-        cfg_source = (self.config.audio_source or "auto").strip().lower()
-        auto_disabled = (cfg_source == "none") or (
-            cfg_source == "auto" and not getattr(self.config, "audio_enabled_sources", ["jpod101"])
+        auto_disabled = not is_word_audio_enabled(
+            self.config,
+            language=draft.language,
+            has_local_db=self.services.db is not None,
         )
         if auto_disabled and inflight is None and not source_overridden:
             return
@@ -480,11 +469,9 @@ class MainWindowAnkiWorkflowMixin:
         def _work() -> tuple[str, str, str] | None:
             audio_path: Path | None = None
             actual_source = ""
-            if inflight is not None:
-                inflight.done.wait(timeout=30.0)
-                if inflight.path is not None and Path(inflight.path).is_file():
-                    audio_path = Path(inflight.path)
-                    actual_source = inflight.actual_source
+            if inflight is not None and inflight.path is not None and Path(inflight.path).is_file():
+                audio_path = Path(inflight.path)
+                actual_source = inflight.actual_source
 
             if audio_path is None:
                 resolved, src, _eff_r = resolve_word_audio_file(
@@ -536,7 +523,10 @@ class MainWindowAnkiWorkflowMixin:
         def _err(exc: Exception) -> None:
             logger.warning("[音频补充] 卡片 #%d (%s) 音频获取或回写失败: %s", note_id, expr or reading, exc)
 
-        self._tasks.submit(_work, _ok, _err)
+        if inflight is not None:
+            inflight.add_done_callback(lambda _inf: self._tasks.submit(_work, _ok, _err))
+        else:
+            self._tasks.submit(_work, _ok, _err)
 
     def _is_llm_configured(self) -> bool:
         from hiroba.services.card_builder import is_llm_configured
@@ -595,23 +585,7 @@ class MainWindowAnkiWorkflowMixin:
 
     def _maybe_post_add_llm_sentence_translation(self, note_id: int, draft: LapisNoteDraft) -> None:
         """Asynchronously translate a whole-sentence card (no target word selected) and patch Anki."""
-        if not getattr(self.config, "llm_auto_translate_sentence_after_add", False):
-            return
-        if draft.card_type != CardType.SENTENCE:
-            return
-
-        raw_sent = (draft.sentence or "").strip()
-        if not raw_sent or "<b>" in raw_sent.lower():
-            return
-        plain_sent = strip_bold_tags(raw_sent).strip()
-        expr_plain = strip_bold_tags(draft.expression or "").strip()
-        if expr_plain and expr_plain != plain_sent:
-            return
-
-        if draft.language == "en":
-            if (draft.sentence_translation or "").strip() or (draft.main_definition or "").strip():
-                return
-        elif (draft.main_definition or "").strip():
+        if not should_auto_translate_sentence(draft, self.config):
             return
 
         llm = self.services.llm

@@ -27,6 +27,20 @@ from hiroba.yomitan.furigana import (
 
 logger = logging.getLogger(__name__)
 
+_JA_VERB_OR_ADJ_EXACT_TAGS = frozenset(
+    {"v1", "v5", "vk", "vs", "vz", "adj-i", "v", "vt", "vi", "動詞", "形容詞"}
+)
+_JA_VERB_OR_ADJ_TAG_PREFIXES: tuple[str, ...] = ("v5", "v1", "vs", "adj-i")
+
+
+def is_japanese_verb_or_adj_entry(entry: TermEntry) -> bool:
+    """Return True if a Japanese dictionary ``TermEntry`` is a verb or i-adjective."""
+    tags = [t.lower() for t in (entry.rules + entry.definition_tags) if t]
+    return any(
+        t in _JA_VERB_OR_ADJ_EXACT_TAGS or t.startswith(_JA_VERB_OR_ADJ_TAG_PREFIXES)
+        for t in tags
+    )
+
 
 def safe_build_furigana(expression: str, reading: str) -> str:
     """Build Anki Lapis bracket furigana."""
@@ -73,7 +87,6 @@ def get_selectable_english_senses(
     from hiroba.language import (
         detect_language,
         infer_english_pos_in_sentence,
-        rank_english_pos_sections,
     )
 
     if detect_language(entry.expression) != "en":
@@ -96,12 +109,12 @@ def get_selectable_english_senses(
             use_external_tagger=use_external_tagger,
         )
 
-    ranked = rank_english_pos_sections(
-        non_empty,
-        word=entry.expression,
-        sentence=sent_clean,
-        use_external_tagger=use_external_tagger,
-    )
+    if matched_pos:
+        ranked = [s for s in non_empty if s.pos == matched_pos] + [
+            s for s in non_empty if s.pos != matched_pos
+        ]
+    else:
+        ranked = list(non_empty)
     return matched_pos, ranked
 
 
@@ -119,7 +132,6 @@ def summarize_entry_text(
         detect_language,
         format_english_sections_summary,
         infer_english_pos_in_sentence,
-        rank_english_pos_sections,
     )
 
     is_en = detect_language(entry.expression) == "en"
@@ -147,12 +159,12 @@ def summarize_entry_text(
                 if summary:
                     return summary
 
-        ranked = rank_english_pos_sections(
-            parsed.sections,
-            word=entry.expression,
-            sentence=sent_clean,
-            use_external_tagger=use_external_tagger,
-        )
+        if matched_pos:
+            ranked = [s for s in parsed.sections if s.pos == matched_pos] + [
+                s for s in parsed.sections if s.pos != matched_pos
+            ]
+        else:
+            ranked = list(parsed.sections)
         per_pos = 2 if len(ranked) > 1 else max_items
         summary = format_english_sections_summary(ranked, max_defs_per_pos=per_pos)
         if summary:

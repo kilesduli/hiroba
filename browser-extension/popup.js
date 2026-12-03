@@ -171,29 +171,18 @@
     }
 
     resPills.textContent = "";
-    const seenPitch = new Set();
-    for (const p of summary.pitches.slice(0, 6)) {
-      const label = Scanner.formatPitchLabel(p.position, p.reading || summary.reading);
-      if (!label || seenPitch.has(label)) continue;
-      seenPitch.add(label);
+    for (const badge of Scanner.collectPitchBadges(summary.pitches, 3)) {
       const el = document.createElement("span");
       el.className = "pill";
-      el.textContent = label;
+      el.textContent = badge.label;
+      if (badge.dictionary) el.title = badge.dictionary;
       resPills.appendChild(el);
-      if (seenPitch.size >= 3) break;
     }
-    const seenFreq = new Set();
-    for (const f of summary.frequencies.slice(0, 4)) {
-      const val = f.display_value || (f.value != null ? String(f.value) : "");
-      if (!val) continue;
-      const textVal = f.dictionary ? `${f.dictionary}: ${val}` : val;
-      if (seenFreq.has(textVal)) continue;
-      seenFreq.add(textVal);
+    for (const badge of Scanner.collectFrequencyBadges(summary.frequencies, 2)) {
       const el = document.createElement("span");
       el.className = "pill";
-      el.textContent = textVal;
+      el.textContent = badge.label;
       resPills.appendChild(el);
-      if (seenFreq.size >= 2) break;
     }
     resPills.hidden = resPills.childElementCount === 0;
 
@@ -209,15 +198,8 @@
           row.appendChild(badge);
         }
         const txt = document.createElement("span");
-        let lines = [];
-        if (Array.isArray(e.clean_lines) && e.clean_lines.length > 0) {
-          lines = e.clean_lines;
-        } else if (typeof e.summary === "string" && e.summary.trim()) {
-          lines = e.summary.split(/\r?\n/).filter(Boolean);
-        } else if (Array.isArray(e.glossary_text)) {
-          lines = Scanner.filterCleanGlossaryLines(e.glossary_text, e.expression || summary.expression);
-        }
-        txt.textContent = lines.slice(0, 3).join("; ");
+        const lines = Scanner.extractEntryGlossaryLines(e, summary.expression, 3);
+        txt.textContent = lines.join("; ");
         row.appendChild(txt);
         resDefs.appendChild(row);
       }

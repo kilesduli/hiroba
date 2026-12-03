@@ -1168,6 +1168,195 @@ class TestEnglishSupport(unittest.TestCase):
         finally:
             win.destroy()
 
+    def test_acyclic_language_imports_and_primary_lemma_rules(self) -> None:
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        from hiroba.language import (
+            lemmatize_english_candidates,
+            normalize_english_pos,
+            primary_english_lemma,
+        )
+
+        # Clean subprocess importing hiroba.language must NOT pull in english_pos or dictionaries.parsers
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, hiroba.language; "
+                    "assert 'hiroba.english_pos' not in sys.modules; "
+                    "assert 'hiroba.dictionaries.parsers' not in sys.modules; "
+                    "fn = hiroba.language.extract_english_pos_from_entries; "
+                    "assert callable(fn)"
+                ),
+            ],
+            env={"PYTHONPATH": src_dir, "PATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        # Consistent CVC silent-e & ('ss', 'us', 'is') guards
+        self.assertEqual(normalize_english_pos("adj."), "adjective")
+        self.assertEqual(primary_english_lemma("making"), "make")
+        self.assertEqual(primary_english_lemma("raced"), "race")
+        self.assertEqual(primary_english_lemma("needed"), "need")
+        self.assertEqual(primary_english_lemma("focus"), "focus")
+        self.assertEqual(primary_english_lemma("basis"), "basis")
+        self.assertNotIn("focu", lemmatize_english_candidates("focus"))
+        self.assertNotIn("basi", lemmatize_english_candidates("basis"))
+
+    def test_spacy_contraction_alignment_and_wordnet_possessive_and_fallback(self) -> None:
+        import sys
+        import types
+        from types import SimpleNamespace
+
+        from hiroba.english_pos import EnglishPOSTagger
+
+        # 1) spaCy path uses Doc(vocab, words=...) + pipeline so "don't" and "well-known"
+        # never get re-split and shift doc[idx]
+        captured_words: list[list[str]] = []
+
+        class FakeDoc(list):
+            def __init__(self, vocab, words):
+                captured_words.append(list(words))
+                super().__init__(
+                    [SimpleNamespace(text=w, pos_="NOUN", tag_="", lemma_=w.lower()) for w in words]
+                )
+
+        def fake_lemmatizer_proc(doc):
+            for tok in doc:
+                if tok.text == "raced":
+                    tok.pos_ = "VERB"
+                    tok.lemma_ = "race"
+                elif tok.text == "don't":
+                    tok.pos_ = "AUX"
+                    tok.lemma_ = "do"
+            return doc
+
+        class FakeSpacyNlp:
+            vocab = object()
+            pipeline = [("lemmatizer", fake_lemmatizer_proc)]
+
+            def __call__(self, text: str):
+                raise AssertionError("Should use Doc(vocab, words=...) instead of re-tokenizing text")
+
+        fake_spacy_mod = types.ModuleType("spacy")
+        fake_tokens_mod = types.ModuleType("spacy.tokens")
+        fake_tokens_mod.Doc = FakeDoc  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"spacy": fake_spacy_mod, "spacy.tokens": fake_tokens_mod}):
+            sp_tagger = EnglishPOSTagger(backend_override="spacy", spacy_nlp=FakeSpacyNlp())
+            cands = sp_tagger.lemmatize(
+                "raced",
+                sentence="I don't like well-known people who raced yesterday.",
+            )
+            self.assertEqual(cands, ["race", "raced"])
+            self.assertEqual(len(captured_words), 1)
+            self.assertIn("don't", captured_words[0])
+            self.assertIn("well-known", captured_words[0])
+
+        # 2) WordNet strips possessive 's / ’s before lookup AND falls back to builtin rules when unchanged
+        class SparseWordNet:
+            def lemmatize(self, word: str, pos: str = "n") -> str:
+                if (word, pos) == ("children", "n"):
+                    return "child"
+                return word
+
+        wn_tagger = EnglishPOSTagger(
+            backend_override="nltk",
+            nltk_tagger_fn=lambda words: [(w, "NN") for w in words],
+            wordnet_lemmatizer=SparseWordNet(),
+        )
+        self.assertIn("dog", wn_tagger.lemmatize("dog's"))
+        self.assertIn("dog", wn_tagger.lemmatize("dog’s"))
+        child_cands = wn_tagger.lemmatize("children's")
+        self.assertIn("children", child_cands)
+        self.assertIn("child", child_cands)
+
+        # WordNet returns unchanged for "blorping" -> falls back to builtin candidates
+        fallback_cands = wn_tagger.lemmatize("blorping")
+        self.assertIn("blorp", fallback_cands)
+
+    def test_lookup_engine_use_english_pos_tagger_toggle_and_parser_cache_key(self) -> None:
+        import json
+        import zipfile
+        from pathlib import Path
+
+        from hiroba.dictionaries.parsers import DictionaryParserRegistry, YomitanEntryParser
+        from hiroba.yomitan.database import DictionaryDatabase
+        from hiroba.yomitan.lookup import YomitanLookupEngine
+
+        # 1) use_english_pos_tagger propagates to lemmatize_english_with_nlp and participates in cache_key
+        with tempfile.TemporaryDirectory() as tmp:
+            en_zip = Path(tmp) / "en_toggle.zip"
+            with zipfile.ZipFile(en_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "Oxford Test", "revision": "1", "format": 3}))
+                zf.writestr(
+                    "term_bank_1.json",
+                    json.dumps([
+                        ["race", "/reɪs/", "v", "", 10, ["to move fast"], 1, ""],
+                        ["rac", "", "n", "", 10, ["acronym"], 2, ""],
+                    ]),
+                )
+            db = DictionaryDatabase(Path(tmp) / "toggle.db")
+            try:
+                db.import_zip(en_zip)
+                engine = YomitanLookupEngine(db, use_english_pos_tagger=True)
+                seen_flags: list[bool] = []
+
+                def fake_lemmatize(word: str, *, sentence: str = "", use_external: bool = True, tagger=None):
+                    seen_flags.append(bool(use_external))
+                    return ["race", "raced"] if use_external else ["rac", "race"]
+
+                with mock.patch("hiroba.english_pos.lemmatize_english_with_nlp", side_effect=fake_lemmatize):
+                    res_on = engine.lookup("raced")
+                    self.assertEqual(res_on.exact_entries[0].expression, "race")
+                    self.assertEqual(seen_flags, [True])
+
+                    # Cached hit when flag unchanged
+                    res_on_cached = engine.lookup("raced")
+                    self.assertEqual(res_on_cached.exact_entries[0].expression, "race")
+                    self.assertEqual(seen_flags, [True])
+
+                    # Toggling use_english_pos_tagger invalidates cache and passes use_external=False
+                    engine.use_english_pos_tagger = False
+                    res_off = engine.lookup("raced")
+                    self.assertEqual(res_off.exact_entries[0].expression, "rac")
+                    self.assertEqual(seen_flags, [True, False])
+
+                    # lookup_sentence_prefix also respects use_english_pos_tagger
+                    res_pref = engine.lookup_sentence_prefix("raced away", 0)
+                    self.assertEqual(res_pref.exact_entries[0].expression, "rac")
+                    self.assertEqual(seen_flags, [True, False, False])
+            finally:
+                db.close()
+
+        # 2) Parser registry cache key uses full glossary_text & definition_tags (not [:4])
+        reg = DictionaryParserRegistry()
+        reg.register(YomitanEntryParser())
+        e1 = TermEntry(
+            expression="test",
+            reading="",
+            dictionary="D",
+            glossary_text=["l1", "l2", "l3", "l4", "verb"],
+            definition_tags=["t1", "t2", "t3", "t4", "noun"],
+        )
+        e2 = TermEntry(
+            expression="test",
+            reading="",
+            dictionary="D",
+            glossary_text=["l1", "l2", "l3", "l4", "adjective"],
+            definition_tags=["t1", "t2", "t3", "t4", "verb"],
+        )
+        p1 = reg.parse_entry(e1)
+        p2 = reg.parse_entry(e2)
+        self.assertEqual([s.pos for s in p1.sections], ["noun"])
+        self.assertEqual([s.pos for s in p2.sections], ["verb"])
+
 
 if __name__ == "__main__":
     unittest.main()

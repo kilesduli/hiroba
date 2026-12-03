@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import signal
 import subprocess
@@ -13,21 +14,19 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import requests
 
 from hiroba.config import AppConfig, get_cache_dir
 from hiroba.net import (
+    PooledHttpClient,
     atomic_write_bytes,
-    create_http_session,
     is_safe_public_http_url,
     normalize_priority_order,
 )
 
 logger = logging.getLogger(__name__)
-_ORIG_REQUESTS_GET = requests.get
-_ORIG_REQUESTS_POST = requests.post
 
 
 class AudioError(Exception):
@@ -113,16 +112,7 @@ def get_audio_source_spec(source_id: str, lang: str = "ja") -> AudioSourceSpec |
 
 def normalize_audio_order(order: list[str] | tuple[str, ...] | None) -> list[str]:
     """Return deduplicated list of all concrete audio sources in priority order."""
-    known = set(DEFAULT_AUDIO_SOURCE_ORDER)
-    out: list[str] = []
-    for item in order or ():
-        key = str(item).strip().lower()
-        if key in known and key not in out:
-            out.append(key)
-    for item in DEFAULT_AUDIO_SOURCE_ORDER:
-        if item not in out:
-            out.append(item)
-    return out
+    return normalize_priority_order(order, DEFAULT_AUDIO_SOURCE_ORDER)
 
 _USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -302,20 +292,37 @@ class AudioService:
     def __init__(self, config: AppConfig, timeout: float = 12.0) -> None:
         self.config = config
         self.timeout = timeout
-        self.last_fetched_source: str | None = None
+        self._source_lock = threading.Lock()
+        self._last_fetched_source: str | None = None
         self._play_lock = threading.Lock()
         self._active_player: subprocess.Popen[bytes] | None = None
-        self._session = create_http_session(pool_maxsize=4)
+        self._http = PooledHttpClient(pool_maxsize=4)
+
+    @property
+    def last_fetched_source(self) -> str | None:
+        with self._source_lock:
+            return self._last_fetched_source
+
+    @last_fetched_source.setter
+    def last_fetched_source(self, value: str | None) -> None:
+        with self._source_lock:
+            self._last_fetched_source = value
 
     def _http_get(self, url: str, **kwargs: object) -> requests.Response:
-        if requests.get is not _ORIG_REQUESTS_GET:
-            return requests.get(url, **kwargs)  # type: ignore[arg-type]
-        return self._session.get(url, **kwargs)  # type: ignore[arg-type]
+        return self._http.get(url, **kwargs)
 
     def _http_post(self, url: str, **kwargs: object) -> requests.Response:
-        if requests.post is not _ORIG_REQUESTS_POST:
-            return requests.post(url, **kwargs)  # type: ignore[arg-type]
-        return self._session.post(url, **kwargs)  # type: ignore[arg-type]
+        return self._http.post(url, **kwargs)
+
+    def close(self) -> None:
+        """Close the underlying HTTP session pool (idempotent)."""
+        self._http.close()
+
+    def __enter__(self) -> "AudioService":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _get_audio_dir(self, output_dir: Path | None) -> Path:
         target_dir = Path(output_dir) if output_dir is not None else (get_cache_dir() / "audio")
@@ -451,11 +458,35 @@ class AudioService:
         if not audio_url:
             raise AudioError(f"English dictionary has no audio URL for {word!r}.")
 
-        try:
-            a_resp = self._http_get(audio_url, headers={"User-Agent": _USER_AGENT}, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise AudioError(f"Failed to download English pronunciation audio: {exc}") from exc
+        current_url = audio_url
+        a_resp: requests.Response | None = None
+        for _hop in range(4):
+            if not is_safe_public_http_url(current_url):
+                raise AudioError(f"Blocked unsafe English audio URL: {current_url!r}")
+            try:
+                a_resp = self._http_get(
+                    current_url,
+                    headers={"User-Agent": _USER_AGENT},
+                    timeout=self.timeout,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                raise AudioError(f"Failed to download English pronunciation audio: {exc}") from exc
 
+            if a_resp.status_code in (301, 302, 303, 307, 308):
+                hdrs = getattr(a_resp, "headers", None) or {}
+                loc = str(hdrs.get("Location") or hdrs.get("location") or "").strip()
+                if not loc:
+                    raise AudioError(
+                        f"English audio redirect missing Location header (HTTP {a_resp.status_code})."
+                    )
+                current_url = urljoin(current_url, loc)
+                continue
+            break
+        else:
+            raise AudioError("Too many redirects while downloading English pronunciation audio.")
+
+        assert a_resp is not None
         if a_resp.status_code != 200 or len(a_resp.content) < 256:
             raise AudioError(f"Invalid English audio payload (HTTP {a_resp.status_code}).")
 
@@ -605,20 +636,38 @@ class AudioService:
         return path
 
     def stop_playback(self) -> None:
-        """Stop any currently playing audio subprocess cleanly."""
+        """Stop any currently playing audio subprocess (and its process group) cleanly."""
         with self._play_lock:
             proc = self._active_player
             self._active_player = None
         if proc is not None and proc.poll() is None:
+            pgid: int | None = None
+            if hasattr(os, "killpg") and hasattr(os, "getpgid") and isinstance(proc.pid, int):
+                try:
+                    pgid = os.getpgid(proc.pid)
+                except OSError:
+                    pgid = None
             try:
-                proc.terminate()
+                if pgid is not None:
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
                 try:
                     proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    if pgid is not None:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                    else:
+                        proc.kill()
                     proc.wait(timeout=1.0)
             except OSError:
-                pass
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
 
     def _reap_player(self, proc: subprocess.Popen[bytes]) -> None:
         try:

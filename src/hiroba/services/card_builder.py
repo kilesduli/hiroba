@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from typing import Any
 
 from hiroba.config import AppConfig
 from hiroba.formatting import (
+    is_japanese_verb_or_adj_entry,
     safe_build_furigana,
     safe_format_frequency_fields,
     safe_format_glossary_html,
@@ -15,69 +15,30 @@ from hiroba.formatting import (
     summarize_compound_result,
     summarize_entry_text,
 )
-from hiroba.models import CapturePayload, CardType, LapisNoteDraft
+from hiroba.models import (
+    BASIC_SCHEMA,
+    HIROBA_ENGLISH_SCHEMA,
+    LAPIS_SCHEMA,
+    CapturePayload,
+    CardType,
+    LapisNoteDraft,
+    NoteModelSchema,
+    resolve_note_schema,
+)
 from hiroba.net import is_local_url
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class NoteModelSchema:
-    """Declarative field mapping for a supported Anki note model."""
-
-    key: str  # "lapis" | "hiroba_english" | "basic"
-    expression_field: str
-    reading_field: str
-    audio_field: str
-    sentence_field: str
-    sentence_translation_field: str
-    main_definition_field: str
-    pitch_position_field: str = ""
-    pitch_categories_field: str = ""
-
-
-LAPIS_SCHEMA = NoteModelSchema(
-    key="lapis",
-    expression_field="Expression",
-    reading_field="ExpressionReading",
-    audio_field="ExpressionAudio",
-    sentence_field="Sentence",
-    sentence_translation_field="MainDefinition",
-    main_definition_field="MainDefinition",
-    pitch_position_field="PitchPosition",
-    pitch_categories_field="PitchCategories",
-)
-
-HIROBA_ENGLISH_SCHEMA = NoteModelSchema(
-    key="hiroba_english",
-    expression_field="Word",
-    reading_field="Phonetic",
-    audio_field="WordAudio",
-    sentence_field="Sentence",
-    sentence_translation_field="SentenceTranslation",
-    main_definition_field="MainDefinition",
-)
-
-BASIC_SCHEMA = NoteModelSchema(
-    key="basic",
-    expression_field="Front",
-    reading_field="",
-    audio_field="",
-    sentence_field="Front",
-    sentence_translation_field="Back",
-    main_definition_field="Back",
-)
-
-
-def resolve_note_schema(language: str, model_name: str) -> NoteModelSchema:
-    """Resolve the active ``NoteModelSchema`` from card language and Anki model name."""
-    norm = (model_name or "").strip().lower()
-    if language == "en":
-        if norm == "basic":
-            return BASIC_SCHEMA
-        if norm != "lapis":
-            return HIROBA_ENGLISH_SCHEMA
-    return LAPIS_SCHEMA
+__all__ = [
+    "BASIC_SCHEMA",
+    "HIROBA_ENGLISH_SCHEMA",
+    "LAPIS_SCHEMA",
+    "NoteModelSchema",
+    "build_quick_add_draft",
+    "is_llm_configured",
+    "is_sentence_heuristic",
+    "resolve_note_schema",
+]
 
 
 def is_llm_configured(config: AppConfig) -> bool:
@@ -161,7 +122,12 @@ def build_quick_add_draft(
                         use_external_tagger=bool(config.use_english_pos_tagger),
                     )
             if lang == "ja":
-                pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
+                is_va = bool(res.exact_entries and is_japanese_verb_or_adj_entry(res.exact_entries[0]))
+                pitch_pos, pitch_cat = safe_format_pitch_fields(
+                    res.pitches,
+                    reading,
+                    is_verb_or_adj=is_va,
+                )
             freq_html, freq_sort = safe_format_frequency_fields(res.frequencies)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Quick-add lookup failed for %s: %s", expr, exc)

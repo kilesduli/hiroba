@@ -173,10 +173,10 @@ class GnomeGlobalShortcutManager:
         self._run = runner or subprocess.run
         self._which = which_fn or shutil.which
 
-    def is_supported(self) -> bool:
-        """Check whether gsettings and GNOME media-keys custom-keybindings schema exist."""
+    def _try_get_current_paths(self) -> list[str] | None:
+        """Read GNOME custom-keybindings once; returns None when gsettings/schema is unavailable."""
         if not self._which("gsettings"):
-            return False
+            return None
         try:
             proc = self._run(
                 ["gsettings", "get", GNOME_MEDIA_KEYS_SCHEMA, "custom-keybindings"],
@@ -184,9 +184,15 @@ class GnomeGlobalShortcutManager:
                 text=True,
                 timeout=3,
             )
-            return proc.returncode == 0
+            if proc.returncode != 0:
+                return None
+            return _parse_gvariant_str_list(proc.stdout)
         except Exception:
-            return False
+            return None
+
+    def is_supported(self) -> bool:
+        """Check whether gsettings and GNOME media-keys custom-keybindings schema exist."""
+        return self._try_get_current_paths() is not None
 
     def _slot_path(self, slot_name: str) -> str:
         return f"{GNOME_CUSTOM_BASE_PATH}/{slot_name}/"
@@ -236,42 +242,43 @@ class GnomeGlobalShortcutManager:
 
     def apply_shortcuts(self, config: AppConfig) -> tuple[bool, str]:
         """Write Hiroba's configured global shortcuts into GNOME Settings."""
-        if not self.is_supported():
+        # Validate every configured binding up front so invalid input never leaves partial dconf writes.
+        pending_slots: list[tuple[GlobalShortcutSpec, str, str]] = []
+        for spec in GLOBAL_SHORTCUT_SPECS:
+            binding = str(getattr(config, spec.config_field, "") or "").strip()
+            if not binding:
+                continue
+            if not is_valid_accel(binding):
+                return False, f"无效的快捷键格式: {binding}"
+            pending_slots.append((spec, self._slot_path(spec.slot_name), binding))
+
+        existing_paths = self._try_get_current_paths()
+        if existing_paths is None:
             return False, "当前桌面未检测到 GNOME gsettings，请在系统快捷键设置中绑定 hiroba --trigger 命令。"
 
         try:
-            existing_paths = self._get_current_paths()
             hiroba_paths = {self._slot_path(spec.slot_name) for spec in GLOBAL_SHORTCUT_SPECS}
             preserved = [p for p in existing_paths if p not in hiroba_paths]
 
             active_hiroba_paths: list[str] = []
-            applied_count = 0
-
-            for spec in GLOBAL_SHORTCUT_SPECS:
-                binding = str(getattr(config, spec.config_field, "") or "").strip()
-                slot_path = self._slot_path(spec.slot_name)
-                if not binding:
-                    continue
-                if not is_valid_accel(binding):
-                    return False, f"无效的快捷键格式: {binding}"
+            for spec, slot_path, binding in pending_slots:
                 cmd = build_trigger_command(spec.action)
                 self._set_slot_field(slot_path, "name", spec.label)
                 self._set_slot_field(slot_path, "command", cmd)
                 self._set_slot_field(slot_path, "binding", binding)
                 active_hiroba_paths.append(slot_path)
-                applied_count += 1
 
             self._set_current_paths(preserved + active_hiroba_paths)
-            return True, f"已同步 {applied_count} 个全局快捷键到 GNOME 系统设置"
+            return True, f"已同步 {len(active_hiroba_paths)} 个全局快捷键到 GNOME 系统设置"
         except Exception as exc:  # noqa: BLE001
             return False, f"同步全局快捷键失败: {exc}"
 
     def remove_all_shortcuts(self) -> tuple[bool, str]:
         """Remove all Hiroba slots from GNOME custom keybindings while keeping user slots."""
-        if not self.is_supported():
+        existing_paths = self._try_get_current_paths()
+        if existing_paths is None:
             return False, "当前桌面未检测到 GNOME gsettings。"
         try:
-            existing_paths = self._get_current_paths()
             hiroba_paths = {self._slot_path(spec.slot_name) for spec in GLOBAL_SHORTCUT_SPECS}
             preserved = [p for p in existing_paths if p not in hiroba_paths]
             removed = len(existing_paths) - len(preserved)
@@ -282,12 +289,10 @@ class GnomeGlobalShortcutManager:
 
     def read_applied_shortcuts(self) -> dict[str, str]:
         """Read currently registered Hiroba bindings from GNOME Settings."""
-        if not self.is_supported():
+        paths_list = self._try_get_current_paths()
+        if paths_list is None:
             return {}
-        try:
-            existing_paths = set(self._get_current_paths())
-        except Exception:
-            return {}
+        existing_paths = set(paths_list)
 
         applied: dict[str, str] = {}
         for spec in GLOBAL_SHORTCUT_SPECS:

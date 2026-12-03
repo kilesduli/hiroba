@@ -104,8 +104,8 @@ fi
 EXTRAS=()
 [[ "$WITH_EN" -eq 1 ]] && EXTRAS+=("en")
 [[ "$WITH_JA" -eq 1 ]] && EXTRAS+=("ja")
-[[ "$WITH_OCR" -eq 1 ]] && EXTRAS+=("ocr")
-[[ "$WITH_MANGA_OCR" -eq 1 ]] && EXTRAS+=("ocr-local")
+# --with-ocr / --with-manga-ocr are delegated solely to hiroba-setup below,
+# which creates an isolated sidecar venv on Python 3.14+.
 
 TARGET="$REPO_DIR"
 if [[ ${#EXTRAS[@]} -gt 0 ]]; then

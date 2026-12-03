@@ -3,44 +3,23 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, GLib, Gtk
 
-from hiroba.hotkeys import format_accel_human
 from hiroba.models import (
-    CapturePayload,
     CardType,
-    LLMAnalysisResult,
-    LapisNoteDraft,
-    LookupResult,
-    OCRResult,
-    PitchAccentEntry,
     SentenceToken,
     apply_bold_span,
     strip_bold_tags,
 )
 from hiroba.ui.main.helpers import (
-    CARD_TYPE_ITEMS,
-    QUICK_AUDIO_SOURCES,
-    _CONCRETE_AUDIO_SOURCE_IDS,
     _get_text,
     _set_text,
-)
-from hiroba.ui.services import (
-    extract_local_mdx_audio,
-    safe_build_furigana,
-    safe_format_frequency_fields,
-    safe_format_glossary_html,
-    safe_format_pitch_fields,
-    safe_parse_pitch_hint,
-    summarize_compound_result,
-    summarize_entry_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -103,19 +82,17 @@ class MainWindowSentenceTokensMixin:
         self.selection_to_expr_btn.set_visible(False)
 
     def _is_sentence_text(self, text: str) -> bool:
+        from hiroba.language import detect_language
+        from hiroba.services.card_builder import is_sentence_heuristic
+
         cleaned = strip_bold_tags(text or "").strip()
         if not cleaned:
             return False
-        engine = self.services.lookup_engine
-        if engine is not None and hasattr(engine, "is_sentence"):
-            try:
-                return bool(engine.is_sentence(cleaned))
-            except Exception:
-                pass
-        return (
-            len(cleaned) >= 12
-            or any(p in cleaned for p in ("。", "！", "？", "!", "?", "\n"))
-            or ("、" in cleaned and len(cleaned) >= 6)
+        lang = detect_language(cleaned, default=self._language_mode)
+        return is_sentence_heuristic(
+            cleaned,
+            language=lang,
+            lookup_engine=self.services.lookup_engine,
         )
 
     def _rerank_english_pos_for_current_sentence(self) -> None:

@@ -17,6 +17,7 @@
 
   const DEFAULT_SETTINGS = Object.freeze({
     bridgeUrl: DEFAULT_BRIDGE_URL,
+    bridgeToken: "",
     enabled: true, // Global master switch; when false, only autoEnableSites activate
     autoEnableSites: Object.freeze([]), // Site patterns that auto-enable even when global switch is off
     hoverModifier: "shift", // "shift" | "alt" | "ctrl" | "always" | "off"
@@ -483,6 +484,80 @@
   }
 
   /**
+   * Extracts clean displayable glossary lines from a lookup entry, preferring
+   * server-enriched `clean_lines`, then `summary`, then filtered `glossary_text`.
+   */
+  function extractEntryGlossaryLines(entry, fallbackExpr, maxLines) {
+    if (!entry || typeof entry !== "object") return [];
+    let lines = [];
+    if (Array.isArray(entry.clean_lines) && entry.clean_lines.length > 0) {
+      lines = entry.clean_lines
+        .map((s) => (typeof s === "string" ? s.trim() : ""))
+        .filter(Boolean);
+    } else if (typeof entry.summary === "string" && entry.summary.trim()) {
+      lines = entry.summary
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (Array.isArray(entry.glossary_text)) {
+      lines = filterCleanGlossaryLines(
+        entry.glossary_text,
+        entry.expression || fallbackExpr || ""
+      );
+    }
+    if (typeof maxLines === "number" && maxLines > 0) {
+      return lines.slice(0, maxLines);
+    }
+    return lines;
+  }
+
+  /**
+   * Collects deduplicated pitch accent badge descriptors from lookup pitches.
+   * Returns `Array<{ label: string, dictionary: string }>`.
+   */
+  function collectPitchBadges(pitches, maxCount) {
+    if (!Array.isArray(pitches)) return [];
+    const limit = typeof maxCount === "number" && maxCount > 0 ? maxCount : 4;
+    const seen = new Set();
+    const badges = [];
+    for (const p of pitches) {
+      if (!p || typeof p !== "object") continue;
+      const label = formatPitchLabel(p.position);
+      if (!label || seen.has(label)) continue;
+      seen.add(label);
+      badges.push({
+        label,
+        dictionary: typeof p.dictionary === "string" ? p.dictionary : "",
+      });
+      if (badges.length >= limit) break;
+    }
+    return badges;
+  }
+
+  /**
+   * Collects deduplicated frequency badge descriptors from lookup frequencies.
+   * Returns `Array<{ label: string, dictionary: string }>`.
+   */
+  function collectFrequencyBadges(frequencies, maxCount) {
+    if (!Array.isArray(frequencies)) return [];
+    const limit = typeof maxCount === "number" && maxCount > 0 ? maxCount : 4;
+    const seen = new Set();
+    const badges = [];
+    for (const f of frequencies) {
+      if (!f || typeof f !== "object") continue;
+      const val = f.display_value || (f.value != null ? String(f.value) : "");
+      if (!val) continue;
+      const dict = typeof f.dictionary === "string" ? f.dictionary : "";
+      const label = dict ? `${dict}: ${val}` : val;
+      if (seen.has(label)) continue;
+      seen.add(label);
+      badges.push({ label, dictionary: dict });
+      if (badges.length >= limit) break;
+    }
+    return badges;
+  }
+
+  /**
    * Summarizes a `/api/lookup` response (`LookupResult.to_dict()`) into a clean display model
    * for the hover popup, toolbar popup, and capture payload builder.
    */
@@ -514,12 +589,9 @@
       } else {
         const glossParts = [];
         for (const entry of exactEntries.slice(0, 3)) {
-          const srcLines =
-            Array.isArray(entry.clean_lines) && entry.clean_lines.length > 0
-              ? entry.clean_lines
-              : filterCleanGlossaryLines(entry.glossary_text, entry.expression || expression);
+          const srcLines = extractEntryGlossaryLines(entry, expression, 3);
           if (srcLines.length > 0) {
-            glossParts.push(srcLines.slice(0, 3).join("; "));
+            glossParts.push(srcLines.join("; "));
           }
         }
         definition = glossParts.join(" | ");
@@ -747,6 +819,9 @@
     containsScannableText,
     detectTextLanguage,
     filterCleanGlossaryLines,
+    extractEntryGlossaryLines,
+    collectPitchBadges,
+    collectFrequencyBadges,
     normalizeBridgeUrl,
     matchesModifier,
     parseSiteRules,

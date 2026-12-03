@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import logging
-import threading
-from pathlib import Path
-from typing import Any
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gtk
 
 from hiroba.config import AppConfig
 from hiroba.hotkeys import (
@@ -19,7 +16,6 @@ from hiroba.hotkeys import (
     GnomeGlobalShortcutManager,
     format_accel_human,
 )
-from hiroba.ui.main_window import CARD_TYPE_ITEMS
 
 logger = logging.getLogger(__name__)
 
@@ -202,18 +198,24 @@ class SettingsShortcutsMixin:
         page.add(win_group)
         self.add(page)
 
+    def _apply_shortcuts_to_config(self, cfg: AppConfig) -> None:
+        """Persist recorded in-window and global keyboard shortcuts into ``cfg``."""
+        for field_name, accel in self._shortcut_values.items():
+            if hasattr(cfg, field_name):
+                setattr(cfg, field_name, accel)
+
     def _apply_global_shortcuts(self) -> None:
-        self.apply_to_config()
+        cfg = self.apply_to_config()
         mgr = GnomeGlobalShortcutManager()
-        ok, msg = mgr.apply_shortcuts(self.config)
+        ok, msg = mgr.apply_shortcuts(cfg)
         self.global_sync_row.set_subtitle(f"{'✓' if ok else '✗'} {msg}")
-        self.add_toast(Adw.Toast.new(msg))
+        self._show_toast(msg)
 
     def _remove_global_shortcuts(self) -> None:
         mgr = GnomeGlobalShortcutManager()
         ok, msg = mgr.remove_all_shortcuts()
         self.global_sync_row.set_subtitle(f"{'✓' if ok else '✗'} {msg}")
-        self.add_toast(Adw.Toast.new(msg))
+        self._show_toast(msg)
 
     def _reset_default_shortcuts(self) -> None:
         defaults = AppConfig()
@@ -222,4 +224,4 @@ class SettingsShortcutsMixin:
             self._shortcut_values[field_name] = val
             btn.set_active(False)
             btn.set_label(format_accel_human(val))
-        self.add_toast(Adw.Toast.new("已恢复默认快捷键"))
+        self._show_toast("已恢复默认快捷键")

@@ -18,8 +18,11 @@ from hiroba.services.enrichment import (
     attach_audio_to_anki_note,
     enrich_note_pitch,
     enrich_note_sentence_translation,
+    is_word_audio_enabled,
     resolve_audio_field_name,
     resolve_word_audio_file,
+    run_post_add_enrichments,
+    should_auto_translate_sentence,
 )
 
 __all__ = [
@@ -35,7 +38,10 @@ __all__ = [
     "enrich_note_sentence_translation",
     "is_llm_configured",
     "is_sentence_heuristic",
+    "is_word_audio_enabled",
     "resolve_audio_field_name",
     "resolve_note_schema",
     "resolve_word_audio_file",
+    "run_post_add_enrichments",
+    "should_auto_translate_sentence",
 ]

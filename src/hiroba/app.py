@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import logging
 import signal
 import threading
+import time
 from typing import Any
 
 import gi
@@ -14,17 +16,24 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib
 
 from hiroba.config import AppConfig
-from hiroba.models import CapturePayload, CardType, LookupResult
-from hiroba.services.card_builder import build_quick_add_draft, is_llm_configured
-from hiroba.services.enrichment import (
-    attach_audio_to_anki_note,
-    enrich_note_pitch,
-    resolve_word_audio_file,
-)
+from hiroba.models import CapturePayload, LookupResult
+from hiroba.services.card_builder import build_quick_add_draft
+from hiroba.services.enrichment import run_post_add_enrichments
+from hiroba.ui.async_runner import get_shared_executor
 from hiroba.ui.main_window import MainWindow, load_css
 from hiroba.ui.services import UIServices
 
 logger = logging.getLogger(__name__)
+
+APP_ACTION_NAMES: tuple[str, ...] = (
+    "toggle-window",
+    "clipboard-text",
+    "ocr-screenshot",
+    "ocr-clipboard",
+    "open-settings",
+    "quit",
+)
+_APP_ACTION_NAME_SET = frozenset(APP_ACTION_NAMES)
 
 
 class HirobaApplication(Adw.Application):
@@ -85,15 +94,7 @@ class HirobaApplication(Adw.Application):
 
     def _register_app_actions(self) -> None:
         """Register Gio.SimpleActions callable remotely via D-Bus or global hotkeys."""
-        action_names = (
-            "toggle-window",
-            "clipboard-text",
-            "ocr-screenshot",
-            "ocr-clipboard",
-            "open-settings",
-            "quit",
-        )
-        for name in action_names:
+        for name in APP_ACTION_NAMES:
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", lambda _a, _p, n=name: self.trigger_action(n))
             self.add_action(act)
@@ -142,6 +143,7 @@ class HirobaApplication(Adw.Application):
             lookup_engine = YomitanLookupEngine(
                 db,
                 use_morphological=bool(self.config.use_morphological_tokenizer),
+                use_english_pos_tagger=bool(self.config.use_english_pos_tagger),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to initialize Yomitan engine: %s", exc)
@@ -172,9 +174,6 @@ class HirobaApplication(Adw.Application):
         engine = self.services.lookup_engine
         if db is None and engine is None:
             return
-
-        import threading
-        import time
 
         def _warmup() -> None:
             t0 = time.monotonic()
@@ -261,27 +260,49 @@ class HirobaApplication(Adw.Application):
                 on_quick_add=self._bridge_on_quick_add,
                 on_action=self._bridge_on_action,
                 auth_token=self._bridge_token,
+                use_english_pos_tagger_fn=lambda: bool(self.config.use_english_pos_tagger),
             )
             bridge.start()
             self.services.bridge = bridge
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to start BridgeServer on %s:%s: %s", self._bridge_host, self._bridge_port, exc)
 
+    @staticmethod
+    def _close_client_quietly(client: Any | None) -> None:
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _on_config_changed(self, new_config: AppConfig) -> None:
+        old_clients: list[Any] = []
         with self._services_lock:
             self.config = new_config
             if self.services is None:
                 return
             self.services.config = new_config
+            old_anki = self.services.anki
+            old_llm = self.services.llm
+            old_audio = self.services.audio
             self.services.anki = self._build_anki_client()
             self.services.llm = self._build_llm_client()
             self.services.audio = self._build_audio_service()
-            if self.services.lookup_engine is not None and hasattr(
-                self.services.lookup_engine, "use_morphological"
-            ):
-                self.services.lookup_engine.use_morphological = bool(
-                    new_config.use_morphological_tokenizer
-                )
+            if old_anki is not self.services.anki:
+                old_clients.append(old_anki)
+            if old_llm is not self.services.llm:
+                old_clients.append(old_llm)
+            if old_audio is not self.services.audio:
+                old_clients.append(old_audio)
+            if self.services.lookup_engine is not None:
+                if hasattr(self.services.lookup_engine, "use_morphological"):
+                    self.services.lookup_engine.use_morphological = bool(
+                        new_config.use_morphological_tokenizer
+                    )
+                if hasattr(self.services.lookup_engine, "use_english_pos_tagger"):
+                    self.services.lookup_engine.use_english_pos_tagger = bool(
+                        new_config.use_english_pos_tagger
+                    )
 
             bridge_changed = (
                 bool(new_config.bridge_enabled) != self._bridge_enabled
@@ -291,6 +312,8 @@ class HirobaApplication(Adw.Application):
             )
             if bridge_changed:
                 self._start_or_update_bridge()
+        for old_client in old_clients:
+            self._close_client_quietly(old_client)
         self._sync_tray_and_hold()
 
     # ------------------------------------------------------------------
@@ -403,10 +426,15 @@ class HirobaApplication(Adw.Application):
     # Bridge Callbacks (called from HTTP server worker threads)
     # ------------------------------------------------------------------
 
-    def _bridge_lookup(self, text: str) -> LookupResult:
+    def _bridge_lookup(self, text: str, sentence: str = "") -> LookupResult:
         with self._services_lock:
             engine = self.services.lookup_engine if self.services else None
         if engine is not None:
+            if sentence:
+                try:
+                    return engine.lookup(text, sentence=sentence)
+                except TypeError:
+                    pass
             return engine.lookup(text)
         return LookupResult(query=text)
 
@@ -421,9 +449,8 @@ class HirobaApplication(Adw.Application):
         GLib.idle_add(self._handle_capture_on_main_thread, payload)
 
     def _bridge_on_action(self, action_name: str) -> bool:
-        valid = {"toggle-window", "clipboard-text", "ocr-screenshot", "ocr-clipboard", "open-settings", "quit"}
         name = (action_name or "").strip().lower()
-        if name not in valid:
+        if name not in _APP_ACTION_NAME_SET:
             return False
         GLib.idle_add(lambda n=name: (self.trigger_action(n), False)[1])
         return True
@@ -439,7 +466,7 @@ class HirobaApplication(Adw.Application):
     def _bridge_on_quick_add(self, payload: CapturePayload) -> dict[str, Any]:
         with self._services_lock:
             services = self.services
-            cfg = self.config
+            cfg = deepcopy(self.config)
             anki = services.anki if services is not None else None
             lookup_engine = services.lookup_engine if services is not None else None
             llm = services.llm if services is not None else None
@@ -462,87 +489,39 @@ class HirobaApplication(Adw.Application):
         )
         try:
             note_id = anki.add_lapis_note(draft)
-            if (
-                cfg.llm_auto_pitch_after_add
-                and draft.language == "ja"
-                and draft.card_type != CardType.SENTENCE
-                and not draft.pitch_position
-                and llm is not None
-                and hasattr(llm, "analyze_pitch")
-                and hasattr(anki, "update_note_fields")
-                and is_llm_configured(cfg)
-            ):
-                def _enrich() -> None:
-                    try:
-                        p_html, p_cat = enrich_note_pitch(
-                            note_id=note_id,
-                            draft=draft,
-                            llm=llm,
-                            anki=anki,
-                        )
-                        if p_html:
-                            logger.info(
-                                "[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)",
-                                note_id,
-                                expr,
-                                p_html,
-                                p_cat,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[声调补充] 快捷卡片 #%d 失败: %s", note_id, exc)
-
-                threading.Thread(target=_enrich, daemon=True).start()
-
-            # Background word audio enrichment for quick-add cards
-            cfg_audio_src = (cfg.audio_source or "auto").strip().lower()
-            audio_enabled = cfg_audio_src != "none" and not (
-                cfg_audio_src == "auto" and not getattr(cfg, "audio_enabled_sources", ["jpod101"])
+            executor = get_shared_executor()
+            run_post_add_enrichments(
+                note_id=note_id,
+                draft=draft,
+                config=cfg,
+                anki=anki,
+                llm=llm,
+                audio_service=audio_service,
+                db=db,
+                lookup_engine=lookup_engine,
+                entries=exact_entries or None,
+                submit_fn=executor.submit,
+                on_pitch=lambda p_html, p_cat: logger.info(
+                    "[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)",
+                    note_id,
+                    expr,
+                    p_html,
+                    p_cat,
+                ),
+                on_audio=lambda audio_field, stored, actual_src: logger.info(
+                    "[音频补充] 已为快捷卡片 #%d (%s) 回写音频: %s=[sound:%s] (%s)",
+                    note_id,
+                    expr,
+                    audio_field,
+                    stored,
+                    actual_src or "audio",
+                ),
+                on_translation=lambda tr: logger.info(
+                    "[整句翻译] 已为快捷卡片 #%d 回写翻译: %s",
+                    note_id,
+                    tr,
+                ),
             )
-            if (
-                audio_enabled
-                and draft.card_type != CardType.SENTENCE
-                and hasattr(anki, "store_media_file_from_path")
-                and hasattr(anki, "update_note_fields")
-                and (audio_service is not None or db is not None)
-            ):
-                pref_accent = getattr(cfg, "english_accent", "us") if draft.language == "en" else ""
-
-                def _enrich_audio() -> None:
-                    try:
-                        audio_path, actual_src, _eff_r = resolve_word_audio_file(
-                            expr,
-                            reading=draft.expression_reading,
-                            language=draft.language,
-                            source=cfg_audio_src,
-                            try_mdx=True,
-                            db=db,
-                            lookup_engine=lookup_engine,
-                            audio_service=audio_service,
-                            entries=exact_entries or None,
-                            preferred_accent=pref_accent,
-                        )
-                        if audio_path is not None:
-                            attached = attach_audio_to_anki_note(
-                                anki,
-                                note_id,
-                                audio_path,
-                                model_name=draft.model_name,
-                                language=draft.language,
-                            )
-                            if attached is not None:
-                                audio_field, stored = attached
-                                logger.info(
-                                    "[音频补充] 已为快捷卡片 #%d (%s) 回写音频: %s=[sound:%s] (%s)",
-                                    note_id,
-                                    expr,
-                                    audio_field,
-                                    stored,
-                                    actual_src or "audio",
-                                )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[音频补充] 快捷卡片 #%d (%s) 失败: %s", note_id, expr, exc)
-
-                threading.Thread(target=_enrich_audio, daemon=True).start()
             return {"ok": True, "note_id": note_id}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
@@ -589,6 +568,14 @@ class HirobaApplication(Adw.Application):
                 self.services.bridge.stop()
             except Exception:
                 pass
+        if self.services.audio is not None and hasattr(self.services.audio, "stop_playback"):
+            try:
+                self.services.audio.stop_playback()
+            except Exception:
+                pass
+        self._close_client_quietly(self.services.audio)
+        self._close_client_quietly(self.services.anki)
+        self._close_client_quietly(self.services.llm)
         if self.services.db is not None:
             try:
                 self.services.db.close()

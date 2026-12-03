@@ -1,17 +1,15 @@
-"""Language detection (Japanese vs English), English lemmatization, and sentence tokenization."""
+"""Language detection (Japanese vs English), English lemmatization, and sentence tokenization.
+
+This module is intentionally free of top-level imports from ``hiroba.english_pos``
+and ``hiroba.dictionaries.parsers`` so lower layers stay strictly acyclic.
+"""
 
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Callable, Literal
 
-from hiroba.dictionaries.parsers import (
-    POSSection as EnglishPOSSection,
-    normalize_english_pos,
-    parse_term_entries,
-)
-from hiroba.english_pos import EnglishPOSTagger, get_english_pos_tagger
-from hiroba.models import SentenceToken, TermEntry, strip_bold_tags
+from hiroba.models import SentenceToken, strip_bold_tags
 
 LanguageCode = Literal["ja", "en"]
 
@@ -20,6 +18,62 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf々ヶヵ]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _EN_TOKEN_RE = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*|[0-9]+|[^\sA-Za-z0-9]+")
 _IPA_RE = re.compile(r"/[^/\n]{1,48}/")
+_CVC_SILENT_E_RE = re.compile(r"(?:^|[^aeiou])[aeiou][^aeiouwxy]$")
+
+_EN_POS_CANONICAL_MAP: dict[str, str] = {
+    "n": "noun",
+    "n.": "noun",
+    "noun": "noun",
+    "v": "verb",
+    "v.": "verb",
+    "vt": "verb",
+    "vt.": "verb",
+    "vi": "verb",
+    "vi.": "verb",
+    "verb": "verb",
+    "adj": "adjective",
+    "adj.": "adjective",
+    "adjective": "adjective",
+    "adv": "adverb",
+    "adv.": "adverb",
+    "adverb": "adverb",
+    "prep": "preposition",
+    "prep.": "preposition",
+    "preposition": "preposition",
+    "conj": "conjunction",
+    "conj.": "conjunction",
+    "conjunction": "conjunction",
+    "pron": "pronoun",
+    "pron.": "pronoun",
+    "pronoun": "pronoun",
+    "interj": "interjection",
+    "interj.": "interjection",
+    "interjection": "interjection",
+    "exclamation": "interjection",
+    "det": "determiner",
+    "det.": "determiner",
+    "determiner": "determiner",
+    "phrasal verb": "phrasal verb",
+    "idiom": "idiom",
+    "auxiliary verb": "auxiliary verb",
+    "modal verb": "modal verb",
+}
+
+_EN_POS_KEYWORDS = (
+    "phrasal verb",
+    "modal verb",
+    "auxiliary verb",
+    "adjective",
+    "adverb",
+    "preposition",
+    "conjunction",
+    "interjection",
+    "determiner",
+    "pronoun",
+    "noun",
+    "verb",
+    "idiom",
+)
 
 _EN_FUNCTION_WORDS = frozenset(
     {
@@ -70,129 +124,17 @@ _EN_IRREGULAR_LEMMAS: dict[str, str] = {
 }
 
 
-def extract_english_pos_sections(entries: list[TermEntry]) -> list[EnglishPOSSection]:
-    """Extract ALL parts of speech and their per-POS definitions via the pluggable parser registry."""
-    sections, _audio_refs, _phonetic = parse_term_entries(entries)
-    return sections
-
-
-def infer_english_pos_in_sentence(
-    word: str,
-    sentence: str,
-    candidate_poses: list[str],
-    *,
-    use_external_tagger: bool = True,
-    tagger: EnglishPOSTagger | None = None,
-) -> str | None:
-    """Infer the most likely POS of ``word`` in ``sentence`` among ``candidate_poses``.
-
-    Completely dictionary-independent: delegates to ``EnglishPOSTagger``
-    (spaCy -> NLTK Averaged Perceptron -> builtin morphological & syntactic rules).
-    """
-    cands = [normalize_english_pos(p) for p in candidate_poses]
-    cands = [p for i, p in enumerate(cands) if p and p not in cands[:i]]
-    if len(cands) <= 1 or not (sentence or "").strip():
-        return cands[0] if cands else None
-
-    tokens = tokenize_english_sentence(sentence)
-    active_tagger = tagger if tagger is not None else get_english_pos_tagger()
-    pos, _backend = active_tagger.infer_pos(
-        word,
-        sentence,
-        cands,
-        tokens=tokens,
-        use_external=use_external_tagger,
-    )
-    return pos
-
-
-def rank_english_pos_sections(
-    sections: list[EnglishPOSSection],
-    *,
-    word: str = "",
-    sentence: str = "",
-    use_external_tagger: bool = True,
-    tagger: EnglishPOSTagger | None = None,
-) -> list[EnglishPOSSection]:
-    """Reorder English POS sections so the contextual POS matching ``sentence`` appears first."""
-    if len(sections) <= 1 or not (sentence or "").strip():
-        return list(sections)
-    best = infer_english_pos_in_sentence(
-        word,
-        sentence,
-        [s.pos for s in sections],
-        use_external_tagger=use_external_tagger,
-        tagger=tagger,
-    )
-    if not best:
-        return list(sections)
-    ordered = [s for s in sections if s.pos == best] + [s for s in sections if s.pos != best]
-    return ordered
-
-
-def format_english_pos_display(sections: list[EnglishPOSSection]) -> str:
-    """Format all extracted English parts of speech cleanly (e.g. 'adjective · verb')."""
-    return " · ".join(sec.pos for sec in sections if sec.pos)
-
-
-def format_english_sections_summary(
-    sections: list[EnglishPOSSection],
-    *,
-    max_defs_per_pos: int = 2,
-    always_show_pos_prefix: bool = False,
-) -> str:
-    """Format English POS definitions with POS labels (best-matching POS first)."""
-    lines: list[str] = []
-    show_pos_prefix = always_show_pos_prefix or len(sections) > 1
-    for sec in sections:
-        if not sec.definitions:
-            continue
-        chosen_defs = sec.definitions[:max_defs_per_pos]
-        if show_pos_prefix:
-            lines.append(f"[{sec.pos}] {chosen_defs[0]}")
-            for extra in chosen_defs[1:]:
-                lines.append(f"  · {extra}")
-        else:
-            lines.extend(chosen_defs)
-    return "\n".join(lines)
-
-
-def extract_english_pos_from_entries(
-    entries: list[TermEntry],
-    *,
-    word: str = "",
-    sentence: str = "",
-    use_external_tagger: bool = True,
-    tagger: EnglishPOSTagger | None = None,
-    prefer_matched_only: bool = True,
-) -> str:
-    """Extract English POS from entries.
-
-    - With ``sentence`` context and a confident contextual match (when ``prefer_matched_only=True``):
-      returns ONLY the matched POS (e.g. ``'adjective'``) for clean Anki card fields.
-    - Without ``sentence`` (single-word lookup) or when no single POS matches:
-      returns all extracted POS joined by ``' · '`` (e.g. ``'verb · adjective'``).
-    """
-    sections = extract_english_pos_sections(entries)
-    if not sections:
+def normalize_english_pos(raw: str) -> str:
+    """Normalize a raw POS label (e.g. 'adj.', 'adjective') to a canonical English POS."""
+    cleaned = re.sub(r"\s+", " ", (raw or "").strip().lower()).strip("()[].,;:")
+    if not cleaned:
         return ""
-    target_word = word or (entries[0].expression if entries else "")
-    if (sentence or "").strip() and len(sections) > 1:
-        matched = infer_english_pos_in_sentence(
-            target_word,
-            sentence,
-            [s.pos for s in sections],
-            use_external_tagger=use_external_tagger,
-            tagger=tagger,
-        )
-        if matched:
-            if prefer_matched_only:
-                return matched
-            ranked = [s for s in sections if s.pos == matched] + [
-                s for s in sections if s.pos != matched
-            ]
-            return format_english_pos_display(ranked)
-    return format_english_pos_display(sections)
+    if cleaned in _EN_POS_CANONICAL_MAP:
+        return _EN_POS_CANONICAL_MAP[cleaned]
+    for kw in _EN_POS_KEYWORDS:
+        if re.search(rf"\b{re.escape(kw)}\b", cleaned):
+            return kw
+    return ""
 
 
 def detect_language(text: str, default: LanguageCode = "ja") -> LanguageCode:
@@ -246,6 +188,29 @@ def is_english_sentence(text: str) -> bool:
     return False
 
 
+def _add_cvc_stem_candidates(stem: str, add: Callable[[str], None]) -> None:
+    """Emit doubled-consonant and CVC silent-e stem candidates in preference order."""
+    if not stem:
+        return
+    if len(stem) >= 2 and stem[-1] == stem[-2]:
+        add(stem[:-1])
+    if _CVC_SILENT_E_RE.search(stem):
+        add(stem + "e")
+        add(stem)
+    else:
+        add(stem)
+        add(stem + "e")
+
+
+def _primary_cvc_stem(stem: str) -> str:
+    """Return the single best base-form guess for an inflectional stem."""
+    if len(stem) >= 2 and stem[-1] == stem[-2]:
+        return stem[:-1]
+    if _CVC_SILENT_E_RE.search(stem):
+        return stem + "e"
+    return stem
+
+
 def lemmatize_english_candidates(word: str) -> list[str]:
     """Generate ordered dictionary lookup candidates for an English word (surface + lemma)."""
     raw = (word or "").strip()
@@ -265,7 +230,7 @@ def lemmatize_english_candidates(word: str) -> list[str]:
         _add(_EN_IRREGULAR_LEMMAS[low])
 
     # Strip possessive 's
-    if low.endswith("'s") or low.endswith("’s"):
+    if len(low) > 2 and (low.endswith("'s") or low.endswith("’s")):
         _add(low[:-2])
 
     # Inflection rules (ordered most specific -> general)
@@ -279,50 +244,12 @@ def lemmatize_english_candidates(word: str) -> list[str]:
     if len(low) > 3 and low.endswith("es"):
         _add(low[:-2])
         _add(low[:-1])
-    if len(low) > 2 and low.endswith("s") and not low.endswith("ss"):
+    if len(low) > 2 and low.endswith("s") and not low.endswith(("ss", "us", "is")):
         _add(low[:-1])
-    if len(low) > 4 and low.endswith("ing"):
-        stem = low[:-3]
-        if len(stem) >= 2 and stem[-1] == stem[-2]:
-            _add(stem[:-1])
-        # English CVC silent-e preference (e.g. making -> make, hoping -> hope, caring -> care)
-        if re.search(r"[aeiou][^aeiouwxy]$", stem):
-            _add(stem + "e")
-            _add(stem)
-        else:
-            _add(stem)
-            _add(stem + "e")
-    if len(low) > 3 and low.endswith("ed"):
-        stem = low[:-2]
-        if len(stem) >= 2 and stem[-1] == stem[-2]:
-            _add(stem[:-1])
-        # English CVC silent-e preference (e.g. raced -> race, cared -> care, used -> use)
-        if re.search(r"[aeiou][^aeiouwxy]$", stem):
-            _add(stem + "e")
-            _add(stem)
-        else:
-            _add(stem)
-            _add(stem + "e")
-    if len(low) > 4 and low.endswith("er"):
-        stem = low[:-2]
-        if len(stem) >= 2 and stem[-1] == stem[-2]:
-            _add(stem[:-1])
-        if re.search(r"[aeiou][^aeiouwxy]$", stem):
-            _add(stem + "e")
-            _add(stem)
-        else:
-            _add(stem)
-            _add(stem + "e")
-    if len(low) > 5 and low.endswith("est"):
-        stem = low[:-3]
-        if len(stem) >= 2 and stem[-1] == stem[-2]:
-            _add(stem[:-1])
-        if re.search(r"[aeiou][^aeiouwxy]$", stem):
-            _add(stem + "e")
-            _add(stem)
-        else:
-            _add(stem)
-            _add(stem + "e")
+
+    for suffix, min_len in (("ing", 4), ("ed", 3), ("er", 4), ("est", 5)):
+        if len(low) > min_len and low.endswith(suffix):
+            _add_cvc_stem_candidates(low[: -len(suffix)], _add)
 
     return cands
 
@@ -335,22 +262,18 @@ def primary_english_lemma(word: str) -> str:
     low = raw.lower()
     if low in _EN_IRREGULAR_LEMMAS:
         return _EN_IRREGULAR_LEMMAS[low]
-    if low.endswith("'s") or low.endswith("’s"):
+    if len(low) > 2 and (low.endswith("'s") or low.endswith("’s")):
         return low[:-2]
     if len(low) > 4 and low.endswith("ies"):
         return low[:-3] + "y"
     if len(low) > 4 and low.endswith("ied"):
         return low[:-3] + "y"
     if len(low) > 4 and low.endswith("ing"):
-        stem = low[:-3]
-        if len(stem) >= 2 and stem[-1] == stem[-2]:
-            return stem[:-1]
-        return stem
-    if len(low) > 4 and low.endswith("ed"):
-        stem = low[:-2]
-        if len(stem) >= 2 and stem[-1] == stem[-2]:
-            return stem[:-1]
-        return stem
+        return _primary_cvc_stem(low[:-3])
+    if len(low) > 3 and low.endswith("ed"):
+        return _primary_cvc_stem(low[:-2])
+    if len(low) > 3 and low.endswith(("shes", "ches", "xes", "zes", "sses")):
+        return low[:-2]
     if len(low) > 3 and low.endswith("s") and not low.endswith(("ss", "us", "is")):
         return low[:-1]
     return low
@@ -536,3 +459,33 @@ def infer_dictionary_language(
         return "en"
 
     return "all"
+
+
+# ---------------------------------------------------------------------------
+# Lazy backwards-compatible re-exports (avoiding circular imports at import time)
+# ---------------------------------------------------------------------------
+
+_LAZY_ENGLISH_POS_EXPORTS = frozenset(
+    {
+        "EnglishPOSTagger",
+        "extract_english_pos_from_entries",
+        "extract_english_pos_sections",
+        "format_english_pos_display",
+        "format_english_sections_summary",
+        "get_english_pos_tagger",
+        "infer_english_pos_in_sentence",
+        "rank_english_pos_sections",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_ENGLISH_POS_EXPORTS:
+        from hiroba import english_pos
+
+        return getattr(english_pos, name)
+    if name == "EnglishPOSSection":
+        from hiroba.dictionaries.parsers import POSSection
+
+        return POSSection
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

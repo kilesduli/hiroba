@@ -699,9 +699,11 @@ class TestOCRAndScreenshot(unittest.TestCase):
             img_path = Path(tmp) / "shot.png"
             img_path.write_bytes(_make_png_bytes())
 
-            with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
-                with mock.patch("hiroba.ocr.backends.LLMClient.ocr_image", return_value="東京"):
-                    res = run_ocr(img_path, cfg)
+            with mock.patch("hiroba.ocr.backends.get_ocr_sidecar_python", return_value=None):
+                with mock.patch("hiroba.ocr.backends._sidecar_installed_modules", return_value=set()):
+                    with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
+                        with mock.patch("hiroba.ocr.backends.LLMClient.ocr_image", return_value="東京"):
+                            res = run_ocr(img_path, cfg)
 
         self.assertEqual(res.backend, "vision_llm")
         self.assertEqual(res.text, "東京")
@@ -720,13 +722,15 @@ class TestOCRAndScreenshot(unittest.TestCase):
                 ocr_backend_order=["vision_llm", "tesseract", "manga_ocr", "rapidocr"],
                 ocr_enabled_backends=["tesseract"],
             )
-            with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
-                with mock.patch(
-                    "hiroba.ocr.backends._run_tesseract",
-                    return_value=OCRResult(text="中国人", image_path=str(img_path), backend="tesseract"),
-                ) as mock_tess:
-                    with mock.patch("hiroba.ocr.backends.LLMClient.ocr_image") as mock_llm:
-                        res = run_ocr(img_path, cfg_disabled)
+            with mock.patch("hiroba.ocr.backends.get_ocr_sidecar_python", return_value=None):
+                with mock.patch("hiroba.ocr.backends._sidecar_installed_modules", return_value=set()):
+                    with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
+                        with mock.patch(
+                            "hiroba.ocr.backends._run_tesseract",
+                            return_value=OCRResult(text="中国人", image_path=str(img_path), backend="tesseract"),
+                        ) as mock_tess:
+                            with mock.patch("hiroba.ocr.backends.LLMClient.ocr_image") as mock_llm:
+                                res = run_ocr(img_path, cfg_disabled)
             self.assertEqual(res.backend, "tesseract")
             self.assertEqual(res.text, "中国人")
             mock_tess.assert_called_once()
@@ -738,16 +742,18 @@ class TestOCRAndScreenshot(unittest.TestCase):
                 ocr_backend_order=["vision_llm", "tesseract", "manga_ocr", "rapidocr"],
                 ocr_enabled_backends=["vision_llm", "tesseract"],
             )
-            with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
-                with mock.patch(
-                    "hiroba.ocr.backends.LLMClient.ocr_image",
-                    side_effect=RuntimeError("model does not support vision"),
-                ):
-                    with mock.patch(
-                        "hiroba.ocr.backends._run_tesseract",
-                        return_value=OCRResult(text="中国人", image_path=str(img_path), backend="tesseract"),
-                    ):
-                        res2 = run_ocr(img_path, cfg_fallback)
+            with mock.patch("hiroba.ocr.backends.get_ocr_sidecar_python", return_value=None):
+                with mock.patch("hiroba.ocr.backends._sidecar_installed_modules", return_value=set()):
+                    with mock.patch("hiroba.ocr.backends.importlib.util.find_spec", return_value=None):
+                        with mock.patch(
+                            "hiroba.ocr.backends.LLMClient.ocr_image",
+                            side_effect=RuntimeError("model does not support vision"),
+                        ):
+                            with mock.patch(
+                                "hiroba.ocr.backends._run_tesseract",
+                                return_value=OCRResult(text="中国人", image_path=str(img_path), backend="tesseract"),
+                            ):
+                                res2 = run_ocr(img_path, cfg_fallback)
             self.assertEqual(res2.backend, "tesseract")
             self.assertEqual(res2.text, "中国人")
             self.assertIsNone(res2.error)
@@ -1244,6 +1250,177 @@ class NewFeaturesTest(unittest.TestCase):
                 self.assertTrue(detected["rapidocr"]["available"])
                 self.assertTrue(detected["manga_ocr"]["available"])
                 self.assertIn("isolated OCR venv", detected["rapidocr"]["detail"])
+
+    def test_pos_multiword_non_collision_auxiliary_verb_vs_verb(self) -> None:
+        from hiroba.anki.client import classify_duplicate_notes, normalize_pos_tokens
+
+        self.assertEqual(normalize_pos_tokens("auxiliary verb"), {"auxiliary verb"})
+        self.assertEqual(normalize_pos_tokens("modal verb"), {"modal verb"})
+        self.assertEqual(normalize_pos_tokens("phrasal verb"), {"phrasal verb"})
+        self.assertEqual(normalize_pos_tokens("verb"), {"verb"})
+        self.assertTrue(
+            normalize_pos_tokens("auxiliary verb").isdisjoint(normalize_pos_tokens("verb"))
+        )
+
+        infos = [
+            {"noteId": 77, "fields": {"Word": {"value": "have"}, "PartOfSpeech": {"value": "auxiliary verb"}}}
+        ]
+        res = classify_duplicate_notes([77], infos, current_pos="verb")
+        self.assertTrue(res["allow_auto_duplicate"])
+        self.assertEqual(res["conflict_ids"], [])
+        self.assertEqual(res["other_pos"], ["auxiliary verb"])
+
+    @mock.patch("hiroba.llm.client.requests.post")
+    def test_llm_retry_after_header_honored_in_sleeper_and_logs(self, mock_post: mock.Mock) -> None:
+        sleeps: list[float] = []
+        mock_post.side_effect = [
+            _mock_response(status_code=429, text="Too Many Requests", headers={"Retry-After": "5"}),
+            _mock_response(
+                json_data={
+                    "choices": [{"message": {"content": '{"pitch_hint": "1", "is_verb_or_adj": false}'}}]
+                }
+            ),
+        ]
+        cfg = AppConfig(
+            llm_base_url="https://api.example.com/v1",
+            llm_api_key="sk-test",
+            llm_model="gpt-4o-mini",
+        )
+        with LLMClient(cfg) as client:
+            with self.assertLogs("hiroba.llm.client", level="WARNING") as cm:
+                hint, is_va = client.analyze_pitch("雨", reading="あめ", sleep_fn=sleeps.append)
+        self.assertEqual(hint, "1")
+        self.assertFalse(is_va)
+        self.assertEqual(sleeps, [5.0])
+        self.assertTrue(any("5.0s" in msg for msg in cm.output))
+
+    @mock.patch("hiroba.audio.service.requests.get")
+    def test_audio_english_dict_blocks_ssrf_redirect(self, mock_get: mock.Mock) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = AudioService(AppConfig())
+
+            def fake_get(url: str, **kwargs: object) -> mock.Mock:
+                if "dictionaryapi.dev" in url:
+                    return _mock_response(
+                        json_data=[
+                            {"phonetics": [{"audio": "https://cdn.example.com/word-us.mp3"}]}
+                        ]
+                    )
+                if url == "https://cdn.example.com/word-us.mp3":
+                    self.assertIs(kwargs.get("allow_redirects"), False)
+                    return _mock_response(
+                        status_code=302,
+                        headers={"Location": "http://127.0.0.1:8080/internal-secret.mp3"},
+                    )
+                raise AssertionError(f"SSRF redirect was followed to unsafe URL: {url}")
+
+            mock_get.side_effect = fake_get
+            with self.assertRaises(AudioError) as ctx:
+                svc._fetch_english_dict_audio("wooden", "", Path(tmp))
+            self.assertIn("Blocked unsafe English audio URL", str(ctx.exception))
+            svc.close()
+
+    def test_sidecar_readline_buffered_lines_and_partial_line_timeout(self) -> None:
+        import os
+
+        from hiroba.ocr.backends import _SidecarOCRProcess
+
+        proc = _SidecarOCRProcess(Path("/usr/bin/python3"), "rapidocr", timeout=0.08)
+        r_fd, w_fd = os.pipe()
+        try:
+            with os.fdopen(r_fd, "r", encoding="utf-8", buffering=1) as reader:
+                # 1) Two JSON lines arriving in a single OS write must BOTH read without false timeout
+                os.write(w_fd, b'{"text":"first"}\n{"text":"second"}\n')
+                ok1, line1 = proc._readline_with_timeout(reader, 0.2)
+                ok2, line2 = proc._readline_with_timeout(reader, 0.2)
+                self.assertTrue(ok1)
+                self.assertTrue(ok2)
+                self.assertEqual(line1.strip(), '{"text":"first"}')
+                self.assertEqual(line2.strip(), '{"text":"second"}')
+
+                # 2) Partial line without newline must time out cleanly instead of hanging forever
+                os.write(w_fd, b'{"text":"partial-no-newline"')
+                ok3, line3 = proc._readline_with_timeout(reader, 0.08)
+                self.assertFalse(ok3)
+                self.assertEqual(line3, "")
+        finally:
+            os.close(w_fd)
+
+    def test_bridge_forwards_sentence_tagger_flag_and_health_auth_required(self) -> None:
+        seen_calls: list[tuple[str, str]] = []
+        tagger_flags: list[bool] = []
+
+        def fake_lookup(query: str, sentence: str = "") -> LookupResult:
+            seen_calls.append((query, sentence))
+            return LookupResult(
+                query=query,
+                exact_entries=[
+                    TermEntry(
+                        expression="pretend",
+                        reading="/prɪˈtend/",
+                        dictionary="OALDPE",
+                        glossary_html=(
+                            '<div class="entry"><span class="pos">verb</span>'
+                            '<span class="def">to act falsely</span></div>'
+                            '<div class="entry"><span class="pos">adjective</span>'
+                            '<span class="def">not real</span></div>'
+                        ),
+                        glossary_text=["pretend"],
+                    )
+                ],
+            )
+
+        def fake_summarize(entry: TermEntry, *, sentence: str = "", use_external_tagger: bool = True, **_kw):
+            tagger_flags.append(use_external_tagger)
+            return "not real"
+
+        bridge = BridgeServer(
+            host="127.0.0.1",
+            port=0,
+            lookup_fn=fake_lookup,
+            auth_token="tok-xyz",
+            use_english_pos_tagger_fn=lambda: False,
+        )
+        bridge.start()
+        try:
+            base = f"http://127.0.0.1:{bridge.port}"
+            health = requests.get(f"{base}/api/health", timeout=3).json()
+            self.assertTrue(health["ok"])
+            self.assertTrue(health["auth_required"])
+
+            with mock.patch("hiroba.formatting.summarize_entry_text", side_effect=fake_summarize):
+                resp = requests.post(
+                    f"{base}/api/lookup",
+                    headers={"X-Hiroba-Token": "tok-xyz"},
+                    json={"text": "pretend", "sentence": "Annie loved pretend thing."},
+                    timeout=3,
+                )
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(seen_calls, [("pretend", "Annie loved pretend thing.")])
+            self.assertTrue(tagger_flags)
+            self.assertTrue(all(flag is False for flag in tagger_flags))
+
+            bridge.auth_token = ""
+            health_open = requests.get(f"{base}/api/health", timeout=3).json()
+            self.assertFalse(health_open["auth_required"])
+        finally:
+            bridge.stop()
+
+    def test_clipboard_text_isolates_wl_paste_timeout_and_falls_back_to_xclip(self) -> None:
+        from hiroba.ocr.screenshot import get_clipboard_text
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if "wl-paste" in cmd[0]:
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
+            return subprocess.CompletedProcess(cmd, 0, stdout="fallback text".encode("utf-8"), stderr=b"")
+
+        with mock.patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-0"}):
+            with mock.patch(
+                "hiroba.ocr.screenshot.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("wl-paste", "xclip") else None,
+            ):
+                with mock.patch("hiroba.ocr.screenshot.subprocess.run", side_effect=fake_run):
+                    self.assertEqual(get_clipboard_text(), "fallback text")
 
 
 if __name__ == "__main__":

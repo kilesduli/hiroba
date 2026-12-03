@@ -99,6 +99,7 @@
 
     input[type="url"],
     input[type="text"],
+    input[type="password"],
     input[type="number"],
     select,
     textarea {
@@ -207,6 +208,17 @@
         </div>
         <p class="help">需与 Hiroba 桌面端设置的本地 HTTP Bridge 端口一致（默认 http://127.0.0.1:18765）。</p>
         <div id="test-status" class="banner" hidden></div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="bridge-token">桥接令牌 (Bridge Token，可选)</label>
+        <input
+          id="bridge-token"
+          type="password"
+          autocomplete="off"
+          placeholder="留空即可（仅当桌面端设置了 Bridge Token 时填写）"
+        >
+        <p class="help">默认留空以支持零配置本机连接；若桌面端启用了 <code>bridge_token</code>，请在此填写相同令牌（通过 <code>X-Hiroba-Token</code> 请求头发送）。</p>
       </div>
 
       <div class="field">

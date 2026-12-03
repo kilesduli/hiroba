@@ -190,6 +190,76 @@ class TestSecurityHardening(unittest.TestCase):
         buf.handle(rec)
         self.assertEqual(len(nested_seen), 2)
 
+        # RedactingFormatter must redact secrets on StreamHandler as well as HirobaLogBuffer
+        import io
+        from hiroba.logging_utils import RedactingFormatter
+
+        stream = io.StringIO()
+        sh = logging.StreamHandler(stream)
+        sh.setFormatter(RedactingFormatter("%(message)s"))
+        secret_rec = logging.LogRecord(
+            "hiroba.test",
+            logging.INFO,
+            "",
+            1,
+            'Authorization: Bearer sk-supersecret999 {"token": "tok-abcdef123"}',
+            (),
+            None,
+        )
+        sh.emit(secret_rec)
+        logged = stream.getvalue()
+        self.assertNotIn("sk-supersecret999", logged)
+        self.assertNotIn("tok-abcdef123", logged)
+        self.assertIn("Bearer ***", logged)
+
+    def test_pooled_http_client_and_service_close_idempotent(self) -> None:
+        from hiroba.anki.client import AnkiConnectClient
+        from hiroba.audio.service import AudioService
+        from hiroba.llm.client import LLMClient
+        from hiroba.net import PooledHttpClient
+
+        http = PooledHttpClient(pool_maxsize=2)
+        self.assertFalse(http.is_closed)
+        http.close()
+        self.assertTrue(http.is_closed)
+        # Second close must be a safe no-op
+        http.close()
+        self.assertTrue(http.is_closed)
+
+        for client in (AnkiConnectClient(), LLMClient(AppConfig()), AudioService(AppConfig())):
+            client.close()
+            client.close()
+
+    def test_config_load_migrates_legacy_overrides_and_preserves_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "legacy.json"
+            p.write_text(
+                json.dumps({"ocr_backend": "tesseract", "audio_source": "voicevox"}),
+                encoding="utf-8",
+            )
+            migrated = AppConfig.load(p)
+            self.assertEqual(migrated.ocr_backend, "auto")
+            self.assertEqual(migrated.ocr_backend_order[0], "tesseract")
+            self.assertEqual(migrated.ocr_enabled_backends, ["tesseract"])
+            self.assertEqual(migrated.audio_source, "auto")
+            self.assertEqual(migrated.audio_source_order[0], "voicevox")
+            self.assertEqual(migrated.audio_enabled_sources, ["voicevox"])
+
+            # Explicit "none" must be kept intact
+            p_none = Path(tmp) / "none.json"
+            p_none.write_text(
+                json.dumps({"ocr_backend": "none", "audio_source": "none"}),
+                encoding="utf-8",
+            )
+            kept_none = AppConfig.load(p_none)
+            self.assertEqual(kept_none.ocr_backend, "none")
+            self.assertEqual(kept_none.audio_source, "none")
+
+            # Direct Python construction keeps explicit override untouched
+            direct = AppConfig(ocr_backend="tesseract", audio_source="voicevox")
+            self.assertEqual(direct.ocr_backend, "tesseract")
+            self.assertEqual(direct.audio_source, "voicevox")
+
 
 class TestNetAndAsyncInfrastructure(unittest.TestCase):
     def test_url_helpers_and_priority_normalization(self) -> None:
@@ -317,6 +387,132 @@ class TestArchitectureBoundariesAndDomainServices(unittest.TestCase):
             fake_anki.update_note_fields.call_args.args[1],
             {"SentenceTranslation": "我喜欢猫。"},
         )
+
+        # English-on-Lapis sentence_translation must stay consistent between to_anki_fields() and enrichment
+        en_lapis_draft = LapisNoteDraft(
+            expression="I like cats.",
+            sentence="I like cats.",
+            sentence_translation="我喜欢猫。",
+            model_name="Lapis",
+            language="en",
+            card_type=CardType.SENTENCE,
+        )
+        en_lapis_fields = en_lapis_draft.to_anki_fields()
+        self.assertEqual(en_lapis_fields["MainDefinition"], "我喜欢猫。")
+        self.assertEqual(en_lapis_fields["SentenceFurigana"], "")
+
+        en_lapis_empty = LapisNoteDraft(
+            expression="I like cats.",
+            sentence="I like cats.",
+            model_name="Lapis",
+            language="en",
+            card_type=CardType.SENTENCE,
+        )
+        enrich_note_sentence_translation(
+            note_id=203,
+            draft=en_lapis_empty,
+            llm=fake_llm,
+            anki=fake_anki,
+        )
+        self.assertEqual(
+            fake_anki.update_note_fields.call_args.args[1],
+            {"MainDefinition": "我喜欢猫。"},
+        )
+
+    def test_is_word_audio_enabled_and_post_add_enrichments(self) -> None:
+        from hiroba.formatting import is_japanese_verb_or_adj_entry
+        from hiroba.services.enrichment import is_word_audio_enabled, run_post_add_enrichments
+
+        # Disabling all 3 Japanese online sources must NOT block English or local MDD audio
+        cfg_no_ja_online = AppConfig(audio_source="auto", audio_enabled_sources=[])
+        self.assertFalse(is_word_audio_enabled(cfg_no_ja_online, language="ja"))
+        self.assertTrue(is_word_audio_enabled(cfg_no_ja_online, language="ja", has_local_db=True))
+        self.assertTrue(is_word_audio_enabled(cfg_no_ja_online, language="en"))
+
+        cfg_none = AppConfig(audio_source="none")
+        self.assertFalse(is_word_audio_enabled(cfg_none, language="ja"))
+        self.assertFalse(is_word_audio_enabled(cfg_none, language="en"))
+
+        # Japanese verb/i-adj helper matches desktop UI rules
+        self.assertTrue(is_japanese_verb_or_adj_entry(TermEntry("食べる", "たべる", "JMdict", rules=["v1"])))
+        self.assertFalse(is_japanese_verb_or_adj_entry(TermEntry("猫", "ねこ", "JMdict", rules=["n"])))
+
+        # Unified post-add enrichment runs pitch + audio for JA word, and translation for whole sentence
+        fake_anki = mock.Mock()
+        fake_anki.model_field_names.return_value = ["Expression", "ExpressionAudio", "PitchPosition", "PitchCategories"]
+        fake_anki.store_media_file_from_path.return_value = "hiroba_test.mp3"
+        fake_llm = mock.Mock()
+        fake_llm.analyze_pitch.return_value = ("0", False)
+        fake_llm.translate_sentence.return_value = "我喜欢猫。"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp3 = Path(tmp) / "neko.mp3"
+            mp3.write_bytes(b"ID3" + b"\x00" * 512)
+            fake_audio = mock.Mock()
+            fake_audio.fetch_audio_with_source.return_value = (mp3, "jpod101")
+
+            cfg = AppConfig(llm_api_key="sk-test", llm_auto_pitch_after_add=True, llm_auto_translate_sentence_after_add=True)
+            word_draft = LapisNoteDraft(expression="猫", expression_reading="ねこ", language="ja", model_name="Lapis")
+            ran_word = run_post_add_enrichments(
+                note_id=10,
+                draft=word_draft,
+                config=cfg,
+                anki=fake_anki,
+                llm=fake_llm,
+                audio_service=fake_audio,
+            )
+            self.assertEqual(ran_word, ["pitch", "audio"])
+
+            sent_draft = LapisNoteDraft(
+                expression="I like cats.",
+                sentence="I like cats.",
+                language="en",
+                model_name="Hiroba English",
+                card_type=CardType.SENTENCE,
+            )
+            ran_sent = run_post_add_enrichments(
+                note_id=11,
+                draft=sent_draft,
+                config=cfg,
+                anki=fake_anki,
+                llm=fake_llm,
+                audio_service=fake_audio,
+            )
+            self.assertEqual(ran_sent, ["sentence_translation"])
+
+    def test_hotkeys_single_get_and_atomic_validation(self) -> None:
+        from hiroba.hotkeys import GNOME_MEDIA_KEYS_SCHEMA, GnomeGlobalShortcutManager
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[1] == "get":
+                return subprocess.CompletedProcess(cmd, 0, stdout="@as []\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        mgr = GnomeGlobalShortcutManager(runner=fake_run, which_fn=lambda _: "/usr/bin/gsettings")
+        # Invalid second binding must reject BEFORE any gsettings set writes
+        bad_cfg = AppConfig(
+            global_shortcut_clipboard_text="<Alt><Shift>c",
+            global_shortcut_ocr_screenshot="not a valid accel !!!",
+        )
+        ok, _msg = mgr.apply_shortcuts(bad_cfg)
+        self.assertFalse(ok)
+        self.assertEqual([c for c in calls if c[1] == "set"], [])
+
+        # Valid apply must call gsettings get ONLY once
+        calls.clear()
+        good_cfg = AppConfig(
+            global_shortcut_clipboard_text="<Alt><Shift>c",
+            global_shortcut_ocr_screenshot="",
+            global_shortcut_ocr_clipboard="",
+            global_shortcut_toggle_window="",
+        )
+        ok2, _msg2 = mgr.apply_shortcuts(good_cfg)
+        self.assertTrue(ok2)
+        get_calls = [c for c in calls if c[1] == "get" and c[2] == GNOME_MEDIA_KEYS_SCHEMA]
+        self.assertEqual(len(get_calls), 1)
 
     def test_dictionary_source_protocol_and_lookup_cache_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
