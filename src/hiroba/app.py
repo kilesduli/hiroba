@@ -16,14 +16,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib
 
 from hiroba.config import AppConfig
-from hiroba.models import CapturePayload, CardType, LookupResult, strip_bold_tags
-from hiroba.services.card_builder import build_quick_add_draft, is_llm_configured
-from hiroba.services.enrichment import (
-    attach_audio_to_anki_note,
-    enrich_note_pitch,
-    enrich_note_sentence_translation,
-    resolve_word_audio_file,
-)
+from hiroba.models import CapturePayload, LookupResult
+from hiroba.services.card_builder import build_quick_add_draft
+from hiroba.services.enrichment import run_post_add_enrichments
 from hiroba.ui.async_runner import get_shared_executor
 from hiroba.ui.main_window import MainWindow, load_css
 from hiroba.ui.services import UIServices
@@ -145,19 +140,11 @@ class HirobaApplication(Adw.Application):
             from hiroba.yomitan import DictionaryDatabase, YomitanLookupEngine
 
             db = DictionaryDatabase(self.config.db_path)
-            try:
-                lookup_engine = YomitanLookupEngine(
-                    db,
-                    use_morphological=bool(self.config.use_morphological_tokenizer),
-                    use_english_pos_tagger=bool(self.config.use_english_pos_tagger),
-                )
-            except TypeError:
-                lookup_engine = YomitanLookupEngine(
-                    db,
-                    use_morphological=bool(self.config.use_morphological_tokenizer),
-                )
-                if hasattr(lookup_engine, "use_english_pos_tagger"):
-                    lookup_engine.use_english_pos_tagger = bool(self.config.use_english_pos_tagger)
+            lookup_engine = YomitanLookupEngine(
+                db,
+                use_morphological=bool(self.config.use_morphological_tokenizer),
+                use_english_pos_tagger=bool(self.config.use_english_pos_tagger),
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to initialize Yomitan engine: %s", exc)
 
@@ -273,6 +260,7 @@ class HirobaApplication(Adw.Application):
                 on_quick_add=self._bridge_on_quick_add,
                 on_action=self._bridge_on_action,
                 auth_token=self._bridge_token,
+                use_english_pos_tagger_fn=lambda: bool(self.config.use_english_pos_tagger),
             )
             bridge.start()
             self.services.bridge = bridge
@@ -502,128 +490,38 @@ class HirobaApplication(Adw.Application):
         try:
             note_id = anki.add_lapis_note(draft)
             executor = get_shared_executor()
-
-            if (
-                cfg.llm_auto_pitch_after_add
-                and draft.language == "ja"
-                and draft.card_type != CardType.SENTENCE
-                and not draft.pitch_position
-                and llm is not None
-                and hasattr(llm, "analyze_pitch")
-                and hasattr(anki, "update_note_fields")
-                and is_llm_configured(cfg)
-            ):
-                def _enrich_pitch() -> None:
-                    try:
-                        p_html, p_cat = enrich_note_pitch(
-                            note_id=note_id,
-                            draft=draft,
-                            llm=llm,
-                            anki=anki,
-                        )
-                        if p_html:
-                            logger.info(
-                                "[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)",
-                                note_id,
-                                expr,
-                                p_html,
-                                p_cat,
-                            )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[声调补充] 快捷卡片 #%d 失败: %s", note_id, exc)
-
-                executor.submit(_enrich_pitch)
-
-            # Background whole-sentence translation enrichment parity with desktop UI
-            raw_sent = (draft.sentence or "").strip()
-            plain_sent = strip_bold_tags(raw_sent).strip()
-            expr_plain = strip_bold_tags(draft.expression or "").strip()
-            has_existing_tr = (
-                bool((draft.sentence_translation or "").strip() or (draft.main_definition or "").strip())
-                if draft.language == "en"
-                else bool((draft.main_definition or "").strip())
+            run_post_add_enrichments(
+                note_id=note_id,
+                draft=draft,
+                config=cfg,
+                anki=anki,
+                llm=llm,
+                audio_service=audio_service,
+                db=db,
+                lookup_engine=lookup_engine,
+                entries=exact_entries or None,
+                submit_fn=executor.submit,
+                on_pitch=lambda p_html, p_cat: logger.info(
+                    "[声调补充] 已为快捷卡片 #%d (%s) 回写声调: %s (%s)",
+                    note_id,
+                    expr,
+                    p_html,
+                    p_cat,
+                ),
+                on_audio=lambda audio_field, stored, actual_src: logger.info(
+                    "[音频补充] 已为快捷卡片 #%d (%s) 回写音频: %s=[sound:%s] (%s)",
+                    note_id,
+                    expr,
+                    audio_field,
+                    stored,
+                    actual_src or "audio",
+                ),
+                on_translation=lambda tr: logger.info(
+                    "[整句翻译] 已为快捷卡片 #%d 回写翻译: %s",
+                    note_id,
+                    tr,
+                ),
             )
-            if (
-                getattr(cfg, "llm_auto_translate_sentence_after_add", False)
-                and draft.card_type == CardType.SENTENCE
-                and raw_sent
-                and "<b>" not in raw_sent.lower()
-                and (not expr_plain or expr_plain == plain_sent)
-                and not has_existing_tr
-                and llm is not None
-                and hasattr(llm, "translate_sentence")
-                and hasattr(anki, "update_note_fields")
-                and is_llm_configured(cfg)
-            ):
-                target_lang = (cfg.llm_target_lang or "简体中文").strip()
-
-                def _enrich_sentence_translation() -> None:
-                    try:
-                        tr = enrich_note_sentence_translation(
-                            note_id=note_id,
-                            draft=draft,
-                            llm=llm,
-                            anki=anki,
-                            target_lang=target_lang,
-                        )
-                        if tr:
-                            logger.info("[整句翻译] 已为快捷卡片 #%d 回写翻译: %s", note_id, tr)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[整句翻译] 快捷卡片 #%d 失败: %s", note_id, exc)
-
-                executor.submit(_enrich_sentence_translation)
-
-            # Background word audio enrichment for quick-add cards
-            cfg_audio_src = (cfg.audio_source or "auto").strip().lower()
-            audio_enabled = cfg_audio_src != "none" and (
-                draft.language == "en"
-                or not (cfg_audio_src == "auto" and not getattr(cfg, "audio_enabled_sources", ["jpod101"]))
-            )
-            if (
-                audio_enabled
-                and draft.card_type != CardType.SENTENCE
-                and hasattr(anki, "store_media_file_from_path")
-                and hasattr(anki, "update_note_fields")
-                and (audio_service is not None or db is not None)
-            ):
-                pref_accent = getattr(cfg, "english_accent", "us") if draft.language == "en" else ""
-
-                def _enrich_audio() -> None:
-                    try:
-                        audio_path, actual_src, _eff_r = resolve_word_audio_file(
-                            expr,
-                            reading=draft.expression_reading,
-                            language=draft.language,
-                            source=cfg_audio_src,
-                            try_mdx=True,
-                            db=db,
-                            lookup_engine=lookup_engine,
-                            audio_service=audio_service,
-                            entries=exact_entries or None,
-                            preferred_accent=pref_accent,
-                        )
-                        if audio_path is not None:
-                            attached = attach_audio_to_anki_note(
-                                anki,
-                                note_id,
-                                audio_path,
-                                model_name=draft.model_name,
-                                language=draft.language,
-                            )
-                            if attached is not None:
-                                audio_field, stored = attached
-                                logger.info(
-                                    "[音频补充] 已为快捷卡片 #%d (%s) 回写音频: %s=[sound:%s] (%s)",
-                                    note_id,
-                                    expr,
-                                    audio_field,
-                                    stored,
-                                    actual_src or "audio",
-                                )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.warning("[音频补充] 快捷卡片 #%d (%s) 失败: %s", note_id, expr, exc)
-
-                executor.submit(_enrich_audio)
             return {"ok": True, "note_id": note_id}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}

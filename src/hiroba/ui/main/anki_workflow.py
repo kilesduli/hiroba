@@ -19,7 +19,9 @@ from hiroba.models import (
 )
 from hiroba.services.enrichment import (
     attach_audio_to_anki_note,
+    is_word_audio_enabled,
     resolve_word_audio_file,
+    should_auto_translate_sentence,
 )
 from hiroba.ui.main.helpers import (
     _InFlightAudioFetch,
@@ -440,9 +442,10 @@ class MainWindowAnkiWorkflowMixin:
         ):
             return
 
-        cfg_source = (self.config.audio_source or "auto").strip().lower()
-        auto_disabled = (cfg_source == "none") or (
-            cfg_source == "auto" and not getattr(self.config, "audio_enabled_sources", ["jpod101"])
+        auto_disabled = not is_word_audio_enabled(
+            self.config,
+            language=draft.language,
+            has_local_db=self.services.db is not None,
         )
         if auto_disabled and inflight is None and not source_overridden:
             return
@@ -582,23 +585,7 @@ class MainWindowAnkiWorkflowMixin:
 
     def _maybe_post_add_llm_sentence_translation(self, note_id: int, draft: LapisNoteDraft) -> None:
         """Asynchronously translate a whole-sentence card (no target word selected) and patch Anki."""
-        if not getattr(self.config, "llm_auto_translate_sentence_after_add", False):
-            return
-        if draft.card_type != CardType.SENTENCE:
-            return
-
-        raw_sent = (draft.sentence or "").strip()
-        if not raw_sent or "<b>" in raw_sent.lower():
-            return
-        plain_sent = strip_bold_tags(raw_sent).strip()
-        expr_plain = strip_bold_tags(draft.expression or "").strip()
-        if expr_plain and expr_plain != plain_sent:
-            return
-
-        if draft.language == "en":
-            if (draft.sentence_translation or "").strip() or (draft.main_definition or "").strip():
-                return
-        elif (draft.main_definition or "").strip():
+        if not should_auto_translate_sentence(draft, self.config):
             return
 
         llm = self.services.llm

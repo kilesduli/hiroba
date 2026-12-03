@@ -82,18 +82,14 @@ class MainWindowLookupDrawerMixin:
                 if pos_val:
                     self.pos_entry.set_text(pos_val)
         else:
+            from hiroba.formatting import is_japanese_verb_or_adj_entry
+
             reading_for_pitch = result.suggested_reading or self.reading_entry.get_text().strip()
-            is_verb_or_adj = False
-            if result.exact_entries:
-                top_tags = [
-                    t.lower()
-                    for t in (result.exact_entries[0].rules + result.exact_entries[0].definition_tags)
-                ]
-                is_verb_or_adj = any(
-                    t in ("v1", "v5", "vk", "vs", "vz", "adj-i", "v", "vt", "vi", "動詞", "形容詞")
-                    or t.startswith(("v5", "v1", "vs", "adj-i"))
-                    for t in top_tags
-                )
+            is_verb_or_adj = (
+                is_japanese_verb_or_adj_entry(result.exact_entries[0])
+                if result.exact_entries
+                else False
+            )
             self._set_pitch_entries(
                 result.pitches,
                 reading_for_pitch,

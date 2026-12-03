@@ -218,10 +218,12 @@ class MainWindowAudioMixin:
         reset_source_order: bool = False,
     ) -> None:
         """Automatically request audio in background following configured source order."""
-        if (self.config.audio_source or "auto") == "none":
-            return
-        if (self.config.audio_source or "auto") == "auto" and not getattr(
-            self.config, "audio_enabled_sources", ["jpod101"]
+        from hiroba.services.enrichment import is_word_audio_enabled
+
+        if not is_word_audio_enabled(
+            self.config,
+            language=self._language_mode,
+            has_local_db=self.services.db is not None,
         ):
             return
         if self.services.audio is None or self._recording_session is not None:
