@@ -11,8 +11,14 @@ from hiroba.formatting import (
     safe_format_pitch_fields,
     safe_parse_pitch_hint,
 )
-from hiroba.models import LapisNoteDraft, strip_bold_tags, text_to_anki_html
-from hiroba.services.card_builder import resolve_note_schema
+from hiroba.models import (
+    HIROBA_ENGLISH_SCHEMA,
+    LAPIS_SCHEMA,
+    LapisNoteDraft,
+    resolve_note_schema,
+    strip_bold_tags,
+    text_to_anki_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -23,19 +29,24 @@ def resolve_audio_field_name(
     model_name: str = "",
     language: str = "ja",
 ) -> str:
-    """Determine the target Anki word-audio field name (``WordAudio`` or ``ExpressionAudio``)."""
+    """Determine the target Anki word-audio field name driven by ``NoteModelSchema``."""
+    schema = resolve_note_schema(language, model_name)
     if anki is not None and model_name and hasattr(anki, "model_field_names"):
         try:
             fnames = anki.model_field_names(model_name)
-            if "WordAudio" in fnames:
-                return "WordAudio"
-            if "ExpressionAudio" in fnames:
-                return "ExpressionAudio"
             if fnames:
+                candidates = (
+                    schema.audio_field,
+                    HIROBA_ENGLISH_SCHEMA.audio_field,
+                    LAPIS_SCHEMA.audio_field,
+                )
+                for field_name in candidates:
+                    if field_name and field_name in fnames:
+                        return field_name
                 return ""
         except Exception:
             pass
-    return resolve_note_schema(language, model_name).audio_field
+    return schema.audio_field
 
 
 def resolve_word_audio_file(
@@ -166,17 +177,21 @@ def enrich_note_pitch(
     llm: Any,
     anki: Any,
 ) -> tuple[str, str]:
-    """Query LLM for Japanese pitch accent and write ``PitchPosition`` / ``PitchCategories`` back."""
+    """Query LLM for Japanese pitch accent and write pitch fields back via ``NoteModelSchema``."""
+    schema = resolve_note_schema(draft.language, draft.model_name)
     expr = (draft.expression or "").strip()
     reading = (draft.expression_reading or "").strip()
     sentence = strip_bold_tags(draft.sentence or "").strip()
     hint, is_va = llm.analyze_pitch(expr, reading=reading, sentence=sentence)
     entries = safe_parse_pitch_hint(hint, reading=reading, source="AI", is_verb_or_adj=is_va)
     p_html, p_cat = safe_format_pitch_fields(entries, reading, is_verb_or_adj=is_va)
-    if p_html:
+    if p_html and schema.pitch_position_field:
+        updates = {schema.pitch_position_field: p_html}
+        if schema.pitch_categories_field:
+            updates[schema.pitch_categories_field] = p_cat
         anki.update_note_fields(
             note_id,
-            {"PitchPosition": p_html, "PitchCategories": p_cat},
+            updates,
             model_name=draft.model_name,
         )
     return p_html, p_cat
@@ -208,12 +223,13 @@ def enrich_note_sentence_translation(
 
     schema = resolve_note_schema(draft.language, draft.model_name)
     html_tr = text_to_anki_html(translated)
-    if schema.key == "basic":
-        existing_back = draft.to_anki_fields().get("Back", "").strip()
-        field_val = f"{existing_back}<br>{html_tr}" if existing_back else html_tr
-        target_field = "Back"
+    target_field = schema.sentence_translation_field
+    if not target_field:
+        return translated
+    if target_field == schema.main_definition_field:
+        existing = draft.to_anki_fields().get(target_field, "").strip()
+        field_val = f"{existing}<br>{html_tr}" if existing and html_tr not in existing else html_tr
     else:
-        target_field = schema.sentence_translation_field
         field_val = html_tr
 
     anki.update_note_fields(

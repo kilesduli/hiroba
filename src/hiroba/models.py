@@ -57,6 +57,96 @@ class CardType(str, Enum):
     AUDIO = "audio"
 
 
+@dataclass(frozen=True)
+class NoteModelSchema:
+    """Declarative field mapping for a supported Anki note model."""
+
+    key: str  # "lapis" | "hiroba_english" | "basic"
+    expression_field: str
+    reading_field: str
+    audio_field: str
+    sentence_field: str
+    sentence_translation_field: str
+    main_definition_field: str
+    sentence_audio_field: str = ""
+    picture_field: str = ""
+    pitch_position_field: str = ""
+    pitch_categories_field: str = ""
+    furigana_field: str = ""
+    sentence_furigana_field: str = ""
+    part_of_speech_field: str = ""
+    glossary_field: str = ""
+    hint_field: str = ""
+    misc_info_field: str = ""
+    is_sentence_card_field: str = ""
+
+
+LAPIS_SCHEMA = NoteModelSchema(
+    key="lapis",
+    expression_field="Expression",
+    reading_field="ExpressionReading",
+    audio_field="ExpressionAudio",
+    sentence_field="Sentence",
+    sentence_translation_field="MainDefinition",
+    main_definition_field="MainDefinition",
+    sentence_audio_field="SentenceAudio",
+    picture_field="Picture",
+    pitch_position_field="PitchPosition",
+    pitch_categories_field="PitchCategories",
+    furigana_field="ExpressionFurigana",
+    sentence_furigana_field="SentenceFurigana",
+    glossary_field="Glossary",
+    hint_field="Hint",
+    misc_info_field="MiscInfo",
+    is_sentence_card_field="IsSentenceCard",
+)
+
+HIROBA_ENGLISH_SCHEMA = NoteModelSchema(
+    key="hiroba_english",
+    expression_field="Word",
+    reading_field="Phonetic",
+    audio_field="WordAudio",
+    sentence_field="Sentence",
+    sentence_translation_field="SentenceTranslation",
+    main_definition_field="MainDefinition",
+    sentence_audio_field="SentenceAudio",
+    picture_field="Picture",
+    part_of_speech_field="PartOfSpeech",
+    glossary_field="Glossary",
+    hint_field="Hint",
+    misc_info_field="MiscInfo",
+    is_sentence_card_field="IsSentenceCard",
+)
+
+BASIC_SCHEMA = NoteModelSchema(
+    key="basic",
+    expression_field="Front",
+    reading_field="",
+    audio_field="",
+    sentence_field="Front",
+    sentence_translation_field="Back",
+    main_definition_field="Back",
+)
+
+
+def resolve_note_schema(language: str, model_name: str) -> NoteModelSchema:
+    """Resolve the active ``NoteModelSchema`` from card language and Anki model name."""
+    norm = (model_name or "").strip().lower()
+    lang = (language or "").strip().lower()
+    if lang == "en":
+        if norm == "basic":
+            return BASIC_SCHEMA
+        if norm != "lapis":
+            return HIROBA_ENGLISH_SCHEMA
+        return LAPIS_SCHEMA
+    if not lang:
+        if norm == "basic":
+            return BASIC_SCHEMA
+        if "english" in norm and norm != "lapis":
+            return HIROBA_ENGLISH_SCHEMA
+    return LAPIS_SCHEMA
+
+
 @dataclass
 class LapisNoteDraft:
     """Draft note matching the exact Lapis Anki note model fields."""
@@ -95,62 +185,80 @@ class LapisNoteDraft:
     picture_path: str | None = None
 
     def to_anki_fields(self) -> dict[str, str]:
-        """Convert draft into target Anki model fields (Lapis 22-field or Hiroba English 16-field)."""
-        if self.language == "en" and self.model_name.strip().lower() not in ("lapis", "basic"):
+        """Convert draft into target Anki model fields driven by ``NoteModelSchema``."""
+        schema = resolve_note_schema(self.language, self.model_name)
+
+        if schema.key == "hiroba_english":
             return {
-                "Word": self.expression,
-                "Phonetic": self.expression_reading,
-                "PartOfSpeech": self.part_of_speech,
-                "WordAudio": self.expression_audio,
-                "MainDefinition": text_to_anki_html(self.main_definition),
-                "Glossary": text_to_anki_html(self.glossary),
-                "Sentence": text_to_anki_html(self.sentence),
-                "SentenceTranslation": text_to_anki_html(self.sentence_translation),
-                "SentenceAudio": self.sentence_audio,
-                "Picture": self.picture,
-                "Hint": text_to_anki_html(self.hint),
+                schema.expression_field: self.expression,
+                schema.reading_field: self.expression_reading,
+                schema.part_of_speech_field: self.part_of_speech,
+                schema.audio_field: self.expression_audio,
+                schema.main_definition_field: text_to_anki_html(self.main_definition),
+                schema.glossary_field: text_to_anki_html(self.glossary),
+                schema.sentence_field: text_to_anki_html(self.sentence),
+                schema.sentence_translation_field: text_to_anki_html(self.sentence_translation),
+                schema.sentence_audio_field: self.sentence_audio,
+                schema.picture_field: self.picture,
+                schema.hint_field: text_to_anki_html(self.hint),
                 "IsWordAndSentenceCard": "x" if self.card_type == CardType.WORD_AND_SENTENCE else "",
                 "IsClickCard": "x" if self.card_type == CardType.CLICK else "",
-                "IsSentenceCard": "x" if self.card_type == CardType.SENTENCE else "",
+                schema.is_sentence_card_field: "x" if self.card_type == CardType.SENTENCE else "",
                 "IsAudioCard": "x" if self.card_type == CardType.AUDIO else "",
-                "MiscInfo": text_to_anki_html(self.misc_info),
+                schema.misc_info_field: text_to_anki_html(self.misc_info),
             }
 
-        if self.language == "en" and self.model_name.strip().lower() == "basic":
+        if schema.key == "basic":
             front = self.sentence if self.card_type == CardType.SENTENCE and self.sentence else self.expression
-            back_parts = [p for p in (self.expression_reading, self.part_of_speech, self.main_definition, self.sentence_translation) if p]
+            back_parts = [
+                p
+                for p in (
+                    self.expression_reading,
+                    self.part_of_speech,
+                    self.main_definition,
+                    self.sentence_translation,
+                )
+                if p
+            ]
             return {
-                "Front": text_to_anki_html(front),
-                "Back": text_to_anki_html("\n".join(back_parts)),
+                schema.expression_field: text_to_anki_html(front),
+                schema.main_definition_field: text_to_anki_html("\n".join(back_parts)),
             }
+
+        # Lapis schema: sentence_translation maps to MainDefinition (matching
+        # LAPIS_SCHEMA.sentence_translation_field and enrich_note_sentence_translation).
+        lapis_main_def = self.main_definition
+        if self.language == "en" and self.sentence_translation:
+            if not lapis_main_def.strip():
+                lapis_main_def = self.sentence_translation
+            elif self.sentence_translation.strip() not in lapis_main_def:
+                lapis_main_def = f"{lapis_main_def}\n{self.sentence_translation}"
 
         return {
-            "Expression": self.expression,
-            "ExpressionFurigana": "" if self.language == "en" else self.expression_furigana,
-            "ExpressionReading": self.expression_reading,
-            "ExpressionAudio": self.expression_audio,
+            schema.expression_field: self.expression,
+            schema.furigana_field: "" if self.language == "en" else self.expression_furigana,
+            schema.reading_field: self.expression_reading,
+            schema.audio_field: self.expression_audio,
             "SelectionText": text_to_anki_html(self.selection_text),
-            "MainDefinition": text_to_anki_html(self.main_definition),
+            schema.main_definition_field: text_to_anki_html(lapis_main_def),
             "DefinitionPicture": self.definition_picture,
-            "Sentence": text_to_anki_html(self.sentence),
-            "SentenceFurigana": (
-                text_to_anki_html(self.sentence_translation)
-                if self.language == "en" and self.sentence_translation and not self.sentence_furigana
-                else text_to_anki_html(self.sentence_furigana)
+            schema.sentence_field: text_to_anki_html(self.sentence),
+            schema.sentence_furigana_field: (
+                "" if self.language == "en" else text_to_anki_html(self.sentence_furigana)
             ),
-            "SentenceAudio": self.sentence_audio,
-            "Picture": self.picture,
-            "Glossary": text_to_anki_html(self.glossary),
-            "Hint": text_to_anki_html(self.hint),
+            schema.sentence_audio_field: self.sentence_audio,
+            schema.picture_field: self.picture,
+            schema.glossary_field: text_to_anki_html(self.glossary),
+            schema.hint_field: text_to_anki_html(self.hint),
             "IsWordAndSentenceCard": "x" if self.card_type == CardType.WORD_AND_SENTENCE else "",
             "IsClickCard": "x" if self.card_type == CardType.CLICK else "",
-            "IsSentenceCard": "x" if self.card_type == CardType.SENTENCE else "",
+            schema.is_sentence_card_field: "x" if self.card_type == CardType.SENTENCE else "",
             "IsAudioCard": "x" if self.card_type == CardType.AUDIO else "",
-            "PitchPosition": "" if self.language == "en" else self.pitch_position,
-            "PitchCategories": "" if self.language == "en" else self.pitch_categories,
+            schema.pitch_position_field: "" if self.language == "en" else self.pitch_position,
+            schema.pitch_categories_field: "" if self.language == "en" else self.pitch_categories,
             "Frequency": self.frequency,
             "FreqSort": self.freq_sort,
-            "MiscInfo": text_to_anki_html(self.misc_info),
+            schema.misc_info_field: text_to_anki_html(self.misc_info),
         }
 
 

@@ -11,7 +11,12 @@ from typing import Any
 
 import requests
 
-from hiroba.models import LapisNoteDraft
+from hiroba.models import (
+    HIROBA_ENGLISH_SCHEMA,
+    LAPIS_SCHEMA,
+    LapisNoteDraft,
+    resolve_note_schema,
+)
 from hiroba.net import create_http_session
 
 _ORIG_REQUESTS_POST = requests.post
@@ -143,16 +148,16 @@ def classify_duplicate_notes(
                 return str(obj.get("value") or "").strip()
             return str(obj or "").strip()
 
-        if "PartOfSpeech" in fields:
-            ex_pos_raw = _fval("PartOfSpeech")
+        if HIROBA_ENGLISH_SCHEMA.part_of_speech_field in fields:
+            ex_pos_raw = _fval(HIROBA_ENGLISH_SCHEMA.part_of_speech_field)
             ex_pos_tokens = normalize_pos_tokens(ex_pos_raw)
             if cur_pos_tokens and ex_pos_tokens and cur_pos_tokens.isdisjoint(ex_pos_tokens):
                 if ex_pos_raw and ex_pos_raw not in other_pos:
                     other_pos.append(ex_pos_raw)
                 continue
             conflict_ids.append(nid)
-        elif "ExpressionReading" in fields:
-            ex_reading = _fval("ExpressionReading")
+        elif LAPIS_SCHEMA.reading_field in fields:
+            ex_reading = _fval(LAPIS_SCHEMA.reading_field)
             if cur_reading and ex_reading and ex_reading != cur_reading:
                 if ex_reading not in other_readings:
                     other_readings.append(ex_reading)
@@ -369,15 +374,15 @@ class AnkiConnectClient:
         if not expr:
             return []
 
-        first_field = "Expression"
+        schema = resolve_note_schema("", model_name)
+        first_field = schema.expression_field
         if model_name and model_name != "Lapis":
             try:
                 fnames = self.model_field_names(model_name)
                 if fnames:
                     first_field = fnames[0]
             except AnkiConnectError:
-                if "english" in model_name.lower():
-                    first_field = "Word"
+                pass
 
         parts = [f'{first_field}:"{_escape_anki_query(expr)}"']
         if deck_name:
@@ -399,6 +404,7 @@ class AnkiConnectClient:
         Fields are filtered against ``model_field_names(draft.model_name)`` so standard
         Lapis, Hiroba English, and customized variants are all supported cleanly.
         """
+        schema = resolve_note_schema(draft.language, draft.model_name)
         fields = draft.to_anki_fields()
 
         # Filter outgoing fields against the target model BEFORE uploading media so
@@ -412,19 +418,39 @@ class AnkiConnectClient:
             valid_set = set(valid_fields)
             fields = {k: v for k, v in fields.items() if k in valid_set}
 
-        # Upload attached media files and populate audio/picture fields (supports Lapis + Hiroba English).
-        audio_field = "WordAudio" if "WordAudio" in fields else ("ExpressionAudio" if "ExpressionAudio" in fields else "")
+        # Upload attached media files and populate audio/picture fields driven by NoteModelSchema.
+        audio_field = ""
+        for cand_audio in (
+            schema.audio_field,
+            HIROBA_ENGLISH_SCHEMA.audio_field,
+            LAPIS_SCHEMA.audio_field,
+        ):
+            if cand_audio and cand_audio in fields:
+                audio_field = cand_audio
+                break
         if draft.expression_audio_path and audio_field and not fields[audio_field].strip():
             stored = self.store_media_file_from_path(draft.expression_audio_path)
             fields[audio_field] = f"[sound:{stored}]"
 
-        if draft.sentence_audio_path and "SentenceAudio" in fields and not fields["SentenceAudio"].strip():
+        sent_audio_field = schema.sentence_audio_field
+        if (
+            draft.sentence_audio_path
+            and sent_audio_field
+            and sent_audio_field in fields
+            and not fields[sent_audio_field].strip()
+        ):
             stored = self.store_media_file_from_path(draft.sentence_audio_path)
-            fields["SentenceAudio"] = f"[sound:{stored}]"
+            fields[sent_audio_field] = f"[sound:{stored}]"
 
-        if draft.picture_path and "Picture" in fields and not fields["Picture"].strip():
+        picture_field = schema.picture_field
+        if (
+            draft.picture_path
+            and picture_field
+            and picture_field in fields
+            and not fields[picture_field].strip()
+        ):
             stored = self.store_media_file_from_path(draft.picture_path)
-            fields["Picture"] = f'<img src="{stored}">'
+            fields[picture_field] = f'<img src="{stored}">'
 
         note_payload: dict[str, Any] = {
             "deckName": draft.deck_name,
