@@ -42,6 +42,7 @@ class SettingsWindow(
         transient_for: Gtk.Window | None = None,
         on_saved: Callable[[AppConfig], None] | None = None,
         on_audio_sources_changed: Callable[[AppConfig], None] | None = None,
+        on_closed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(transient_for=transient_for, modal=transient_for is not None)
         load_css()
@@ -51,6 +52,7 @@ class SettingsWindow(
         self.config = deepcopy(self._live_config)
         self._on_saved = on_saved
         self._on_audio_sources_changed = on_audio_sources_changed
+        self._on_closed = on_closed
         self._destroyed = False
         self._tasks = AsyncTaskRunner(
             is_alive=lambda: not self._destroyed,
@@ -109,6 +111,10 @@ class SettingsWindow(
     def _on_destroy(self, *_args: Any) -> None:
         self._destroyed = True
         self._tasks.invalidate_all()
+        cb = self._on_closed
+        self._on_closed = None
+        if cb is not None:
+            cb()
 
     def destroy(self) -> None:
         self._on_destroy()

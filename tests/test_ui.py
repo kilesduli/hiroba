@@ -1221,6 +1221,312 @@ class TestHirobaUI(unittest.TestCase):
         self.assertIn("ExpressionAudio", patched)
         self.assertTrue(patched["ExpressionAudio"].startswith("[sound:中国人_"))
 
+    def test_regression_test_llm_connection_no_name_error(self) -> None:
+        """SettingsWindow._test_llm_connection must use deepcopy without NameError."""
+        sw = SettingsWindow(services=self.services, transient_for=self.window)
+        try:
+            sw._test_llm_connection()
+            self.assertIn("Connected", sw.llm_test_row.get_subtitle() or "")
+            self.assertTrue(sw.llm_test_btn.get_sensitive())
+        finally:
+            sw.destroy()
+            _flush_gtk_events()
+
+    def test_regression_apply_compound_fill_summary_only_component(self) -> None:
+        """_apply_compound_fill must construct TermEntry cleanly for summary-only components."""
+        res = LookupResult(
+            query="中国人",
+            exact_entries=[],
+            components=[
+                CompoundComponent(
+                    text="中国",
+                    reading="ちゅうごく",
+                    furigana="中国[ちゅうごく]",
+                    summary="China",
+                    entries=[],
+                ),
+                CompoundComponent(
+                    text="人",
+                    reading="じん",
+                    furigana="人[じん]",
+                    summary="person",
+                    entries=[],
+                ),
+            ],
+            suggested_reading="ちゅうごくじん",
+            suggested_furigana="中国人[ちゅうごくじん]",
+            is_compound_fallback=True,
+        )
+        self.window.clear_fields()
+        self.window.expression_entry.set_text("中国人")
+        self.window._apply_compound_fill(res, include_reading=True, auto_fetch_audio=False)
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
+        self.assertIn("China", _get_text(self.window.glossary_view))
+        self.assertIn("person", _get_text(self.window.glossary_view))
+
+    def test_regression_apply_to_config_out_of_range_card_type_and_bridge_token(self) -> None:
+        """apply_to_config falls back to CardType.VOCAB on invalid selection and persists bridge_token."""
+        sw = SettingsWindow(services=self.services, transient_for=self.window)
+        try:
+            sw.default_card_type_row.set_selected(Gtk.INVALID_LIST_POSITION)
+            sw.bridge_token_row.set_text("  secret-bridge-token  ")
+            cfg = sw.apply_to_config()
+            self.assertEqual(cfg.default_card_type, CardType.VOCAB.value)
+            self.assertEqual(cfg.bridge_token, "secret-bridge-token")
+            self.assertEqual(self.config.bridge_token, "secret-bridge-token")
+        finally:
+            sw.destroy()
+            _flush_gtk_events()
+
+    def test_regression_dictionary_page_overlapping_ops_destroy_guard_and_toggle_subtitles(self) -> None:
+        """Overlapping dict_op restores all buttons, guards progress after destroy, and updates subtitles."""
+        deferred: list[tuple[Any, Any, Any]] = []
+        captured_progress: list[Any] = []
+        priorities_calls: list[list[int]] = []
+
+        class ProgressMockDB(MockDictDB):
+            def import_zip(self, zip_path: Path | str, progress_cb=None) -> DictionaryInfo:
+                captured_progress.append(progress_cb)
+                if progress_cb is not None:
+                    progress_cb(0.5, "halfway")
+                return DictionaryInfo(
+                    id=10, title="Imported ZIP", revision="1", format_version=3, term_count=42
+                )
+
+            def add_mdx(self, mdx_path: Path | str, progress_cb=None) -> DictionaryInfo:
+                captured_progress.append(progress_cb)
+                return DictionaryInfo(
+                    id=11,
+                    title="Mounted MDX",
+                    revision="1",
+                    format_version=3,
+                    term_count=99,
+                    source_type="mdx",
+                    source_path=str(mdx_path),
+                )
+
+            def set_priorities(self, ordered_ids: list[int]) -> None:
+                priorities_calls.append(list(ordered_ids))
+                for idx, did in enumerate(ordered_ids):
+                    self.set_priority(did, idx)
+
+        def _deferred_run(work, ok=None, err=None):
+            res = work()
+            deferred.append((res, ok, err))
+
+        db = ProgressMockDB()
+        services = UIServices(
+            config=AppConfig(),
+            db=db,
+            audio_detect_fn=lambda _c: {},
+            run_async=_deferred_run,
+        )
+        sw = SettingsWindow(services=services)
+        deferred.clear()  # discard initial audio probe task
+        try:
+            # 1) _toggle_dict updates BOTH manage and sort overview subtitles
+            sw._toggle_dict(1, False)
+            self.assertIn("已启用 1 / 共 2 本", sw.dict_manage_nav_row.get_subtitle() or "")
+            self.assertNotIn("JMdict", sw.dict_sort_nav_row.get_subtitle() or "")
+            self.assertIn("Kanjium Pitch", sw.dict_sort_nav_row.get_subtitle() or "")
+
+            # 2) Reordering uses batch set_priorities when available
+            sw._move_dict(db.list_dictionaries(), 1, -1)
+            self.assertEqual(len(priorities_calls), 1)
+            self.assertEqual(priorities_calls[0], [2, 1])
+
+            # 3) Starting import_zip disables ALL 3 import/scan buttons
+            sw.import_dictionary_async(self.tmp_path / "a.zip")
+            self.assertFalse(sw.import_dict_btn.get_sensitive())
+            self.assertFalse(sw.add_mdx_btn.get_sensitive())
+            self.assertFalse(sw.scan_mdx_folder_btn.get_sensitive())
+
+            # 4) Overlapping add_mdx supersedes op1; flushing op1 (discard) keeps buttons disabled until op2 finishes
+            sw.add_mdx_async(self.tmp_path / "b.mdx")
+            res1, ok1, _err1 = deferred.pop(0)
+            ok1(res1)
+            self.assertFalse(sw.import_dict_btn.get_sensitive())
+            res2, ok2, _err2 = deferred.pop(0)
+            ok2(res2)
+            self.assertTrue(sw.import_dict_btn.get_sensitive())
+            self.assertTrue(sw.add_mdx_btn.get_sensitive())
+            self.assertTrue(sw.scan_mdx_folder_btn.get_sensitive())
+            self.assertFalse(sw.import_progress_row.get_visible())
+
+            # 5) Invalidating a lone in-flight dict_op restores all buttons via on_discard
+            sw.import_dictionary_async(self.tmp_path / "c.zip")
+            self.assertFalse(sw.import_dict_btn.get_sensitive())
+            sw._tasks.invalidate("dict_op")
+            res3, ok3, _err3 = deferred.pop(0)
+            ok3(res3)
+            self.assertTrue(sw.import_dict_btn.get_sensitive())
+            self.assertTrue(sw.add_mdx_btn.get_sensitive())
+            self.assertTrue(sw.scan_mdx_folder_btn.get_sensitive())
+            self.assertFalse(sw.import_progress_row.get_visible())
+        finally:
+            sw.destroy()
+
+        # 6) Progress callback invoked after destroy must be safely ignored
+        self.assertTrue(sw._destroyed)
+        for cb in captured_progress:
+            if cb is not None:
+                cb(0.9, "after destroy")
+        _flush_gtk_events()
+
+    def test_regression_log_and_settings_window_destroy_cleanup(self) -> None:
+        """Programmatic destroy() cleans up LogWindow listeners/timers and SettingsWindow backfill tasks."""
+        from unittest.mock import patch
+
+        from hiroba.logging_utils import get_log_buffer
+
+        buf = get_log_buffer()
+        before_listeners = len(buf._listeners)
+        log_win = self.window.open_logs()
+        self.assertIs(self.window._log_window, log_win)
+        self.assertEqual(len(buf._listeners), before_listeners + 1)
+        log_win._on_new_log_line("sample log line")
+        self.assertIsNotNone(log_win._flush_source_id)
+
+        log_win.destroy()
+        _flush_gtk_events()
+        self.assertTrue(log_win._closed)
+        self.assertIsNone(log_win._flush_source_id)
+        self.assertEqual(len(buf._listeners), before_listeners)
+        self.assertIsNone(self.window._log_window)
+
+        # SettingsWindow programmatic destroy cancels backfill via TaskHandle.cancel_event
+        captured_cancel: list[Any] = []
+        saved_calls: list[AppConfig] = []
+
+        def _fake_backfill(**kwargs: Any) -> dict[str, int]:
+            captured_cancel.append(kwargs.get("cancel_event"))
+            return {"total": 0, "updated": 0}
+
+        deferred_tasks: list[tuple[Any, Any, Any]] = []
+
+        def _defer_backfill(work, ok=None, err=None):
+            deferred_tasks.append((work, ok, err))
+
+        services = UIServices(
+            config=AppConfig(),
+            anki=self.anki,
+            llm=self.llm,
+            audio=self.audio,
+            audio_detect_fn=lambda _c: {},
+            run_async=_defer_backfill,
+        )
+        sw = SettingsWindow(services=services, on_saved=saved_calls.append)
+        deferred_tasks.clear()  # discard initial audio probe task
+        try:
+            # Toggling audio source does NOT trigger on_saved / toast spam
+            sw._toggle_audio_source("jpod101", False)
+            self.assertEqual(saved_calls, [])
+
+            with patch("hiroba.ui.services.backfill_hiroba_pitch_and_audio", side_effect=_fake_backfill):
+                sw._run_backfill_pitch()
+                self.assertEqual(len(deferred_tasks), 1)
+                work_fn, _ok, _err = deferred_tasks[0]
+                work_fn()
+            self.assertEqual(len(captured_cancel), 1)
+            cancel_ev = captured_cancel[0]
+            self.assertIsNotNone(cancel_ev)
+            self.assertFalse(cancel_ev.is_set())
+        finally:
+            sw.destroy()
+            _flush_gtk_events()
+
+        self.assertTrue(sw._destroyed)
+        self.assertTrue(captured_cancel[0].is_set())
+
+    def test_regression_clear_word_fields_clears_sense_pick_buttons_and_sentence_heuristic(self) -> None:
+        """_clear_word_fields clears _sense_pick_buttons; _is_sentence_text handles long single English words."""
+        self.window._sense_pick_buttons.append((Gtk.Button(label="sense"), "[noun] test"))
+        self.assertEqual(len(self.window._sense_pick_buttons), 1)
+        self.window._clear_word_fields()
+        self.assertEqual(self.window._sense_pick_buttons, [])
+
+        # Without lookup_engine, single long English word must NOT be misclassified as a sentence
+        orig_engine = self.window.services.lookup_engine
+        self.window.services.lookup_engine = None
+        try:
+            self.assertFalse(self.window._is_sentence_text("extraordinary"))
+            self.assertFalse(self.window._is_sentence_text("internationalization"))
+            self.assertTrue(self.window._is_sentence_text("She read an extraordinary book yesterday."))
+            self.assertTrue(self.window._is_sentence_text("今日はとても良い天気ですね。"))
+        finally:
+            self.window.services.lookup_engine = orig_engine
+
+    def test_regression_app_bridge_lookup_sentence_client_close_and_sentence_quick_add(self) -> None:
+        """HirobaApplication forwards sentence to lookup, closes replaced clients, and enriches quick-add sentences."""
+        import threading
+
+        seen_lookups: list[tuple[str, str]] = []
+
+        class SentenceLookupEngine:
+            def lookup(self, text: str, max_results: int = 20, *, sentence: str = "") -> LookupResult:
+                seen_lookups.append((text, sentence))
+                return LookupResult(query=text)
+
+        closed: list[str] = []
+        stopped_playback = False
+
+        class ClosableClient:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def close(self) -> None:
+                closed.append(self.tag)
+
+            def stop_playback(self) -> None:
+                nonlocal stopped_playback
+                stopped_playback = True
+
+        tr_done = threading.Event()
+        updated_fields: list[dict[str, str]] = []
+        self.anki.update_note_fields = lambda _nid, fields, model_name=None: (  # type: ignore[attr-defined]
+            updated_fields.append(dict(fields)),
+            tr_done.set(),
+        )
+        self.llm.translate_sentence = lambda s, **_kw: f"译：{s}"  # type: ignore[attr-defined]
+        self.config.llm_api_key = "sk-test"
+        self.config.llm_auto_translate_sentence_after_add = True
+
+        services = UIServices(
+            config=self.config,
+            lookup_engine=SentenceLookupEngine(),
+            anki=self.anki,
+            llm=self.llm,
+            audio=ClosableClient("audio0"),
+            run_async=_sync_run_async,
+        )
+        app = HirobaApplication(config=self.config, services=services)
+
+        # 1) _bridge_lookup forwards sentence kwarg
+        app._bridge_lookup("pretend", sentence="Annie loved pretend thing.")
+        self.assertEqual(seen_lookups, [("pretend", "Annie loved pretend thing.")])
+
+        # 2) _bridge_on_quick_add triggers whole-sentence translation parity
+        res = app._bridge_on_quick_add(
+            CapturePayload(
+                expression="今日は良い天気ですね。",
+                sentence="今日は良い天気ですね。",
+                is_sentence=True,
+                card_type="sentence",
+            )
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(tr_done.wait(timeout=3.0))
+        self.assertEqual(updated_fields, [{"MainDefinition": "译：今日は良い天気ですね。"}])
+
+        # 3) _on_shutdown stops audio playback and closes clients
+        services.anki = ClosableClient("anki0")
+        services.llm = ClosableClient("llm0")
+        app._on_shutdown(app)
+        self.assertTrue(stopped_playback)
+        self.assertIn("audio0", closed)
+        self.assertIn("anki0", closed)
+        self.assertIn("llm0", closed)
+
     @staticmethod
     def _run_sync(fn, ok=None, err=None):
         try:

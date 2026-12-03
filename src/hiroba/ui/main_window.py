@@ -578,13 +578,15 @@ class MainWindow(
         if existing is not None and existing.get_visible():
             existing.present()
             return existing
-        win = LogWindow(transient_for=self)
+
+        win: Any = None
 
         def _clear_log_ref(*_args: Any) -> bool:
             if getattr(self, "_log_window", None) is win:
                 self._log_window = None
             return False
 
+        win = LogWindow(transient_for=self, on_closed=_clear_log_ref)
         win.connect("close-request", _clear_log_ref)
         win.connect("destroy", _clear_log_ref)
         self._log_window = win
@@ -598,18 +600,21 @@ class MainWindow(
         if existing is not None and existing.get_visible():
             existing.present()
             return existing
-        win = SettingsWindow(
-            services=self.services,
-            transient_for=self,
-            on_saved=self._on_settings_saved,
-            on_audio_sources_changed=self._on_audio_sources_changed,
-        )
+
+        win: Any = None
 
         def _clear_ref(*_args: Any) -> bool:
             if getattr(self, "_settings_window", None) is win:
                 self._settings_window = None
             return False
 
+        win = SettingsWindow(
+            services=self.services,
+            transient_for=self,
+            on_saved=self._on_settings_saved,
+            on_audio_sources_changed=self._on_audio_sources_changed,
+            on_closed=_clear_ref,
+        )
         win.connect("close-request", _clear_ref)
         win.connect("destroy", _clear_ref)
         self._settings_window = win
