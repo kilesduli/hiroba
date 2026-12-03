@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import html
 import io
 import json
@@ -20,10 +22,34 @@ from PIL import Image
 
 from hiroba.config import AppConfig
 from hiroba.models import LLMAnalysisResult
-from hiroba.net import create_http_session, is_local_url as _is_local_url
+from hiroba.net import PooledHttpClient, is_local_url as _is_local_url
 
 logger = logging.getLogger(__name__)
-_ORIG_REQUESTS_POST = requests.post
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (seconds or HTTP-date) into positive seconds."""
+    if not headers or not hasattr(headers, "get"):
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        return secs if secs > 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return delta if delta > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _sanitize_for_log(obj: Any) -> Any:
@@ -43,9 +69,16 @@ def _sanitize_for_log(obj: Any) -> Any:
 class LLMError(Exception):
     """Raised when an LLM API call fails or returns an unusable response."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -166,12 +199,20 @@ class LLMClient:
 
     def __init__(self, config: AppConfig) -> None:
         self.config = config
-        self._session = create_http_session(pool_maxsize=4)
+        self._http = PooledHttpClient(pool_maxsize=4)
 
     def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
-        if requests.post is not _ORIG_REQUESTS_POST:
-            return requests.post(url, **kwargs)
-        return self._session.post(url, **kwargs)
+        return self._http.post(url, **kwargs)
+
+    def close(self) -> None:
+        """Close the underlying HTTP session pool (idempotent)."""
+        self._http.close()
+
+    def __enter__(self) -> "LLMClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _retry_call(
         self,
@@ -200,15 +241,15 @@ class LLMClient:
                 else:
                     delay = base_delay if sleeper is not None else base_delay * random.uniform(0.85, 1.15)
                 logger.warning(
-                    "[%s] %r 第 %d 次请求失败 (%s)，%.0fs 后重试 (最多 32s)",
+                    "[%s] %r 第 %d 次请求失败 (%s)，%.1fs 后重试 (最多 60s)",
                     tag,
                     subject,
                     attempt + 1,
                     exc,
-                    base_delay,
+                    delay,
                 )
                 if sleeper is not None:
-                    sleeper(base_delay)
+                    sleeper(delay)
                 elif cancel_event is not None:
                     if cancel_event.wait(timeout=delay):
                         raise LLMError("LLM request cancelled.") from exc
@@ -308,9 +349,15 @@ class LLMClient:
                 elapsed_ms,
                 detail,
             )
+            retry_after = (
+                _parse_retry_after(getattr(response, "headers", None))
+                if response.status_code in (429, 503)
+                else None
+            )
             raise LLMError(
                 f"LLM API error (HTTP {response.status_code}): {detail}",
                 status_code=response.status_code,
+                retry_after=retry_after,
             )
 
         try:

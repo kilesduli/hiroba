@@ -11,15 +11,14 @@ from typing import Any
 
 import requests
 
+from hiroba.dictionaries.parsers import normalize_english_pos
 from hiroba.models import (
     HIROBA_ENGLISH_SCHEMA,
     LAPIS_SCHEMA,
     LapisNoteDraft,
     resolve_note_schema,
 )
-from hiroba.net import create_http_session
-
-_ORIG_REQUESTS_POST = requests.post
+from hiroba.net import PooledHttpClient
 
 
 class AnkiConnectError(Exception):
@@ -31,66 +30,42 @@ def _escape_anki_query(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-_POS_ALIASES: dict[str, str] = {
-    "n": "noun",
-    "n.": "noun",
-    "noun": "noun",
-    "v": "verb",
-    "v.": "verb",
-    "vt": "verb",
-    "vt.": "verb",
-    "vi": "verb",
-    "vi.": "verb",
-    "verb": "verb",
-    "adj": "adjective",
-    "adj.": "adjective",
-    "adjective": "adjective",
-    "adv": "adverb",
-    "adv.": "adverb",
-    "adverb": "adverb",
-    "prep": "preposition",
-    "prep.": "preposition",
-    "preposition": "preposition",
-    "conj": "conjunction",
-    "conj.": "conjunction",
-    "conjunction": "conjunction",
-    "pron": "pronoun",
-    "pron.": "pronoun",
-    "pronoun": "pronoun",
-    "interj": "interjection",
-    "interj.": "interjection",
-    "interjection": "interjection",
-    "det": "determiner",
-    "det.": "determiner",
-    "determiner": "determiner",
+_MULTIWORD_POS_PHRASES: tuple[str, ...] = (
+    "phrasal verb",
+    "auxiliary verb",
+    "modal verb",
+)
+_EXTRA_POS_ABBREV: dict[str, str] = {
     "art": "article",
-    "art.": "article",
-    "article": "article",
-    "aux": "auxiliary",
-    "aux.": "auxiliary",
-    "auxiliary": "auxiliary",
+    "aux": "auxiliary verb",
     "phr": "phrase",
-    "phrase": "phrase",
-    "phrasal": "phrasal verb",
-    "idiom": "idiom",
 }
 
 
 def normalize_pos_tokens(raw_pos: str) -> set[str]:
     """Normalize a PartOfSpeech field string (e.g. ``'adj. · verb'``) into canonical POS tokens."""
-    text = (raw_pos or "").strip().lower()
+    text = re.sub(r"\s+", " ", (raw_pos or "").strip().lower())
     if not text:
         return set()
     tokens: set[str] = set()
-    if "phrasal verb" in text:
-        tokens.add("phrasal verb")
-        text = text.replace("phrasal verb", " ")
+    # Extract multi-word POS labels BEFORE splitting on whitespace so e.g.
+    # "auxiliary verb" does not decompose into "verb" and collide with verb cards.
+    for phrase in _MULTIWORD_POS_PHRASES:
+        pat = re.compile(rf"\b{re.escape(phrase)}\b")
+        if pat.search(text):
+            tokens.add(normalize_english_pos(phrase) or phrase)
+            text = pat.sub(" ", text)
+
     for part in re.split(r"[·•/,;|&()\s]+", text):
         cleaned = part.strip()
         if not cleaned:
             continue
-        canonical = _POS_ALIASES.get(cleaned) or _POS_ALIASES.get(cleaned.rstrip("."))
-        tokens.add(canonical if canonical else cleaned.rstrip("."))
+        canonical = normalize_english_pos(cleaned)
+        if not canonical:
+            stripped = cleaned.rstrip(".")
+            canonical = _EXTRA_POS_ABBREV.get(stripped, stripped)
+        if canonical:
+            tokens.add(canonical)
     return tokens
 
 
@@ -211,12 +186,20 @@ class AnkiConnectClient:
         self.timeout = timeout
         self._cache_lock = threading.Lock()
         self._field_cache: dict[str, list[str]] = {}
-        self._session = create_http_session(pool_maxsize=4)
+        self._http = PooledHttpClient(pool_maxsize=4)
 
     def _http_post(self, url: str, **kwargs: Any) -> requests.Response:
-        if requests.post is not _ORIG_REQUESTS_POST:
-            return requests.post(url, **kwargs)
-        return self._session.post(url, **kwargs)
+        return self._http.post(url, **kwargs)
+
+    def close(self) -> None:
+        """Close the underlying HTTP session pool (idempotent)."""
+        self._http.close()
+
+    def __enter__(self) -> "AnkiConnectClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def invoke(
         self,
@@ -360,7 +343,8 @@ class AnkiConnectClient:
             return False
         params = build_hiroba_english_create_model_params(model_name=model_name)
         self.invoke("createModel", **params)
-        self._field_cache.pop(model_name, None)
+        with self._cache_lock:
+            self._field_cache.pop(model_name, None)
         return True
 
     def find_duplicates(
