@@ -1,4 +1,4 @@
-"""Dictionary-independent English POS tagger (spaCy -> NLTK Averaged Perceptron -> builtin rules).
+"""Dictionary-independent English POS tagger, lemmatizer, and POS-section ranking/formatting.
 
 Mirrors ``hiroba.yomitan.tokenizer`` (MeCab/Sudachi) for English: runs completely
 independently of any imported Yomitan/MDX dictionaries so contextual POS ranking
@@ -8,12 +8,17 @@ works with zero dictionary lookups.
 from __future__ import annotations
 
 import logging
-import re
 import threading
 from collections import OrderedDict
 from typing import Any, Callable
 
-from hiroba.models import SentenceToken, strip_bold_tags
+from hiroba.dictionaries.parsers import POSSection, parse_term_entries
+from hiroba.language import (
+    lemmatize_english_candidates,
+    normalize_english_pos,
+    tokenize_english_sentence,
+)
+from hiroba.models import SentenceToken, TermEntry, strip_bold_tags
 
 logger = logging.getLogger(__name__)
 
@@ -226,8 +231,6 @@ def _find_target_token_index(
     for i, t in enumerate(tokens):
         if not t.is_punctuation and t.base_form.lower() == target_low:
             return i
-
-    from hiroba.language import lemmatize_english_candidates
 
     target_lemmas = set(lemmatize_english_candidates(target_low))
     for i, t in enumerate(tokens):
@@ -574,6 +577,35 @@ class EnglishPOSTagger:
             "安装推荐：pip install nltk && hiroba-setup"
         )
 
+    def _run_spacy_doc(self, words: list[str]) -> Any | None:
+        """Run spaCy pipeline on pre-tokenized ``words`` preserving 1:1 token alignment.
+
+        Constructs ``Doc(nlp.vocab, words=words)`` so contractions (``don't``) and
+        hyphenated compounds (``well-known``) are never re-split and cannot shift
+        ``doc[idx]``.
+        """
+        if not words or self._spacy_nlp is None:
+            return None
+        if hasattr(self._spacy_nlp, "vocab") and hasattr(self._spacy_nlp, "pipeline"):
+            try:
+                from spacy.tokens import Doc  # type: ignore[import-not-found]
+
+                doc = Doc(self._spacy_nlp.vocab, words=words)
+                for _name, proc in self._spacy_nlp.pipeline:
+                    doc = proc(doc)
+                if len(doc) == len(words):
+                    return doc
+            except Exception as exc:
+                logger.debug("[英文NLP:spacy] Doc 管线异常，尝试回退: %s", exc)
+        # Fallback for duck-typed mock spaCy callables in tests (require exact 1:1 alignment)
+        try:
+            doc = self._spacy_nlp(" ".join(words))
+            if len(doc) == len(words):
+                return doc
+        except Exception as exc:
+            logger.debug("[英文NLP:spacy] 调用异常，回退下一步: %s", exc)
+        return None
+
     def tag_tokens(self, tokens: list[SentenceToken]) -> list[str]:
         """Return canonical English POS per token using spaCy or NLTK (empty list on builtin)."""
         if not tokens:
@@ -582,22 +614,12 @@ class EnglishPOSTagger:
         surfaces = [t.surface for t in tokens]
 
         if self._backend == "spacy" and self._spacy_nlp is not None:
-            try:
-                from spacy.tokens import Doc  # type: ignore[import-not-found]
-
-                doc = Doc(self._spacy_nlp.vocab, words=surfaces)
-                for _name, proc in self._spacy_nlp.pipeline:
-                    doc = proc(doc)
-                return [map_tag_to_canonical_pos(tok.tag_ or tok.pos_) for tok in doc]
-            except Exception:
-                try:
-                    # Fallback for duck-typed mock spaCy callables in tests
-                    doc = self._spacy_nlp(" ".join(surfaces))
-                    out = [map_tag_to_canonical_pos(getattr(tok, "tag_", "") or getattr(tok, "pos_", "")) for tok in doc]
-                    if len(out) == len(surfaces):
-                        return out
-                except Exception as exc:
-                    logger.debug("[英文词性:spacy] 标注异常，回退内置规则: %s", exc)
+            doc = self._run_spacy_doc(surfaces)
+            if doc is not None:
+                return [
+                    map_tag_to_canonical_pos(getattr(tok, "tag_", "") or getattr(tok, "pos_", ""))
+                    for tok in doc
+                ]
 
         if self._backend == "nltk" and self._nltk_tagger_fn is not None:
             try:
@@ -687,8 +709,6 @@ class EnglishPOSTagger:
         use_external: bool = True,
     ) -> list[str]:
         """Return ordered high-confidence dictionary lookup candidates via spaCy / NLTK WordNet."""
-        from hiroba.language import lemmatize_english_candidates, tokenize_english_sentence
-
         raw = (word or "").strip()
         if not raw:
             return []
@@ -716,13 +736,13 @@ class EnglishPOSTagger:
             sent_tokens = list(tokens) if tokens is not None else tokenize_english_sentence(sent_clean)
             target_idx = _find_target_token_index(sent_tokens, raw, sent_clean)
 
-        # 1) spaCy contextual or standalone lemmatization
+        # 1) spaCy contextual or standalone lemmatization (pre-tokenized 1:1 Doc alignment)
         if self._backend == "spacy" and self._spacy_nlp is not None:
             try:
                 doc_words = [t.surface for t in sent_tokens] if (sent_tokens and target_idx is not None) else [raw]
                 idx = target_idx if (sent_tokens and target_idx is not None) else 0
-                doc = self._spacy_nlp(" ".join(doc_words))
-                if idx < len(doc):
+                doc = self._run_spacy_doc(doc_words)
+                if doc is not None and idx < len(doc):
                     sp_tok = doc[idx]
                     sp_lemma = (getattr(sp_tok, "lemma_", "") or "").strip().lower()
                     sp_pos = map_tag_to_canonical_pos(
@@ -749,15 +769,18 @@ class EnglishPOSTagger:
         wnl = self._wordnet_lemmatizer
         if wnl is not None:
             try:
+                is_possessive = len(low) > 2 and (low.endswith("'s") or low.endswith("’s"))
+                wn_query = low[:-2] if is_possessive else low
+
                 ctx_wn_pos = ""
                 if sent_tokens and target_idx is not None and self._nltk_tagger_fn is not None:
                     tagged_poses = self.tag_tokens(sent_tokens)
                     if target_idx < len(tagged_poses):
                         ctx_wn_pos = self._CANONICAL_TO_WORDNET_POS.get(tagged_poses[target_idx], "")
 
-                if ctx_wn_pos:
-                    lemma = str(wnl.lemmatize(low, ctx_wn_pos) or "").strip().lower()
-                    if lemma and lemma != low:
+                if ctx_wn_pos and not is_possessive:
+                    lemma = str(wnl.lemmatize(wn_query, ctx_wn_pos) or "").strip().lower()
+                    if lemma and lemma != wn_query:
                         if ctx_wn_pos == "v":
                             _add(lemma)
                             _add(raw)
@@ -768,21 +791,160 @@ class EnglishPOSTagger:
                             _add(lemma)
                         return cands
 
-                # Standalone word (or unchanged under contextual POS): probe WordNet POSes in order
+                # Standalone word, possessive, or unchanged under contextual POS
                 _add(raw)
                 _add(low)
+                found_lemma = False
+                if is_possessive and wn_query:
+                    _add(wn_query)
+                    found_lemma = True
                 for wn_pos in ("v", "n", "a", "r"):
-                    if wn_pos == ctx_wn_pos:
+                    if wn_pos == ctx_wn_pos and not is_possessive:
                         continue
-                    lemma = str(wnl.lemmatize(low, wn_pos) or "").strip().lower()
-                    if lemma and lemma != low:
+                    lemma = str(wnl.lemmatize(wn_query, wn_pos) or "").strip().lower()
+                    if lemma and lemma != wn_query:
                         _add(lemma)
+                        found_lemma = True
+                if found_lemma:
+                    return cands
+                # WordNet returned unchanged for every POS: fall back to builtin candidates
+                for cand in lemmatize_english_candidates(raw):
+                    _add(cand)
                 return cands
             except Exception as exc:
                 logger.debug("[英文词元:wordnet] 还原异常，回退内置规则: %s", exc)
 
         # 3) Zero-dependency builtin fallback
         return lemmatize_english_candidates(raw)
+
+
+# ---------------------------------------------------------------------------
+# POS-section extraction, contextual ranking & formatting helpers
+# ---------------------------------------------------------------------------
+
+
+def extract_english_pos_sections(entries: list[TermEntry]) -> list[POSSection]:
+    """Extract ALL parts of speech and their per-POS definitions via the pluggable parser registry."""
+    sections, _audio_refs, _phonetic = parse_term_entries(entries)
+    return sections
+
+
+def infer_english_pos_in_sentence(
+    word: str,
+    sentence: str,
+    candidate_poses: list[str],
+    *,
+    use_external_tagger: bool = True,
+    tagger: EnglishPOSTagger | None = None,
+) -> str | None:
+    """Infer the most likely POS of ``word`` in ``sentence`` among ``candidate_poses``.
+
+    Completely dictionary-independent: delegates to ``EnglishPOSTagger``
+    (spaCy -> NLTK Averaged Perceptron -> builtin morphological & syntactic rules).
+    """
+    cands = [normalize_english_pos(p) for p in candidate_poses]
+    cands = [p for i, p in enumerate(cands) if p and p not in cands[:i]]
+    if len(cands) <= 1 or not (sentence or "").strip():
+        return cands[0] if cands else None
+
+    tokens = tokenize_english_sentence(sentence)
+    active_tagger = tagger if tagger is not None else get_english_pos_tagger()
+    pos, _backend = active_tagger.infer_pos(
+        word,
+        sentence,
+        cands,
+        tokens=tokens,
+        use_external=use_external_tagger,
+    )
+    return pos
+
+
+def rank_english_pos_sections(
+    sections: list[POSSection],
+    *,
+    word: str = "",
+    sentence: str = "",
+    use_external_tagger: bool = True,
+    tagger: EnglishPOSTagger | None = None,
+) -> list[POSSection]:
+    """Reorder English POS sections so the contextual POS matching ``sentence`` appears first."""
+    if len(sections) <= 1 or not (sentence or "").strip():
+        return list(sections)
+    best = infer_english_pos_in_sentence(
+        word,
+        sentence,
+        [s.pos for s in sections],
+        use_external_tagger=use_external_tagger,
+        tagger=tagger,
+    )
+    if not best:
+        return list(sections)
+    return [s for s in sections if s.pos == best] + [s for s in sections if s.pos != best]
+
+
+def format_english_pos_display(sections: list[POSSection]) -> str:
+    """Format all extracted English parts of speech cleanly (e.g. 'adjective · verb')."""
+    return " · ".join(sec.pos for sec in sections if sec.pos)
+
+
+def format_english_sections_summary(
+    sections: list[POSSection],
+    *,
+    max_defs_per_pos: int = 2,
+    always_show_pos_prefix: bool = False,
+) -> str:
+    """Format English POS definitions with POS labels (best-matching POS first)."""
+    lines: list[str] = []
+    show_pos_prefix = always_show_pos_prefix or len(sections) > 1
+    for sec in sections:
+        if not sec.definitions:
+            continue
+        chosen_defs = sec.definitions[:max_defs_per_pos]
+        if show_pos_prefix:
+            lines.append(f"[{sec.pos}] {chosen_defs[0]}")
+            for extra in chosen_defs[1:]:
+                lines.append(f"  · {extra}")
+        else:
+            lines.extend(chosen_defs)
+    return "\n".join(lines)
+
+
+def extract_english_pos_from_entries(
+    entries: list[TermEntry],
+    *,
+    word: str = "",
+    sentence: str = "",
+    use_external_tagger: bool = True,
+    tagger: EnglishPOSTagger | None = None,
+    prefer_matched_only: bool = True,
+) -> str:
+    """Extract English POS from entries.
+
+    - With ``sentence`` context and a confident contextual match (when ``prefer_matched_only=True``):
+      returns ONLY the matched POS (e.g. ``'adjective'``) for clean Anki card fields.
+    - Without ``sentence`` (single-word lookup) or when no single POS matches:
+      returns all extracted POS joined by ``' · '`` (e.g. ``'verb · adjective'``).
+    """
+    sections = extract_english_pos_sections(entries)
+    if not sections:
+        return ""
+    target_word = word or (entries[0].expression if entries else "")
+    if (sentence or "").strip() and len(sections) > 1:
+        matched = infer_english_pos_in_sentence(
+            target_word,
+            sentence,
+            [s.pos for s in sections],
+            use_external_tagger=use_external_tagger,
+            tagger=tagger,
+        )
+        if matched:
+            if prefer_matched_only:
+                return matched
+            ranked = [s for s in sections if s.pos == matched] + [
+                s for s in sections if s.pos != matched
+            ]
+            return format_english_pos_display(ranked)
+    return format_english_pos_display(sections)
 
 
 def lemmatize_english_with_nlp(
