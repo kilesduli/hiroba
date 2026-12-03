@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from hiroba.dictionaries.parsers import POSSection, parse_term_entries
 from hiroba.language import (
+    is_cvc_silent_e_stem,
     lemmatize_english_candidates,
     normalize_english_pos,
     tokenize_english_sentence,
@@ -436,6 +437,82 @@ def infer_pos_builtin_rules(
     return best_pos
 
 
+def _rank_wordnet_morphy_lemmas(word: str, pos: str, lemmas: list[str]) -> list[str]:
+    """Order WordNet ``_morphy`` lemmas using English orthographic rules.
+
+    NLTK's ``WordNetLemmatizer.lemmatize()`` selects ``min(lemmas, key=len)``,
+    which corrupts silent-e verbs and adjectives whenever a shorter non-e
+    headword also exists in WordNet (e.g. ``sloping``/``sloped``/``slopes`` ->
+    ``['slope', 'slop']`` picks ``'slop'``; ``hoping`` -> ``'hop'``; ``cutest``
+    -> ``'cut'``).
+    """
+    if len(lemmas) <= 1:
+        return lemmas
+
+    lemma_set = set(lemmas)
+    suffix = ""
+    stem = ""
+    if pos == "v":
+        for suf in ("ing", "ed", "es"):
+            if len(word) > len(suf) + 1 and word.endswith(suf):
+                cand_stem = word[: -len(suf)]
+                if cand_stem in lemma_set and (cand_stem + "e") in lemma_set:
+                    suffix = suf
+                    stem = cand_stem
+                    break
+    elif pos in ("a", "s"):
+        for suf in ("est", "er"):
+            if len(word) > len(suf) + 1 and word.endswith(suf):
+                cand_stem = word[: -len(suf)]
+                if cand_stem in lemma_set and (cand_stem + "e") in lemma_set:
+                    suffix = suf
+                    stem = cand_stem
+                    break
+
+    if not stem:
+        return lemmas
+
+    if suffix == "es":
+        # Non-sibilant stems (slop -> slops, hope -> hopes) cannot take -es directly
+        prefer_silent_e = not stem.endswith(("s", "x", "z", "ch", "sh", "o"))
+    elif suffix == "ing" and stem.endswith("ng"):
+        # -nge verbs retain 'e' before -ing (singeing/swingeing); -ng + ing -> sing/swing
+        prefer_silent_e = False
+    elif is_cvc_silent_e_stem(stem):
+        # Single-consonant CVC stem (sloping -> slope, hoping -> hope, cutest -> cute)
+        prefer_silent_e = True
+    else:
+        return lemmas
+
+    first, second = (stem + "e", stem) if prefer_silent_e else (stem, stem + "e")
+    rest = [lem for lem in lemmas if lem not in (first, second)]
+    return [first, second, *rest]
+
+
+def _wordnet_lemmatize_candidates(wnl: Any, word: str, pos: str) -> list[str]:
+    """Return ordered WordNet lemmas (excluding ``word`` itself) for ``(word, pos)``."""
+    morphy_fn = getattr(wnl, "_morphy", None)
+    if callable(morphy_fn):
+        raw_lemmas = morphy_fn(word, pos) or []
+        seen: list[str] = []
+        for item in raw_lemmas:
+            cand = str(item or "").strip().lower()
+            if cand and cand not in seen:
+                seen.append(cand)
+        if not seen:
+            return []
+        others = [cand for cand in seen if cand != word]
+        if not others:
+            return []
+        if word in seen and pos == "v":
+            others = [cand for cand in others if len(cand) < len(word)]
+        return _rank_wordnet_morphy_lemmas(word, pos, others)
+
+    # Compatibility fallback for custom/mock lemmatizers exposing only .lemmatize()
+    lemma = str(wnl.lemmatize(word, pos) or "").strip().lower()
+    return [lemma] if lemma and lemma != word else []
+
+
 class EnglishPOSTagger:
     """Dictionary-free English contextual POS tagger & lemmatizer (spaCy -> NLTK/WordNet -> builtin)."""
 
@@ -779,16 +856,19 @@ class EnglishPOSTagger:
                         ctx_wn_pos = self._CANONICAL_TO_WORDNET_POS.get(tagged_poses[target_idx], "")
 
                 if ctx_wn_pos and not is_possessive:
-                    lemma = str(wnl.lemmatize(wn_query, ctx_wn_pos) or "").strip().lower()
-                    if lemma and lemma != wn_query:
+                    lemmas = _wordnet_lemmatize_candidates(wnl, wn_query, ctx_wn_pos)
+                    if lemmas:
                         if ctx_wn_pos == "v":
-                            _add(lemma)
+                            _add(lemmas[0])
                             _add(raw)
                             _add(low)
+                            for extra in lemmas[1:]:
+                                _add(extra)
                         else:
                             _add(raw)
                             _add(low)
-                            _add(lemma)
+                            for lemma in lemmas:
+                                _add(lemma)
                         return cands
 
                 # Standalone word, possessive, or unchanged under contextual POS
@@ -801,9 +881,10 @@ class EnglishPOSTagger:
                 for wn_pos in ("v", "n", "a", "r"):
                     if wn_pos == ctx_wn_pos and not is_possessive:
                         continue
-                    lemma = str(wnl.lemmatize(wn_query, wn_pos) or "").strip().lower()
-                    if lemma and lemma != wn_query:
-                        _add(lemma)
+                    lemmas = _wordnet_lemmatize_candidates(wnl, wn_query, wn_pos)
+                    if lemmas:
+                        for lemma in lemmas:
+                            _add(lemma)
                         found_lemma = True
                 if found_lemma:
                     return cands

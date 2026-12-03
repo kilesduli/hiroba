@@ -1357,6 +1357,123 @@ class TestEnglishSupport(unittest.TestCase):
         self.assertEqual([s.pos for s in p1.sections], ["noun"])
         self.assertEqual([s.pos for s in p2.sections], ["verb"])
 
+    def test_wordnet_morphy_prefers_silent_e_over_shortest_stem(self) -> None:
+        import json
+        import zipfile
+        from pathlib import Path
+
+        from hiroba.english_pos import EnglishPOSTagger, get_english_pos_tagger
+        from hiroba.yomitan.database import DictionaryDatabase
+        from hiroba.yomitan.lookup import YomitanLookupEngine
+
+        class MorphyWordNet:
+            """Reproduces NLTK WordNetLemmatizer's min-len bug while exposing _morphy."""
+
+            _MORPHY = {
+                ("sloping", "v"): ["slope", "slop"],
+                ("sloped", "v"): ["slope", "slop"],
+                ("slopes", "v"): ["slope", "slop"],
+                ("slopping", "v"): ["slop"],
+                ("hoping", "v"): ["hope", "hop"],
+                ("hoped", "v"): ["hope", "hop"],
+                ("swinging", "v"): ["swinge", "swing"],
+                ("singed", "v"): ["singe", "sing"],
+                ("cutest", "a"): ["cut", "cute"],
+            }
+
+            def _morphy(self, word: str, pos: str = "n") -> list[str]:
+                return list(self._MORPHY.get((word, pos), []))
+
+            def lemmatize(self, word: str, pos: str = "n") -> str:
+                lemmas = self._morphy(word, pos)
+                return min(lemmas, key=len) if lemmas else word
+
+        def fake_tag(words: list[str]) -> list[tuple[str, str]]:
+            mapping = {
+                "A": "DT",
+                "sloping": "NN",  # Mirrors NLTK perceptron tagger on "A sloping hill."
+                "hill": "NN",
+                "The": "DT",
+                "sloped": "VBD",
+                "down": "RB",
+                "She": "PRP",
+                "was": "VBD",
+                "swinging": "VBG",
+                "the": "DT",
+                "cutest": "JJS",
+                "puppy": "NN",
+            }
+            return [(w, mapping.get(w, "NN")) for w in words]
+
+        tagger = EnglishPOSTagger(
+            backend_override="nltk",
+            nltk_tagger_fn=fake_tag,
+            wordnet_lemmatizer=MorphyWordNet(),
+        )
+
+        self.assertEqual(
+            tagger.lemmatize("sloping", sentence="A sloping hill."),
+            ["sloping", "slope", "slop"],
+        )
+        self.assertEqual(
+            tagger.lemmatize("sloped", sentence="The hill sloped down."),
+            ["slope", "sloped", "slop"],
+        )
+        self.assertEqual(tagger.lemmatize("slopes"), ["slopes", "slope", "slop"])
+        self.assertEqual(tagger.lemmatize("slopping"), ["slopping", "slop"])
+        self.assertEqual(tagger.lemmatize("hoping"), ["hoping", "hope", "hop"])
+        self.assertEqual(
+            tagger.lemmatize("swinging", sentence="She was swinging."),
+            ["swing", "swinging", "swinge"],
+        )
+        self.assertEqual(tagger.lemmatize("singed"), ["singed", "singe", "sing"])
+        self.assertEqual(
+            tagger.lemmatize("cutest", sentence="the cutest puppy"),
+            ["cutest", "cute", "cut"],
+        )
+
+        # End-to-end dictionary lookup with both "slop" and "slope" must resolve "sloping" to "slope"
+        with tempfile.TemporaryDirectory() as tmp:
+            en_zip = Path(tmp) / "en_slope.zip"
+            with zipfile.ZipFile(en_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"title": "Oxford Test", "revision": "1", "format": 3}))
+                zf.writestr(
+                    "term_bank_1.json",
+                    json.dumps([
+                        ["slop", "/slɒp/", "n", "", 10, ["waste food"], 1, ""],
+                        ["slope", "/sləʊp/", "v", "", 10, ["to slant up or down"], 2, ""],
+                    ]),
+                )
+            db = DictionaryDatabase(Path(tmp) / "slope.db")
+            try:
+                db.import_zip(en_zip)
+                engine = YomitanLookupEngine(db, use_english_pos_tagger=True)
+                with mock.patch("hiroba.english_pos.get_english_pos_tagger", return_value=tagger):
+                    res = engine.lookup_sentence_prefix("A sloping hill.", 2)
+                    self.assertTrue(res.exact_entries)
+                    self.assertEqual(res.exact_entries[0].expression, "slope")
+            finally:
+                db.close()
+
+        # Verify against real NLTK WordNet when installed in the test environment
+        real_tagger = get_english_pos_tagger()
+        if real_tagger.has_wordnet_lemmatizer and real_tagger.backend_name == "nltk":
+            cands = real_tagger.lemmatize("sloping", sentence="A sloping hill.")
+            self.assertIn("slope", cands)
+            self.assertLess(cands.index("slope"), cands.index("slop"))
+            for inflected, expected in (
+                ("sloped", "slope"),
+                ("slopes", "slope"),
+                ("hoping", "hope"),
+                ("hating", "hate"),
+                ("shining", "shine"),
+                ("swinging", "swing"),
+                ("cutest", "cute"),
+            ):
+                got = real_tagger.lemmatize(inflected)
+                self.assertIn(expected, got, f"{inflected} -> {got}")
+                self.assertEqual(got[1], expected, f"{inflected} -> {got}")
+
 
 if __name__ == "__main__":
     unittest.main()

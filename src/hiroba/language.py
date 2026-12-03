@@ -188,13 +188,18 @@ def is_english_sentence(text: str) -> bool:
     return False
 
 
+def is_cvc_silent_e_stem(stem: str) -> bool:
+    """Return True if ``stem`` ends in a single-consonant CVC pattern suggesting a dropped silent 'e'."""
+    return bool(stem and _CVC_SILENT_E_RE.search(stem))
+
+
 def _add_cvc_stem_candidates(stem: str, add: Callable[[str], None]) -> None:
     """Emit doubled-consonant and CVC silent-e stem candidates in preference order."""
     if not stem:
         return
     if len(stem) >= 2 and stem[-1] == stem[-2]:
         add(stem[:-1])
-    if _CVC_SILENT_E_RE.search(stem):
+    if is_cvc_silent_e_stem(stem):
         add(stem + "e")
         add(stem)
     else:
@@ -206,7 +211,7 @@ def _primary_cvc_stem(stem: str) -> str:
     """Return the single best base-form guess for an inflectional stem."""
     if len(stem) >= 2 and stem[-1] == stem[-2]:
         return stem[:-1]
-    if _CVC_SILENT_E_RE.search(stem):
+    if is_cvc_silent_e_stem(stem):
         return stem + "e"
     return stem
 
