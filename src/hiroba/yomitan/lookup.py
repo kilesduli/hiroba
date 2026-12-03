@@ -184,27 +184,49 @@ def _split_tags(raw: str) -> list[str]:
     return [t for t in raw.split() if t] if raw else []
 
 
+def _row_dedup_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    if "mdx_glossary_html" in row or "mdx_glossary_text" in row:
+        content = str(row.get("mdx_glossary_html") or "") or "\n".join(
+            str(x) for x in row.get("mdx_glossary_text", ())
+        )
+    else:
+        content = str(row.get("glossary_json", ""))
+    return (
+        row["dict_id"],
+        row["expression"],
+        row["reading"],
+        row["sequence"],
+        content,
+    )
+
+
 def _row_to_term_entry(
     row: dict[str, Any],
     matched_text: str,
     reasons: list[str],
 ) -> TermEntry:
-    try:
-        raw_glossary = json.loads(row["glossary_json"])
-    except Exception:
-        raw_glossary = []
-    if not isinstance(raw_glossary, list):
-        raw_glossary = [raw_glossary]
-
-    if (
-        len(raw_glossary) == 1
-        and isinstance(raw_glossary[0], dict)
-        and raw_glossary[0].get("type") == "mdx-html"
-    ):
-        glossary_text = [str(x) for x in raw_glossary[0].get("text", []) if str(x).strip()]
-        glossary_html = str(raw_glossary[0].get("html", ""))
+    if "mdx_glossary_html" in row or "mdx_glossary_text" in row:
+        glossary_text = [
+            str(x) for x in row.get("mdx_glossary_text", []) if str(x).strip()
+        ]
+        glossary_html = str(row.get("mdx_glossary_html", ""))
     else:
-        glossary_text, glossary_html = render_glossary(raw_glossary)
+        try:
+            raw_glossary = json.loads(row["glossary_json"])
+        except Exception:
+            raw_glossary = []
+        if not isinstance(raw_glossary, list):
+            raw_glossary = [raw_glossary]
+
+        if (
+            len(raw_glossary) == 1
+            and isinstance(raw_glossary[0], dict)
+            and raw_glossary[0].get("type") == "mdx-html"
+        ):
+            glossary_text = [str(x) for x in raw_glossary[0].get("text", []) if str(x).strip()]
+            glossary_html = str(raw_glossary[0].get("html", ""))
+        else:
+            glossary_text, glossary_html = render_glossary(raw_glossary)
     return TermEntry(
         expression=str(row["expression"]),
         reading=str(row["reading"]),
@@ -1002,13 +1024,7 @@ class YomitanLookupEngine:
                 row_def_tags = _split_tags(str(row["definition_tags"] or ""))
                 if not is_orig and not rules_match(cand.rules, row_rules, row_def_tags):
                     continue
-                dedup = (
-                    row["dict_id"],
-                    row["expression"],
-                    row["reading"],
-                    row["sequence"],
-                    hash(row["glossary_json"]),
-                )
+                dedup = _row_dedup_key(row)
                 if dedup in seen_row_keys:
                     continue
                 seen_row_keys.add(dedup)
@@ -1031,13 +1047,7 @@ class YomitanLookupEngine:
                     row_def_tags = _split_tags(str(row["definition_tags"] or ""))
                     if not is_orig and not rules_match(cand.rules, row_rules, row_def_tags):
                         continue
-                    dedup = (
-                        row["dict_id"],
-                        row["expression"],
-                        row["reading"],
-                        row["sequence"],
-                        hash(row["glossary_json"]),
-                    )
+                    dedup = _row_dedup_key(row)
                     if dedup in seen_row_keys:
                         continue
                     seen_row_keys.add(dedup)
@@ -1299,13 +1309,7 @@ class YomitanLookupEngine:
             collected: list[tuple[tuple[int, int, int, int], TermEntry]] = []
             seen: set[tuple[Any, ...]] = set()
             for row in rows:
-                dedup = (
-                    row["dict_id"],
-                    row["expression"],
-                    row["reading"],
-                    row["sequence"],
-                    hash(row["glossary_json"]),
-                )
+                dedup = _row_dedup_key(row)
                 if dedup in seen:
                     continue
                 seen.add(dedup)
