@@ -704,6 +704,83 @@ class TestYomitanImportAndLookup(unittest.TestCase):
         self.assertEqual(hover_idiom.query, "お兄さん")
         self.assertEqual(hover_idiom.exact_entries[0].expression, "お兄さん")
 
+    def test_annotate_sentence_furigana_preserves_whitespace_and_avoids_double_tokenize(self) -> None:
+        from hiroba.yomitan.tokenizer import MorphToken
+
+        class CountingTokenizer:
+            backend_name = "mecab"
+            is_available = True
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def tokenize(self, text: str) -> list[MorphToken]:
+                self.calls.append(text)
+                if "学生" in text:
+                    # MeCab omits ASCII and fullwidth spaces from output tokens
+                    return [
+                        MorphToken("私", "私", "わたし", "名詞", "代名詞"),
+                        MorphToken("は", "は", "は", "助詞", "係助詞"),
+                        MorphToken("学生", "学生", "がくせい", "名詞", "一般"),
+                        MorphToken("です", "です", "です", "助動詞", ""),
+                    ]
+                if text == "中国学校":
+                    return [
+                        MorphToken("中国", "中国", "ちゅうごく", "名詞", "固有名詞"),
+                        MorphToken("学校", "学校", "がっこう", "名詞", "一般"),
+                    ]
+                return []
+
+        tok = CountingTokenizer()
+        engine = YomitanLookupEngine(self.db, tokenizer=tok)
+
+        # ASCII spaces + <b>...</b> highlight
+        annotated_ascii = engine.annotate_sentence_furigana("私 は <b>学生</b> です")
+        self.assertEqual(annotated_ascii, "私[わたし] は <b>学生[がくせい]</b> です")
+
+        # Fullwidth ideographic space \u3000 + <b>...</b> highlight
+        annotated_fw = engine.annotate_sentence_furigana("私\u3000は<b>学生</b>です")
+        self.assertEqual(annotated_fw, "私[わたし]\u3000は<b>学生[がくせい]</b>です")
+
+        # Plain sentence without <b> also preserves whitespace
+        annotated_plain = engine.annotate_sentence_furigana("私 は 学生 です")
+        self.assertEqual(annotated_plain, "私[わたし] は 学生[がくせい] です")
+
+        # Single lookup must not invoke tok.tokenize() twice when falling through to hybrid decomposition
+        tok.calls.clear()
+        res = engine.lookup("中国学校")
+        self.assertTrue(res.is_compound_fallback)
+        self.assertEqual(res.suggested_reading, "ちゅうごくがっこう")
+        self.assertEqual(tok.calls, ["中国学校"])
+
+    def test_set_priorities_single_transaction_and_single_mutation_bump(self) -> None:
+        z1 = _create_synthetic_zip(
+            self.tmp / "p1.zip",
+            index={"title": "Dict One", "format": 3, "revision": "1"},
+            terms=[["犬", "いぬ", "n", "", 10, ["dog 1"], 1, ""]],
+        )
+        z2 = _create_synthetic_zip(
+            self.tmp / "p2.zip",
+            index={"title": "Dict Two", "format": 3, "revision": "1"},
+            terms=[["犬", "いぬ", "n", "", 10, ["dog 2"], 1, ""]],
+        )
+        z3 = _create_synthetic_zip(
+            self.tmp / "p3.zip",
+            index={"title": "Dict Three", "format": 3, "revision": "1"},
+            terms=[["犬", "いぬ", "n", "", 10, ["dog 3"], 1, ""]],
+        )
+        d1 = self.db.import_zip(z1)
+        d2 = self.db.import_zip(z2)
+        d3 = self.db.import_zip(z3)
+
+        ver_before = self.db.mutation_version
+        self.db.set_priorities([d3.id, d1.id, d2.id])
+        self.assertEqual(self.db.mutation_version, ver_before + 1)
+
+        ordered = self.db.list_dictionaries()
+        self.assertEqual([d.id for d in ordered], [d3.id, d1.id, d2.id])
+        self.assertEqual([d.priority for d in ordered], [0, 1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()
