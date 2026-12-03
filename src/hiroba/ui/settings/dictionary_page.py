@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import gi
 
@@ -13,12 +13,101 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from hiroba.models import DictionaryInfo
+from hiroba.ui.settings.drag_reorder import attach_drag_reorder, reorder_id_list
 
 logger = logging.getLogger(__name__)
+
+_LANG_ORDER: tuple[str, ...] = ("en", "ja", "all")
+_LANG_LABELS: tuple[tuple[str, str], ...] = (
+    ("en", "英语"),
+    ("ja", "日语"),
+    ("all", "通用"),
+)
+
+
+class _LanguageBucketSubpage:
+    """Reusable Adw.NavigationPage containing EN / JA / ALL preference groups plus an empty-state group."""
+
+    def __init__(
+        self,
+        *,
+        title: str,
+        empty_title: str,
+        group_specs: dict[str, tuple[str, str]],
+        on_hidden: Callable[[_LanguageBucketSubpage], None],
+    ) -> None:
+        pref_page = Adw.PreferencesPage()
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        toolbar.set_content(pref_page)
+
+        self.nav_page = Adw.NavigationPage.new(toolbar, title)
+        self.empty_group = Adw.PreferencesGroup(title=empty_title)
+        self.empty_rows: list[Gtk.Widget] = []
+        pref_page.add(self.empty_group)
+
+        self.groups: dict[str, Adw.PreferencesGroup] = {}
+        self.rows: dict[str, list[Gtk.Widget]] = {lang: [] for lang in _LANG_ORDER}
+        for lang in _LANG_ORDER:
+            g_title, g_desc = group_specs[lang]
+            grp = Adw.PreferencesGroup(title=g_title, description=g_desc)
+            pref_page.add(grp)
+            self.groups[lang] = grp
+
+        self.nav_page.connect("hidden", lambda *_args: on_hidden(self))
+
+    def clear(self) -> None:
+        for row in self.empty_rows:
+            self.empty_group.remove(row)
+        self.empty_rows.clear()
+        self.empty_group.set_visible(False)
+
+        for lang, group in self.groups.items():
+            for row in self.rows[lang]:
+                group.remove(row)
+            self.rows[lang].clear()
+            group.set_visible(False)
+
+    def show_empty(self, title: str, subtitle: str) -> Adw.ActionRow:
+        self.empty_group.set_visible(True)
+        msg_row = Adw.ActionRow(title=title, subtitle=subtitle)
+        self.empty_group.add(msg_row)
+        self.empty_rows.append(msg_row)
+        return msg_row
+
+    def add_row(self, lang: str, row: Gtk.Widget) -> None:
+        group = self.groups.get(lang)
+        if group is None:
+            return
+        group.set_visible(True)
+        group.add(row)
+        self.rows[lang].append(row)
 
 
 class SettingsDictionaryMixin:
     """Dictionary management, MDX mounting, and tokenizer/POS status tab."""
+
+    _DICT_LANG_OPTIONS: tuple[tuple[str, str], ...] = _LANG_LABELS
+
+    @property
+    def _dict_manage_groups(self) -> dict[str, Adw.PreferencesGroup]:
+        sub = getattr(self, "_dict_manage_subpage", None)
+        return sub.groups if sub is not None else {}
+
+    @property
+    def _dict_manage_rows(self) -> dict[str, list[Gtk.Widget]]:
+        sub = getattr(self, "_dict_manage_subpage", None)
+        return sub.rows if sub is not None else {lang: [] for lang in _LANG_ORDER}
+
+    @property
+    def _dict_sort_groups(self) -> dict[str, Adw.PreferencesGroup]:
+        sub = getattr(self, "_dict_sort_subpage", None)
+        return sub.groups if sub is not None else {}
+
+    @property
+    def _dict_sort_rows(self) -> dict[str, list[Gtk.Widget]]:
+        sub = getattr(self, "_dict_sort_subpage", None)
+        return sub.rows if sub is not None else {lang: [] for lang in _LANG_ORDER}
 
     def _build_yomitan_page(self) -> None:
         page = Adw.PreferencesPage(
@@ -179,15 +268,8 @@ class SettingsDictionaryMixin:
         self.dict_sort_nav_row.connect("activated", lambda *_: self.open_dict_sort_subpage())
         self.dict_list_group.add(self.dict_sort_nav_row)
 
-        self._dict_manage_groups: dict[str, Adw.PreferencesGroup] = {}
-        self._dict_manage_rows: dict[str, list[Gtk.Widget]] = {"en": [], "ja": [], "all": []}
-        self._dict_manage_empty_group: Adw.PreferencesGroup | None = None
-        self._dict_manage_empty_rows: list[Gtk.Widget] = []
-
-        self._dict_sort_groups: dict[str, Adw.PreferencesGroup] = {}
-        self._dict_sort_rows: dict[str, list[Gtk.Widget]] = {"en": [], "ja": [], "all": []}
-        self._dict_sort_empty_group: Adw.PreferencesGroup | None = None
-        self._dict_sort_empty_rows: list[Gtk.Widget] = []
+        self._dict_manage_subpage: _LanguageBucketSubpage | None = None
+        self._dict_sort_subpage: _LanguageBucketSubpage | None = None
 
         page.add(self.dict_list_group)
         self.add(page)
@@ -236,12 +318,6 @@ class SettingsDictionaryMixin:
         self.config.mdx_folders = [f for f in self.config.mdx_folders if f != folder_str]
         self.refresh_mdx_folders()
 
-    _DICT_LANG_OPTIONS: tuple[tuple[str, str], ...] = (
-        ("en", "英语"),
-        ("ja", "日语"),
-        ("all", "通用"),
-    )
-
     def _load_dicts_safe(self) -> tuple[list[DictionaryInfo], str | None]:
         db = self.services.db
         if db is None:
@@ -253,7 +329,7 @@ class SettingsDictionaryMixin:
 
     @staticmethod
     def _group_dicts_by_lang(dicts: list[DictionaryInfo]) -> dict[str, list[DictionaryInfo]]:
-        buckets: dict[str, list[DictionaryInfo]] = {"en": [], "ja": [], "all": []}
+        buckets: dict[str, list[DictionaryInfo]] = {lang: [] for lang in _LANG_ORDER}
         for d in dicts:
             lang = getattr(d, "language", "all") or "all"
             if lang not in buckets:
@@ -261,143 +337,104 @@ class SettingsDictionaryMixin:
             buckets[lang].append(d)
         return buckets
 
-    def refresh_dictionaries(self) -> None:
-        """Refresh the main dictionary overview rows and any currently open subpage."""
-        dicts, err = self._load_dicts_safe()
+    def _update_dict_overview_subtitles(
+        self,
+        dicts: list[DictionaryInfo],
+        err: str | None,
+    ) -> None:
+        """Update both overview navigation rows (manage + priority sort) consistently."""
         if err:
             self.dict_manage_nav_row.set_subtitle(err)
             self.dict_sort_nav_row.set_subtitle(err)
-        elif not dicts:
+            return
+        if not dicts:
             self.dict_manage_nav_row.set_subtitle("尚未添加词典 · 请先在上方导入 .zip 或挂载 .mdx")
             self.dict_sort_nav_row.set_subtitle("暂无可排序词典")
-        else:
-            buckets = self._group_dicts_by_lang(dicts)
-            enabled_cnt = sum(1 for d in dicts if d.enabled)
-            parts: list[str] = []
-            if buckets["en"]:
-                parts.append(f"英语 {len(buckets['en'])}")
-            if buckets["ja"]:
-                parts.append(f"日语 {len(buckets['ja'])}")
-            if buckets["all"]:
-                parts.append(f"通用 {len(buckets['all'])}")
-            breakdown = f"（{' · '.join(parts)}）" if parts else ""
-            self.dict_manage_nav_row.set_subtitle(
-                f"已启用 {enabled_cnt} / 共 {len(dicts)} 本{breakdown}"
-            )
+            return
 
-            sort_parts: list[str] = []
-            for key, label in (("en", "英语"), ("ja", "日语"), ("all", "通用")):
-                names = [d.title for d in buckets[key] if d.enabled]
-                if not names:
-                    names = [d.title for d in buckets[key]]
-                if names:
-                    short = [n if len(n) <= 14 else n[:13] + "…" for n in names[:3]]
-                    suffix = " …" if len(names) > 3 else ""
-                    sort_parts.append(f"{label}: {' → '.join(short)}{suffix}")
-            self.dict_sort_nav_row.set_subtitle(" ｜ ".join(sort_parts) if sort_parts else "分别调整英语与日语词典的查词顺序")
+        buckets = self._group_dicts_by_lang(dicts)
+        enabled_cnt = sum(1 for d in dicts if d.enabled)
+        parts = [f"{label} {len(buckets[key])}" for key, label in _LANG_LABELS if buckets[key]]
+        breakdown = f"（{' · '.join(parts)}）" if parts else ""
+        self.dict_manage_nav_row.set_subtitle(
+            f"已启用 {enabled_cnt} / 共 {len(dicts)} 本{breakdown}"
+        )
 
-        if self._dict_manage_groups:
+        sort_parts: list[str] = []
+        for key, label in _LANG_LABELS:
+            names = [d.title for d in buckets[key] if d.enabled] or [d.title for d in buckets[key]]
+            if names:
+                short = [n if len(n) <= 14 else n[:13] + "…" for n in names[:3]]
+                suffix = " …" if len(names) > 3 else ""
+                sort_parts.append(f"{label}: {' → '.join(short)}{suffix}")
+        self.dict_sort_nav_row.set_subtitle(
+            " ｜ ".join(sort_parts) if sort_parts else "分别调整英语与日语词典的查词顺序"
+        )
+
+    def refresh_dictionaries(self) -> None:
+        """Refresh the main dictionary overview rows and any currently open subpage."""
+        dicts, err = self._load_dicts_safe()
+        self._update_dict_overview_subtitles(dicts, err)
+
+        if self._dict_manage_subpage is not None:
             self._populate_dict_manage_subpage(dicts, err)
-        if self._dict_sort_groups:
+        if self._dict_sort_subpage is not None:
             self._populate_dict_sort_subpage(dicts, err)
-
-    def _build_subpage_shell(self, title: str) -> tuple[Adw.NavigationPage, Adw.PreferencesPage]:
-        pref_page = Adw.PreferencesPage()
-        toolbar = Adw.ToolbarView()
-        toolbar.add_top_bar(Adw.HeaderBar())
-        toolbar.set_content(pref_page)
-        nav_page = Adw.NavigationPage.new(toolbar, title)
-        return nav_page, pref_page
 
     def open_dict_manage_subpage(self) -> Adw.NavigationPage:
         """Open subpage for enabling/disabling, reclassifying language, and deleting dictionaries."""
-        nav_page, pref_page = self._build_subpage_shell("词典开关与管理")
-
-        empty_group = Adw.PreferencesGroup(title="已加载词典")
-        en_group = Adw.PreferencesGroup(
-            title="英语词典 (EN)",
-            description="仅在英文查词时启用；可在此开关、切换语言或删除",
+        sub = _LanguageBucketSubpage(
+            title="词典开关与管理",
+            empty_title="已加载词典",
+            group_specs={
+                "en": ("英语词典 (EN)", "仅在英文查词时启用；可在此开关、切换语言或删除"),
+                "ja": ("日语词典 (JA)", "仅在日语查词时启用；可在此开关、切换语言或删除"),
+                "all": ("通用词典 (ALL)", "所有语言查词均参与查询"),
+            },
+            on_hidden=lambda s: (
+                setattr(self, "_dict_manage_subpage", None)
+                if self._dict_manage_subpage is s
+                else None
+            ),
         )
-        ja_group = Adw.PreferencesGroup(
-            title="日语词典 (JA)",
-            description="仅在日语查词时启用；可在此开关、切换语言或删除",
-        )
-        all_group = Adw.PreferencesGroup(
-            title="通用词典 (ALL)",
-            description="所有语言查词均参与查询",
-        )
-        pref_page.add(empty_group)
-        pref_page.add(en_group)
-        pref_page.add(ja_group)
-        pref_page.add(all_group)
-
-        self._dict_manage_empty_group = empty_group
-        self._dict_manage_empty_rows = []
-        self._dict_manage_groups = {"en": en_group, "ja": ja_group, "all": all_group}
-        self._dict_manage_rows = {"en": [], "ja": [], "all": []}
-
-        def _on_hidden(*_args: Any) -> None:
-            if self._dict_manage_empty_group is empty_group:
-                self._dict_manage_empty_group = None
-                self._dict_manage_empty_rows = []
-                self._dict_manage_groups = {}
-                self._dict_manage_rows = {"en": [], "ja": [], "all": []}
-
-        nav_page.connect("hidden", _on_hidden)
-
+        self._dict_manage_subpage = sub
         dicts, err = self._load_dicts_safe()
         self._populate_dict_manage_subpage(dicts, err)
-        self.push_subpage(nav_page)
-        return nav_page
+        self.push_subpage(sub.nav_page)
+        return sub.nav_page
 
     def _populate_dict_manage_subpage(
         self,
         dicts: list[DictionaryInfo],
         err: str | None,
     ) -> None:
-        empty_group = self._dict_manage_empty_group
-        if empty_group is not None:
-            for row in self._dict_manage_empty_rows:
-                empty_group.remove(row)
-            self._dict_manage_empty_rows = []
-            empty_group.set_visible(False)
-
-        for lang_key, group in self._dict_manage_groups.items():
-            for row in self._dict_manage_rows.get(lang_key, []):
-                group.remove(row)
-            self._dict_manage_rows[lang_key] = []
-            group.set_visible(False)
+        sub = self._dict_manage_subpage
+        if sub is None:
+            return
+        sub.clear()
         self._dict_rows.clear()
 
         if err or not dicts:
-            if empty_group is not None:
-                empty_group.set_visible(True)
-                msg_row = Adw.ActionRow(
-                    title="尚未添加词典" if not err else "读取词典失败",
-                    subtitle=err or "返回上一页导入 Yomitan .zip 或挂载本地 .mdx 词典",
-                )
-                empty_group.add(msg_row)
-                self._dict_manage_empty_rows.append(msg_row)
-                self._dict_rows.append(msg_row)
+            msg_row = sub.show_empty(
+                "尚未添加词典" if not err else "读取词典失败",
+                err or "返回上一页导入 Yomitan .zip 或挂载本地 .mdx 词典",
+            )
+            self._dict_rows.append(msg_row)
             return
 
         buckets = self._group_dicts_by_lang(dicts)
         lang_codes = [code for code, _lbl in self._DICT_LANG_OPTIONS]
         lang_labels = [lbl for _code, lbl in self._DICT_LANG_OPTIONS]
 
-        for lang_key in ("en", "ja", "all"):
-            group_dicts = buckets[lang_key]
-            group = self._dict_manage_groups.get(lang_key)
-            if group is None or not group_dicts:
-                continue
-            group.set_visible(True)
-
-            for d in group_dicts:
+        for lang_key in _LANG_ORDER:
+            for d in buckets[lang_key]:
                 is_mdx = getattr(d, "source_type", "yomitan") == "mdx"
                 if is_mdx:
                     mdx_path = Path(d.source_path) if d.source_path else None
                     mdx_name = mdx_path.name if mdx_path else "MDX"
-                    missing_tag = " · ⚠ 文件缺失" if (mdx_path is not None and not mdx_path.is_file()) else ""
+                    missing_tag = (
+                        " · ⚠ 文件缺失" if (mdx_path is not None and not mdx_path.is_file()) else ""
+                    )
                     subtitle = f"MDX · 词条 {d.term_count:,} · {mdx_name}{missing_tag}"
                 else:
                     subtitle = f"Yomitan v{d.format_version} · 词条 {d.term_count:,} / 元数据 {d.meta_count:,}"
@@ -436,104 +473,70 @@ class SettingsDictionaryMixin:
                 row.add_suffix(lang_dd)
                 row.add_suffix(switch)
                 row.add_suffix(del_btn)
-                group.add(row)
-                self._dict_manage_rows[lang_key].append(row)
+                sub.add_row(lang_key, row)
                 self._dict_rows.append(row)
 
     def open_dict_sort_subpage(self) -> Adw.NavigationPage:
         """Open subpage dedicated to reordering English and Japanese dictionary priorities."""
-        nav_page, pref_page = self._build_subpage_shell("词典优先级排序")
-
-        empty_group = Adw.PreferencesGroup(title="词典排序")
-        en_group = Adw.PreferencesGroup(
-            title="英语词典排序 (EN)",
-            description="越靠上优先级越高 · 拖拽左侧把手或点击上下箭头调整顺序",
+        sub = _LanguageBucketSubpage(
+            title="词典优先级排序",
+            empty_title="词典排序",
+            group_specs={
+                "en": ("英语词典排序 (EN)", "越靠上优先级越高 · 拖拽左侧把手或点击上下箭头调整顺序"),
+                "ja": ("日语词典排序 (JA)", "越靠上优先级越高 · 拖拽左侧把手或点击上下箭头调整顺序"),
+                "all": ("通用词典排序 (ALL)", "越靠上优先级越高"),
+            },
+            on_hidden=lambda s: (
+                setattr(self, "_dict_sort_subpage", None)
+                if self._dict_sort_subpage is s
+                else None
+            ),
         )
-        ja_group = Adw.PreferencesGroup(
-            title="日语词典排序 (JA)",
-            description="越靠上优先级越高 · 拖拽左侧把手或点击上下箭头调整顺序",
-        )
-        all_group = Adw.PreferencesGroup(
-            title="通用词典排序 (ALL)",
-            description="越靠上优先级越高",
-        )
-        pref_page.add(empty_group)
-        pref_page.add(en_group)
-        pref_page.add(ja_group)
-        pref_page.add(all_group)
-
-        self._dict_sort_empty_group = empty_group
-        self._dict_sort_empty_rows = []
-        self._dict_sort_groups = {"en": en_group, "ja": ja_group, "all": all_group}
-        self._dict_sort_rows = {"en": [], "ja": [], "all": []}
-
-        def _on_hidden(*_args: Any) -> None:
-            if self._dict_sort_empty_group is empty_group:
-                self._dict_sort_empty_group = None
-                self._dict_sort_empty_rows = []
-                self._dict_sort_groups = {}
-                self._dict_sort_rows = {"en": [], "ja": [], "all": []}
-
-        nav_page.connect("hidden", _on_hidden)
-
+        self._dict_sort_subpage = sub
         dicts, err = self._load_dicts_safe()
         self._populate_dict_sort_subpage(dicts, err)
-        self.push_subpage(nav_page)
-        return nav_page
+        self.push_subpage(sub.nav_page)
+        return sub.nav_page
 
     def _populate_dict_sort_subpage(
         self,
         dicts: list[DictionaryInfo],
         err: str | None,
     ) -> None:
-        empty_group = self._dict_sort_empty_group
-        if empty_group is not None:
-            for row in self._dict_sort_empty_rows:
-                empty_group.remove(row)
-            self._dict_sort_empty_rows = []
-            empty_group.set_visible(False)
-
-        for lang_key, group in self._dict_sort_groups.items():
-            for row in self._dict_sort_rows.get(lang_key, []):
-                group.remove(row)
-            self._dict_sort_rows[lang_key] = []
-            group.set_visible(False)
+        sub = self._dict_sort_subpage
+        if sub is None:
+            return
+        sub.clear()
 
         if err or not dicts:
-            if empty_group is not None:
-                empty_group.set_visible(True)
-                msg_row = Adw.ActionRow(
-                    title="暂无可排序词典" if not err else "读取词典失败",
-                    subtitle=err or "返回上一页导入 Yomitan .zip 或挂载本地 .mdx 词典",
-                )
-                empty_group.add(msg_row)
-                self._dict_sort_empty_rows.append(msg_row)
+            sub.show_empty(
+                "暂无可排序词典" if not err else "读取词典失败",
+                err or "返回上一页导入 Yomitan .zip 或挂载本地 .mdx 词典",
+            )
             return
 
         buckets = self._group_dicts_by_lang(dicts)
-        for lang_key in ("en", "ja", "all"):
+        for lang_key in _LANG_ORDER:
             group_dicts = buckets[lang_key]
-            group = self._dict_sort_groups.get(lang_key)
-            if group is None or not group_dicts:
-                continue
-            group.set_visible(True)
-
             for idx, d in enumerate(group_dicts):
                 status_tag = "已启用" if d.enabled else "已停用"
-                kind_tag = "MDX" if getattr(d, "source_type", "yomitan") == "mdx" else f"Yomitan v{d.format_version}"
+                kind_tag = (
+                    "MDX"
+                    if getattr(d, "source_type", "yomitan") == "mdx"
+                    else f"Yomitan v{d.format_version}"
+                )
                 row = Adw.ActionRow(
                     title=d.title,
                     subtitle=f"优先级 #{idx + 1} · {status_tag} · {kind_tag}",
                 )
 
-                if hasattr(self, "_attach_drag_reorder"):
-                    handle = self._attach_drag_reorder(
-                        row,
-                        str(d.id),
-                        f"dict_{lang_key}",
-                        lambda src_s, dst_s, lk=lang_key: self._reorder_dict_by_drag(lk, src_s, dst_s),
-                    )
-                    row.add_prefix(handle)
+                handle = attach_drag_reorder(
+                    row,
+                    str(d.id),
+                    f"dict_{lang_key}",
+                    lambda src_s, dst_s, lk=lang_key: self._reorder_dict_by_drag(lk, src_s, dst_s),
+                )
+                row.add_prefix(handle)
 
                 up_btn = Gtk.Button(icon_name="go-up-symbolic")
                 up_btn.add_css_class("flat")
@@ -561,8 +564,16 @@ class SettingsDictionaryMixin:
 
                 row.add_suffix(up_btn)
                 row.add_suffix(down_btn)
-                group.add(row)
-                self._dict_sort_rows[lang_key].append(row)
+                sub.add_row(lang_key, row)
+
+    @staticmethod
+    def _persist_dict_order(db: Any, reordered: list[DictionaryInfo]) -> None:
+        ordered_ids = [item.id for item in reordered]
+        if hasattr(db, "set_priorities"):
+            db.set_priorities(ordered_ids)
+        else:
+            for new_prio, dict_id in enumerate(ordered_ids):
+                db.set_priority(dict_id, new_prio)
 
     def _reorder_dict_by_drag(self, lang_key: str, src_id_str: str, dst_id_str: str) -> None:
         db = self.services.db
@@ -578,13 +589,12 @@ class SettingsDictionaryMixin:
         group_ids = [str(d.id) for d in buckets.get(lang_key, [])]
         if src_id_str not in group_ids or dst_id_str not in group_ids or src_id == dst_id:
             return
-        new_group_ids = [int(x) for x in self._reorder_id_list(group_ids, src_id_str, dst_id_str)]
+        new_group_ids = [int(x) for x in reorder_id_list(group_ids, src_id_str, dst_id_str)]
         by_id = {d.id: d for d in all_dicts}
         group_iter = iter(by_id[i] for i in new_group_ids)
         group_set = set(new_group_ids)
         reordered = [next(group_iter) if d.id in group_set else d for d in all_dicts]
-        for new_prio, item in enumerate(reordered):
-            db.set_priority(item.id, new_prio)
+        self._persist_dict_order(db, reordered)
         self.refresh_dictionaries()
 
     def _on_dict_lang_selected(self, dict_id: int, dropdown: Gtk.DropDown, prev_lang: str) -> None:
@@ -606,20 +616,9 @@ class SettingsDictionaryMixin:
     def _toggle_dict(self, dict_id: int, enabled: bool) -> bool:
         if self.services.db is not None:
             self.services.db.set_enabled(dict_id, enabled)
-            # Refresh overview subtitle (without destroying the switch currently being toggled)
+            # Refresh overview subtitles without destroying the switch currently being toggled
             dicts, err = self._load_dicts_safe()
-            if not err and dicts:
-                buckets = self._group_dicts_by_lang(dicts)
-                enabled_cnt = sum(1 for d in dicts if d.enabled)
-                parts = [
-                    f"{lbl} {len(buckets[k])}"
-                    for k, lbl in (("en", "英语"), ("ja", "日语"), ("all", "通用"))
-                    if buckets[k]
-                ]
-                breakdown = f"（{' · '.join(parts)}）" if parts else ""
-                self.dict_manage_nav_row.set_subtitle(
-                    f"已启用 {enabled_cnt} / 共 {len(dicts)} 本{breakdown}"
-                )
+            self._update_dict_overview_subtitles(dicts, err)
         return False
 
     def _move_dict_in_group(
@@ -643,8 +642,7 @@ class SettingsDictionaryMixin:
         if pos_a is None or pos_b is None:
             return
         reordered[pos_a], reordered[pos_b] = reordered[pos_b], reordered[pos_a]
-        for new_prio, item in enumerate(reordered):
-            db.set_priority(item.id, new_prio)
+        self._persist_dict_order(db, reordered)
         self.refresh_dictionaries()
 
     def _move_dict(self, dicts: list[DictionaryInfo], idx: int, delta: int) -> None:
@@ -656,11 +654,67 @@ class SettingsDictionaryMixin:
             return
         db.delete_dictionary(dict_id)
         self.refresh_dictionaries()
-        self.add_toast(Adw.Toast.new(f"已删除词典: {title}"))
+        self._show_toast(f"已删除词典: {title}")
+
+    def _set_dict_import_buttons_sensitive(self, sensitive: bool) -> None:
+        for btn in (self.import_dict_btn, self.add_mdx_btn, self.scan_mdx_folder_btn):
+            btn.set_sensitive(sensitive)
+
+    def _run_dict_import_op(
+        self,
+        *,
+        initial_fraction: float,
+        initial_label: str,
+        work: Callable[[Callable[[float, str], None]], Any],
+        format_success: Callable[[Any], str],
+        error_prefix: str,
+    ) -> None:
+        """Run an async dictionary import/mount/scan operation with unified button locking & destroy guards."""
+        op_token = object()
+        self._active_dict_op_token = op_token
+        self._set_dict_import_buttons_sensitive(False)
+        self.import_progress_row.set_visible(True)
+        self.import_progress_box.set_visible(True)
+        self.import_progress_bar.set_fraction(initial_fraction)
+        self.import_progress_label.set_text(initial_label)
+
+        def _apply_progress(fraction: float, msg: str) -> bool:
+            if not self._destroyed and getattr(self, "_active_dict_op_token", None) is op_token:
+                self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(fraction))))
+                self.import_progress_label.set_text(msg)
+            return False
+
+        def _progress(fraction: float, msg: str) -> None:
+            if self._destroyed or getattr(self, "_active_dict_op_token", None) is not op_token:
+                return
+            GLib.idle_add(_apply_progress, fraction, msg)
+
+        def _restore_ui() -> None:
+            if getattr(self, "_active_dict_op_token", None) is op_token:
+                self._active_dict_op_token = None
+                self._set_dict_import_buttons_sensitive(True)
+                self.import_progress_row.set_visible(False)
+
+        def _ok(result: Any) -> None:
+            _restore_ui()
+            self.refresh_dictionaries()
+            self._show_toast(format_success(result))
+
+        def _err(exc: Exception) -> None:
+            _restore_ui()
+            self._show_toast(f"{error_prefix}: {exc}")
+
+        self._tasks.submit(
+            lambda: work(_progress),
+            _ok,
+            _err,
+            key="dict_op",
+            on_discard=_restore_ui,
+        )
 
     def _choose_dictionary_zip(self) -> None:
         if self.services.db is None:
-            self.add_toast(Adw.Toast.new("词典数据库未就绪"))
+            self._show_toast("词典数据库未就绪")
             return
 
         dialog = Gtk.FileDialog(title="选择 Yomitan ZIP 词典")
@@ -689,42 +743,17 @@ class SettingsDictionaryMixin:
         if db is None:
             return
 
-        self.import_dict_btn.set_sensitive(False)
-        self.import_progress_row.set_visible(True)
-        self.import_progress_box.set_visible(True)
-        self.import_progress_bar.set_fraction(0.05)
-        self.import_progress_label.set_text(f"正在导入 {zip_path.name}...")
-
-        def _progress(fraction: float, msg: str) -> None:
-            GLib.idle_add(
-                lambda f=fraction, m=msg: (
-                    self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(f)))),
-                    self.import_progress_label.set_text(m),
-                    False,
-                )[2]
-            )
-
-        def _work() -> DictionaryInfo:
-            return db.import_zip(zip_path, progress_cb=_progress)
-
-        def _ok(info: DictionaryInfo) -> None:
-            self.import_dict_btn.set_sensitive(True)
-            self.import_progress_row.set_visible(False)
-            self.refresh_dictionaries()
-            self.add_toast(
-                Adw.Toast.new(f"✓ 已导入「{info.title}」({info.term_count:,} 词条)")
-            )
-
-        def _err(exc: Exception) -> None:
-            self.import_dict_btn.set_sensitive(True)
-            self.import_progress_row.set_visible(False)
-            self.add_toast(Adw.Toast.new(f"导入失败: {exc}"))
-
-        self._tasks.submit(_work, _ok, _err, key="dict_op")
+        self._run_dict_import_op(
+            initial_fraction=0.05,
+            initial_label=f"正在导入 {zip_path.name}...",
+            work=lambda progress_cb: db.import_zip(zip_path, progress_cb=progress_cb),
+            format_success=lambda info: f"✓ 已导入「{info.title}」({info.term_count:,} 词条)",
+            error_prefix="导入失败",
+        )
 
     def _choose_dictionary_mdx(self) -> None:
         if self.services.db is None or not hasattr(self.services.db, "add_mdx"):
-            self.add_toast(Adw.Toast.new("词典数据库未就绪"))
+            self._show_toast("词典数据库未就绪")
             return
 
         dialog = Gtk.FileDialog(title="选择 MDict (.mdx) 词典文件")
@@ -754,42 +783,17 @@ class SettingsDictionaryMixin:
         if db is None or not hasattr(db, "add_mdx"):
             return
 
-        self.add_mdx_btn.set_sensitive(False)
-        self.import_progress_row.set_visible(True)
-        self.import_progress_box.set_visible(True)
-        self.import_progress_bar.set_fraction(0.1)
-        self.import_progress_label.set_text(f"正在索引 MDX: {mdx_path.name}...")
-
-        def _progress(fraction: float, msg: str) -> None:
-            GLib.idle_add(
-                lambda f=fraction, m=msg: (
-                    self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(f)))),
-                    self.import_progress_label.set_text(m),
-                    False,
-                )[2]
-            )
-
-        def _work() -> DictionaryInfo:
-            return db.add_mdx(mdx_path, progress_cb=_progress)
-
-        def _ok(info: DictionaryInfo) -> None:
-            self.add_mdx_btn.set_sensitive(True)
-            self.import_progress_row.set_visible(False)
-            self.refresh_dictionaries()
-            self.add_toast(
-                Adw.Toast.new(f"✓ 已挂载 MDX「{info.title}」({info.term_count:,} 词条)")
-            )
-
-        def _err(exc: Exception) -> None:
-            self.add_mdx_btn.set_sensitive(True)
-            self.import_progress_row.set_visible(False)
-            self.add_toast(Adw.Toast.new(f"挂载 MDX 失败: {exc}"))
-
-        self._tasks.submit(_work, _ok, _err, key="dict_op")
+        self._run_dict_import_op(
+            initial_fraction=0.1,
+            initial_label=f"正在索引 MDX: {mdx_path.name}...",
+            work=lambda progress_cb: db.add_mdx(mdx_path, progress_cb=progress_cb),
+            format_success=lambda info: f"✓ 已挂载 MDX「{info.title}」({info.term_count:,} 词条)",
+            error_prefix="挂载 MDX 失败",
+        )
 
     def _choose_mdx_folder(self) -> None:
         if self.services.db is None or not hasattr(self.services.db, "scan_mdx_directory"):
-            self.add_toast(Adw.Toast.new("词典数据库未就绪"))
+            self._show_toast("词典数据库未就绪")
             return
 
         dialog = Gtk.FileDialog(title="选择包含 MDX 词典的文件夹")
@@ -817,46 +821,22 @@ class SettingsDictionaryMixin:
             self.config.mdx_folders.append(resolved_str)
             self.refresh_mdx_folders()
 
-        self.scan_mdx_folder_btn.set_sensitive(False)
-        self.add_mdx_btn.set_sensitive(False)
-        self.import_progress_row.set_visible(True)
-        self.import_progress_box.set_visible(True)
-        self.import_progress_bar.set_fraction(0.05)
-        self.import_progress_label.set_text(f"正在扫描目录 {folder_path.name}...")
-
-        def _progress(fraction: float, msg: str) -> None:
-            GLib.idle_add(
-                lambda f=fraction, m=msg: (
-                    self.import_progress_bar.set_fraction(max(0.0, min(1.0, float(f)))),
-                    self.import_progress_label.set_text(m),
-                    False,
-                )[2]
-            )
-
-        def _work() -> tuple[list[DictionaryInfo], list[tuple[str, str]]]:
-            return db.scan_mdx_directory(folder_path, recursive=True, progress_cb=_progress)
-
-        def _ok(res: tuple[list[DictionaryInfo], list[tuple[str, str]]]) -> None:
+        def _format_scan_result(res: tuple[list[DictionaryInfo], list[tuple[str, str]]]) -> str:
             mounted, errors = res
-            self.scan_mdx_folder_btn.set_sensitive(True)
-            self.add_mdx_btn.set_sensitive(True)
-            self.import_progress_row.set_visible(False)
-            self.refresh_dictionaries()
             if mounted and not errors:
-                self.add_toast(Adw.Toast.new(f"✓ 扫描完成：已挂载 {len(mounted)} 本 MDX 词典"))
-            elif mounted and errors:
-                self.add_toast(
-                    Adw.Toast.new(f"已挂载 {len(mounted)} 本 MDX，{len(errors)} 个文件解析失败")
-                )
-            elif errors:
-                self.add_toast(Adw.Toast.new(f"扫描完成，但 {len(errors)} 个 MDX 文件解析失败"))
-            else:
-                self.add_toast(Adw.Toast.new(f"目录 {folder_path.name} 中未找到 .mdx 文件"))
+                return f"✓ 扫描完成：已挂载 {len(mounted)} 本 MDX 词典"
+            if mounted and errors:
+                return f"已挂载 {len(mounted)} 本 MDX，{len(errors)} 个文件解析失败"
+            if errors:
+                return f"扫描完成，但 {len(errors)} 个 MDX 文件解析失败"
+            return f"目录 {folder_path.name} 中未找到 .mdx 文件"
 
-        def _err(exc: Exception) -> None:
-            self.scan_mdx_folder_btn.set_sensitive(True)
-            self.add_mdx_btn.set_sensitive(True)
-            self.import_progress_row.set_visible(False)
-            self.add_toast(Adw.Toast.new(f"扫描失败: {exc}"))
-
-        self._tasks.submit(_work, _ok, _err, key="dict_op")
+        self._run_dict_import_op(
+            initial_fraction=0.05,
+            initial_label=f"正在扫描目录 {folder_path.name}...",
+            work=lambda progress_cb: db.scan_mdx_directory(
+                folder_path, recursive=True, progress_cb=progress_cb
+            ),
+            format_success=_format_scan_result,
+            error_prefix="扫描失败",
+        )

@@ -152,6 +152,7 @@ class SettingsWindow(
         # Bridge
         self.config.bridge_enabled = bool(self.bridge_enable_row.get_active())
         self.config.bridge_port = int(self.bridge_port_row.get_value())
+        self.config.bridge_token = self.bridge_token_row.get_text().strip()
 
         # Tray & Background Resident
         self.config.enable_tray = bool(self.enable_tray_row.get_active())

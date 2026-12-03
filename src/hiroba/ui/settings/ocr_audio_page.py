@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from copy import deepcopy
 import logging
-from typing import Any, Callable
+from typing import Any
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GObject, Gtk
+from gi.repository import Adw, Gtk
+
+from hiroba.ui.settings.drag_reorder import attach_drag_reorder, reorder_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +111,13 @@ class SettingsOcrAudioMixin:
         self.bridge_port_row.set_value(int(self.config.bridge_port))
         bridge_group.add(self.bridge_port_row)
 
+        self.bridge_token_row = Adw.PasswordEntryRow(title="访问令牌 (Bridge Token，可选)")
+        self.bridge_token_row.set_text(self.config.bridge_token or "")
+        self.bridge_token_row.set_tooltip_text(
+            "留空则允许本机浏览器扩展免密访问；填写后需在扩展选项页填写相同 Token"
+        )
+        bridge_group.add(self.bridge_token_row)
+
         is_running = bool(
             self.services.bridge is not None and getattr(self.services.bridge, "is_running", False)
         )
@@ -149,72 +158,6 @@ class SettingsOcrAudioMixin:
 
         page.add(tray_group)
         self.add(page)
-
-    @staticmethod
-    def _reorder_id_list(items: list[str], src_id: str, dst_id: str) -> list[str]:
-        if src_id == dst_id or src_id not in items or dst_id not in items:
-            return list(items)
-        new_list = [x for x in items if x != src_id]
-        dst_idx = new_list.index(dst_id)
-        if items.index(src_id) < items.index(dst_id):
-            new_list.insert(dst_idx + 1, src_id)
-        else:
-            new_list.insert(dst_idx, src_id)
-        return new_list
-
-    def _attach_drag_reorder(
-        self,
-        row: Adw.ActionRow,
-        item_id: str,
-        group_tag: str,
-        on_reorder: Callable[[str, str], None],
-    ) -> Gtk.Image:
-        """Add a 2x3 drag-handle prefix icon and GTK4 drag-and-drop reordering to a row."""
-        handle = Gtk.Image.new_from_icon_name("list-drag-handle-symbolic")
-        handle.add_css_class("drag-handle")
-        handle.set_valign(Gtk.Align.CENTER)
-        handle.set_tooltip_text("上下拖动调整优先级")
-        handle.set_cursor(Gdk.Cursor.new_from_name("grab"))
-
-        drag_src = Gtk.DragSource()
-        drag_src.set_actions(Gdk.DragAction.MOVE)
-        token = f"{group_tag}:{item_id}"
-
-        def _on_prepare(_src: Gtk.DragSource, _x: float, _y: float) -> Gdk.ContentProvider:
-            return Gdk.ContentProvider.new_for_value(token)
-
-        def _on_drag_begin(src: Gtk.DragSource, _drag: Gdk.Drag) -> None:
-            paintable = Gtk.WidgetPaintable.new(row)
-            src.set_icon(paintable, 16, 16)
-
-        drag_src.connect("prepare", _on_prepare)
-        drag_src.connect("drag-begin", _on_drag_begin)
-        row.add_controller(drag_src)
-
-        drop_target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
-
-        def _on_enter(_target: Gtk.DropTarget, _x: float, _y: float) -> Gdk.DragAction:
-            row.add_css_class("drag-drop-target")
-            return Gdk.DragAction.MOVE
-
-        def _on_leave(_target: Gtk.DropTarget) -> None:
-            row.remove_css_class("drag-drop-target")
-
-        def _on_drop(_target: Gtk.DropTarget, value: Any, _x: float, _y: float) -> bool:
-            row.remove_css_class("drag-drop-target")
-            if not isinstance(value, str) or not value.startswith(f"{group_tag}:"):
-                return False
-            src_id = value.split(":", 1)[1]
-            if src_id and src_id != item_id:
-                on_reorder(src_id, item_id)
-                return True
-            return False
-
-        drop_target.connect("enter", _on_enter)
-        drop_target.connect("leave", _on_leave)
-        drop_target.connect("drop", _on_drop)
-        row.add_controller(drop_target)
-        return handle
 
     def _make_tesseract_config_button(self, parent_row: Adw.ActionRow, base_detail: str) -> Gtk.MenuButton:
         """Create a compact gear popover button for Tesseract language settings."""
@@ -345,7 +288,7 @@ class SettingsOcrAudioMixin:
 
             prefix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             prefix_box.set_valign(Gtk.Align.CENTER)
-            handle = self._attach_drag_reorder(row, bid, "ocr", self._reorder_ocr_backend)
+            handle = attach_drag_reorder(row, bid, "ocr", self._reorder_ocr_backend)
             dot = Gtk.Box()
             dot.set_valign(Gtk.Align.CENTER)
             dot.add_css_class("status-dot")
@@ -381,7 +324,7 @@ class SettingsOcrAudioMixin:
         return False
 
     def _reorder_ocr_backend(self, src_id: str, dst_id: str) -> None:
-        self._ocr_order = self._reorder_id_list(self._ocr_order, src_id, dst_id)
+        self._ocr_order = reorder_id_list(self._ocr_order, src_id, dst_id)
         self._populate_ocr_backend_statuses()
 
     def _probe_audio_sources_async(self) -> None:
@@ -429,7 +372,7 @@ class SettingsOcrAudioMixin:
 
             prefix_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             prefix_box.set_valign(Gtk.Align.CENTER)
-            handle = self._attach_drag_reorder(row, sid, "audio", self._reorder_audio_source)
+            handle = attach_drag_reorder(row, sid, "audio", self._reorder_audio_source)
             dot = Gtk.Box()
             dot.set_valign(Gtk.Align.CENTER)
             dot.add_css_class("status-dot")
@@ -486,6 +429,6 @@ class SettingsOcrAudioMixin:
         return False
 
     def _reorder_audio_source(self, src_id: str, dst_id: str) -> None:
-        self._audio_order = self._reorder_id_list(self._audio_order, src_id, dst_id)
+        self._audio_order = reorder_id_list(self._audio_order, src_id, dst_id)
         self._populate_audio_source_rows()
         self._sync_audio_source_selection_live()
