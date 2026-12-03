@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from hiroba.yomitan.furigana import has_kanji, is_kana, katakana_to_hiragana
+from hiroba.yomitan.furigana import is_kana, katakana_to_hiragana
 
 logger = logging.getLogger(__name__)
 
@@ -289,8 +289,3 @@ def detect_tokenizer_status() -> dict[str, Any]:
         ),
         "detail": tok.detail,
     }
-
-
-def token_needs_reading(token: MorphToken) -> bool:
-    """Return True if token contains kanji and has a usable kana reading."""
-    return has_kanji(token.surface) and bool(token.reading) and not has_kanji(token.reading)
