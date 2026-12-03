@@ -81,21 +81,58 @@ class TestSecurityHardening(unittest.TestCase):
             '<div class="entry">'
             '<span class="pos">verb</span>'
             '<span class="def">to make <span class="ndv">someone</span> believe something</span>'
-            "<deft>假装</deft>"
+            '<deft onclick="alert(1)"><chn>假装</chn></deft>'
+            "</div>"
+            '<div class="entry">'
+            '<span class="pos">adjective</span>'
+            '<span class="sensetop">'
+            '<span class="def">not real, imaginary</span>'
+            '<deft><chn>假装的；想象的</chn></deft>'
+            "</span>"
             "</div>"
         )
+        lines, safe_html = sanitize_mdx_html(raw_html)
+        self.assertNotIn("onclick", safe_html.lower())
+        self.assertNotIn("alert(", safe_html.lower())
+        self.assertIn("<deft><chn>假装的；想象的</chn></deft>", safe_html)
+
         entry = TermEntry(
             expression="pretend",
             reading="/prɪˈtend/",
             dictionary="OALDPE",
-            glossary_html=raw_html,
-            glossary_text=["pretend"],
+            glossary_html=safe_html,
+            glossary_text=lines,
         )
         parsed = OaldpeEntryParser().parse(entry)
-        self.assertEqual(len(parsed.sections), 1)
-        self.assertEqual(parsed.sections[0].pos, "verb")
-        self.assertIn("to make someone believe something", parsed.sections[0].definitions[0])
-        self.assertIn("假装", parsed.sections[0].definitions[0])
+        self.assertEqual([s.pos for s in parsed.sections], ["verb", "adjective"])
+        self.assertEqual(
+            parsed.sections[0].definitions[0],
+            "to make someone believe something 假装",
+        )
+        self.assertEqual(
+            parsed.sections[1].definitions[0],
+            "not real, imaginary 假装的；想象的",
+        )
+
+        # Fallback: bare CJK translation directly after <span class="def">...</span>
+        bare_html = (
+            '<div class="entry">'
+            '<span class="pos">adjective</span>'
+            '<span class="sensetop"><span class="def">not real, imaginary</span>假装的；想象的</span>'
+            "</div>"
+        )
+        bare_entry = TermEntry(
+            expression="pretend",
+            reading="/prɪˈtend/",
+            dictionary="OALDPE",
+            glossary_html=bare_html,
+            glossary_text=["pretend"],
+        )
+        bare_parsed = OaldpeEntryParser().parse(bare_entry)
+        self.assertEqual(
+            bare_parsed.sections[0].definitions[0],
+            "not real, imaginary 假装的；想象的",
+        )
 
     def test_english_anki_template_avoids_js_sentence_interpolation_and_cleans_listener(self) -> None:
         self.assertIn('<template id="hiroba-click-sentence">', HIROBA_ENGLISH_FRONT_HTML)

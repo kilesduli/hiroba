@@ -206,8 +206,13 @@ class DictionaryEntryParser(ABC):
         """Parse ``entry`` into normalized ``ParsedEntry`` data."""
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
 class _OaldpeDefExtractor(HTMLParser):
     """Extract `<span class="def">` text (including nested `<span>` and trailing `<deft>`) cleanly."""
+
+    _DEFT_SPAN_CLASSES = frozenset({"deft", "chn", "def_cn"})
 
     def __init__(self, limit: int = 4) -> None:
         super().__init__(convert_charrefs=True)
@@ -217,11 +222,19 @@ class _OaldpeDefExtractor(HTMLParser):
         self._in_def = False
         self._expect_deft = False
         self._in_deft = False
+        self._deft_tag = ""
+        self._deft_depth = 0
+        self._in_bare_cjk = False
         self._buf: list[str] = []
 
     def _flush_def(self) -> None:
         txt = re.sub(r"\s+", " ", "".join(self._buf)).strip()
         self._buf = []
+        self._expect_deft = False
+        self._in_deft = False
+        self._deft_tag = ""
+        self._deft_depth = 0
+        self._in_bare_cjk = False
         if txt and txt not in self.defs and len(self.defs) < self._limit:
             self.defs.append(txt)
 
@@ -229,14 +242,38 @@ class _OaldpeDefExtractor(HTMLParser):
         if len(self.defs) >= self._limit:
             return
         t = tag.lower()
+        if self._in_bare_cjk:
+            self._flush_def()
+            if len(self.defs) >= self._limit:
+                return
+        if self._in_deft:
+            if t == self._deft_tag:
+                self._deft_depth += 1
+            return
         if self._expect_deft:
-            if t == "deft":
+            if t in ("deft", "chn"):
                 self._expect_deft = False
                 self._in_deft = True
+                self._deft_tag = t
+                self._deft_depth = 1
                 self._buf.append(" ")
                 return
-            self._expect_deft = False
+            if t == "span":
+                cls_tokens = set()
+                for k, v in attrs:
+                    if k.lower() == "class" and v:
+                        cls_tokens = set(v.split())
+                        break
+                if cls_tokens & self._DEFT_SPAN_CLASSES:
+                    self._expect_deft = False
+                    self._in_deft = True
+                    self._deft_tag = "span"
+                    self._deft_depth = 1
+                    self._buf.append(" ")
+                    return
             self._flush_def()
+            if len(self.defs) >= self._limit:
+                return
         if self._in_def:
             if t == "span":
                 self._span_depth += 1
@@ -254,8 +291,15 @@ class _OaldpeDefExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if self._in_deft and t == "deft":
-            self._in_deft = False
+        if self._in_bare_cjk:
+            self._flush_def()
+            return
+        if self._in_deft and t == self._deft_tag:
+            self._deft_depth -= 1
+            if self._deft_depth <= 0:
+                self._flush_def()
+            return
+        if self._expect_deft:
             self._flush_def()
             return
         if self._in_def and t == "span":
@@ -265,11 +309,16 @@ class _OaldpeDefExtractor(HTMLParser):
                 self._expect_deft = True
 
     def handle_data(self, data: str) -> None:
-        if self._in_def or self._in_deft:
+        if self._in_def or self._in_deft or self._in_bare_cjk:
             self._buf.append(data)
         elif self._expect_deft and data.strip():
-            self._expect_deft = False
-            self._flush_def()
+            if _CJK_CHAR_RE.search(data):
+                self._expect_deft = False
+                self._in_bare_cjk = True
+                self._buf.append(" ")
+                self._buf.append(data)
+            else:
+                self._flush_def()
 
     def finish(self) -> list[str]:
         if self._buf:
