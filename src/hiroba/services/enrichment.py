@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from hiroba.config import AppConfig
 from hiroba.formatting import (
     extract_local_mdx_audio,
     safe_format_pitch_fields,
@@ -14,13 +15,65 @@ from hiroba.formatting import (
 from hiroba.models import (
     HIROBA_ENGLISH_SCHEMA,
     LAPIS_SCHEMA,
+    CardType,
     LapisNoteDraft,
     resolve_note_schema,
     strip_bold_tags,
     text_to_anki_html,
 )
+from hiroba.services.card_builder import is_llm_configured, is_sentence_heuristic
 
 logger = logging.getLogger(__name__)
+
+
+def is_word_audio_enabled(
+    config: AppConfig,
+    *,
+    language: str = "ja",
+    has_local_db: bool = False,
+) -> bool:
+    """Return True if word pronunciation audio fetching is enabled for ``language``.
+
+    Explicit ``audio_source == "none"`` disables audio globally. Disabling all 3
+    Japanese online sources (``audio_enabled_sources == []``) only disables Japanese
+    online fetching—it does not block English audio or local MDX/MDD dictionary audio.
+    """
+    cfg_source = (getattr(config, "audio_source", "auto") or "auto").strip().lower()
+    if cfg_source == "none":
+        return False
+    if (language or "ja").strip().lower() == "en":
+        return True
+    if cfg_source != "auto":
+        return True
+    if has_local_db:
+        return True
+    enabled_raw = getattr(config, "audio_enabled_sources", None)
+    if enabled_raw is None:
+        return True
+    return bool(enabled_raw)
+
+
+def should_auto_translate_sentence(draft: LapisNoteDraft, config: AppConfig) -> bool:
+    """Return True if ``draft`` is an untranslated whole-sentence card eligible for LLM translation."""
+    if not getattr(config, "llm_auto_translate_sentence_after_add", False):
+        return False
+    if draft.card_type != CardType.SENTENCE:
+        return False
+
+    raw_sent = (draft.sentence or "").strip()
+    if not raw_sent or "<b>" in raw_sent.lower():
+        return False
+    plain_sent = strip_bold_tags(raw_sent).strip()
+    expr_plain = strip_bold_tags(draft.expression or "").strip()
+    if expr_plain and expr_plain != plain_sent:
+        return False
+
+    if draft.language == "en":
+        if (draft.sentence_translation or "").strip() or (draft.main_definition or "").strip():
+            return False
+    elif (draft.main_definition or "").strip():
+        return False
+    return True
 
 
 def resolve_audio_field_name(
@@ -238,3 +291,147 @@ def enrich_note_sentence_translation(
         model_name=draft.model_name,
     )
     return translated
+
+
+def run_post_add_enrichments(
+    *,
+    note_id: int,
+    draft: LapisNoteDraft,
+    config: AppConfig,
+    anki: Any | None,
+    llm: Any | None = None,
+    audio_service: Any | None = None,
+    db: Any | None = None,
+    lookup_engine: Any | None = None,
+    entries: list[Any] | None = None,
+    submit_fn: Callable[[Callable[[], Any]], Any] | None = None,
+    on_pitch: Callable[[str, str], None] | None = None,
+    on_audio: Callable[[str, str, str], None] | None = None,
+    on_translation: Callable[[str], None] | None = None,
+    on_error: Callable[[str, Exception], None] | None = None,
+) -> list[str]:
+    """Orchestrate post-add pitch, word audio, and whole-sentence translation enrichments.
+
+    Dispatches each eligible enrichment task through ``submit_fn`` when provided, or
+    runs synchronously when ``submit_fn`` is ``None``. Returns the list of task kinds
+    scheduled/executed (subset of ``["pitch", "audio", "sentence_translation"]``).
+    """
+    if anki is None or not hasattr(anki, "update_note_fields"):
+        return []
+
+    scheduled: list[str] = []
+    expr = (draft.expression or "").strip()
+    reading = (draft.expression_reading or "").strip()
+    is_sent_card = draft.card_type == CardType.SENTENCE or (
+        bool(expr)
+        and is_sentence_heuristic(expr, language=draft.language, lookup_engine=lookup_engine)
+    )
+    llm_ready = llm is not None and is_llm_configured(config)
+
+    def _dispatch(kind: str, work: Callable[[], None]) -> None:
+        scheduled.append(kind)
+        if submit_fn is not None:
+            submit_fn(work)
+        else:
+            work()
+
+    # 1. Japanese pitch accent enrichment
+    if (
+        getattr(config, "llm_auto_pitch_after_add", False)
+        and draft.language == "ja"
+        and not is_sent_card
+        and expr
+        and not (draft.pitch_position or "").strip()
+        and llm_ready
+        and hasattr(llm, "analyze_pitch")
+    ):
+        def _run_pitch() -> None:
+            try:
+                p_html, p_cat = enrich_note_pitch(
+                    note_id=note_id,
+                    draft=draft,
+                    llm=llm,
+                    anki=anki,
+                )
+                if p_html and on_pitch is not None:
+                    on_pitch(p_html, p_cat)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[声调补充] 卡片 #%d (%s) 失败: %s", note_id, expr, exc)
+                if on_error is not None:
+                    on_error("pitch", exc)
+
+        _dispatch("pitch", _run_pitch)
+
+    # 2. Word audio enrichment (local MDD + online fallback)
+    cfg_audio_src = (getattr(config, "audio_source", "auto") or "auto").strip().lower()
+    if (
+        not draft.expression_audio_path
+        and not (draft.expression_audio or "").strip()
+        and not is_sent_card
+        and (expr or reading)
+        and is_word_audio_enabled(config, language=draft.language, has_local_db=db is not None)
+        and hasattr(anki, "store_media_file_from_path")
+        and (audio_service is not None or db is not None)
+    ):
+        pref_accent = getattr(config, "english_accent", "us") if draft.language == "en" else ""
+        entries_snapshot = list(entries) if entries else None
+
+        def _run_audio() -> None:
+            try:
+                audio_path, actual_src, _eff_r = resolve_word_audio_file(
+                    expr,
+                    reading=reading,
+                    language=draft.language,
+                    source=cfg_audio_src,
+                    try_mdx=True,
+                    db=db,
+                    lookup_engine=lookup_engine,
+                    audio_service=audio_service,
+                    entries=entries_snapshot,
+                    preferred_accent=pref_accent,
+                )
+                if audio_path is not None:
+                    attached = attach_audio_to_anki_note(
+                        anki,
+                        note_id,
+                        audio_path,
+                        model_name=draft.model_name,
+                        language=draft.language,
+                    )
+                    if attached is not None and on_audio is not None:
+                        audio_field, stored = attached
+                        on_audio(audio_field, stored, actual_src)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[音频补充] 卡片 #%d (%s) 失败: %s", note_id, expr or reading, exc)
+                if on_error is not None:
+                    on_error("audio", exc)
+
+        _dispatch("audio", _run_audio)
+
+    # 3. Whole-sentence translation enrichment
+    if (
+        should_auto_translate_sentence(draft, config)
+        and llm_ready
+        and hasattr(llm, "translate_sentence")
+    ):
+        target_lang = (getattr(config, "llm_target_lang", "简体中文") or "简体中文").strip()
+
+        def _run_translation() -> None:
+            try:
+                tr = enrich_note_sentence_translation(
+                    note_id=note_id,
+                    draft=draft,
+                    llm=llm,
+                    anki=anki,
+                    target_lang=target_lang,
+                )
+                if tr and on_translation is not None:
+                    on_translation(tr)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[整句翻译] 卡片 #%d 失败: %s", note_id, exc)
+                if on_error is not None:
+                    on_error("sentence_translation", exc)
+
+        _dispatch("sentence_translation", _run_translation)
+
+    return scheduled

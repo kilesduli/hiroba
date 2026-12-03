@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hiroba.formatting import (
+    is_japanese_verb_or_adj_entry,
     safe_format_pitch_fields,
     safe_parse_pitch_hint,
 )
@@ -207,7 +208,8 @@ def backfill_hiroba_pitch_and_audio(
         if needs_pitch:
             try:
                 pitches = list(getattr(lres, "pitches", None) or [])
-                is_va = False
+                exact_entries = list(getattr(lres, "exact_entries", None) or [])
+                is_va = bool(exact_entries and is_japanese_verb_or_adj_entry(exact_entries[0]))
                 if not pitches and llm is not None:
                     hint, is_va = llm.analyze_pitch(
                         expr,

@@ -7,6 +7,7 @@ from typing import Any
 
 from hiroba.config import AppConfig
 from hiroba.formatting import (
+    is_japanese_verb_or_adj_entry,
     safe_build_furigana,
     safe_format_frequency_fields,
     safe_format_glossary_html,
@@ -121,7 +122,12 @@ def build_quick_add_draft(
                         use_external_tagger=bool(config.use_english_pos_tagger),
                     )
             if lang == "ja":
-                pitch_pos, pitch_cat = safe_format_pitch_fields(res.pitches, reading)
+                is_va = bool(res.exact_entries and is_japanese_verb_or_adj_entry(res.exact_entries[0]))
+                pitch_pos, pitch_cat = safe_format_pitch_fields(
+                    res.pitches,
+                    reading,
+                    is_verb_or_adj=is_va,
+                )
             freq_html, freq_sort = safe_format_frequency_fields(res.frequencies)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Quick-add lookup failed for %s: %s", expr, exc)
