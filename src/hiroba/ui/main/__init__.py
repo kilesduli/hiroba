@@ -6,6 +6,7 @@ from hiroba.ui.main.capture_actions import MainWindowCaptureActionsMixin
 from hiroba.ui.main.helpers import (
     CARD_TYPE_ITEMS,
     QUICK_AUDIO_SOURCES,
+    _AddedNoteUndoEntry,
     _CONCRETE_AUDIO_SOURCE_IDS,
     _InFlightAudioFetch,
     _get_text,
@@ -19,6 +20,7 @@ from hiroba.ui.main.sentence_tokens import MainWindowSentenceTokensMixin
 __all__ = [
     "CARD_TYPE_ITEMS",
     "QUICK_AUDIO_SOURCES",
+    "_AddedNoteUndoEntry",
     "_CONCRETE_AUDIO_SOURCE_IDS",
     "_InFlightAudioFetch",
     "_get_text",

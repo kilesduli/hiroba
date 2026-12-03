@@ -534,6 +534,13 @@ class MainWindowLayoutMixin:
         self.clear_btn.set_tooltip_text("清空当前表单内容")
         self.clear_btn.connect("clicked", lambda *_: self.clear_fields())
 
+        self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic")
+        self.undo_btn.add_css_class("flat")
+        self.undo_btn.add_css_class("compact-btn")
+        self.undo_btn.set_tooltip_text("撤销刚添加到 Anki 的卡片 (Ctrl+Z)")
+        self.undo_btn.set_visible(False)
+        self.undo_btn.connect("clicked", lambda *_: self.trigger_undo_last_add())
+
         self.spinner = Adw.Spinner()
         self.spinner.set_visible(False)
 
@@ -550,6 +557,7 @@ class MainWindowLayoutMixin:
         self.add_btn.connect("clicked", lambda *_: self.trigger_add_to_anki())
 
         bar.append(self.clear_btn)
+        bar.append(self.undo_btn)
         bar.append(self.spinner)
         bar.append(self.status_label)
         bar.append(self.add_btn)

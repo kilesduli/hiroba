@@ -260,6 +260,20 @@ class TestAnkiConnectClient(unittest.TestCase):
         self.assertEqual(set(self._captured_note["fields"].keys()), set(subset_fields))
         self.assertNotIn("MiscInfo", self._captured_note["fields"])
 
+    @mock.patch("hiroba.anki.client.requests.post")
+    def test_delete_notes_invokes_anki_connect(self, mock_post: mock.Mock) -> None:
+        mock_post.return_value = _mock_response(json_data={"result": None, "error": None})
+
+        # Empty list should be a no-op without sending any HTTP request
+        self.client.delete_notes([])
+        mock_post.assert_not_called()
+
+        self.client.delete_notes([1700000001, 1700000002])
+        mock_post.assert_called_once()
+        payload = mock_post.call_args.kwargs["json"]
+        self.assertEqual(payload["action"], "deleteNotes")
+        self.assertEqual(payload["params"], {"notes": [1700000001, 1700000002]})
+
     def test_lapis_multiline_fields_convert_newlines_to_br(self) -> None:
         from hiroba.models import TermEntry, text_to_anki_html
         from hiroba.ui.services import summarize_entry_text

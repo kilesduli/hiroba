@@ -485,3 +485,10 @@ class AnkiConnectClient:
         if not outgoing:
             return
         self.invoke("updateNoteFields", note={"id": int(note_id), "fields": outgoing})
+
+    def delete_notes(self, note_ids: list[int]) -> None:
+        """Delete Anki notes by ID via ``deleteNotes``."""
+        ids = [int(nid) for nid in (note_ids or [])]
+        if not ids:
+            return
+        self.invoke("deleteNotes", notes=ids)

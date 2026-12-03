@@ -76,6 +76,7 @@ Public exports in `hiroba.anki`:
   - `find_notes(query: str) -> list[int]`
   - `notes_info(note_ids: list[int]) -> list[dict[str, Any]]`
   - `update_note_fields(note_id: int, fields: dict[str, str], model_name: str | None = None) -> None`
+  - `delete_notes(note_ids: list[int]) -> None`
   - `add_lapis_note(draft: LapisNoteDraft, allow_duplicate: bool = False) -> int`
     - Supports `Lapis` (Japanese), `Hiroba English` (English 16-field), `Basic`, and customized variants.
     - Filters outgoing fields against `model_field_names` **before** uploading media so unsupported media slots never leave orphaned files in Anki.

@@ -57,6 +57,7 @@ class MockAnkiClient:
     def __init__(self, duplicates: list[int] | None = None) -> None:
         self.duplicates = duplicates or []
         self.added_notes: list[tuple[LapisNoteDraft, bool]] = []
+        self.deleted_notes: list[list[int]] = []
         self.decks = ["japanese", "japanese::mining", "Default"]
 
     def version(self) -> int:
@@ -76,6 +77,9 @@ class MockAnkiClient:
     def add_lapis_note(self, draft: LapisNoteDraft, allow_duplicate: bool = False) -> int:
         self.added_notes.append((draft, allow_duplicate))
         return 1700000000 + len(self.added_notes)
+
+    def delete_notes(self, note_ids: list[int]) -> None:
+        self.deleted_notes.append([int(nid) for nid in note_ids])
 
 
 class MockLookupEngine:
@@ -1526,6 +1530,170 @@ class TestHirobaUI(unittest.TestCase):
         self.assertIn("audio0", closed)
         self.assertIn("anki0", closed)
         self.assertIn("llm0", closed)
+
+    def test_undo_after_add_deletes_anki_note_and_restores_full_form(self) -> None:
+        audio_file = self.tmp_path / "chugokujin.mp3"
+        audio_file.write_bytes(b"ID3fake")
+        pic_file = self.tmp_path / "scene.png"
+        pic_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        self.window.set_selected_deck("japanese::mining")
+        self.window.set_card_type(CardType.WORD_AND_SENTENCE)
+        self.window.expression_entry.set_text("中国人")
+        self.window.reading_entry.set_text("ちゅうごくじん")
+        self.window.furigana_entry.set_text("中[ちゅう]国[ごく]人[じん]")
+        self.window.pitch_entry.set_text("4")
+        _set_text(self.window.main_def_view, "中国人，中国籍人士")
+        _set_text(self.window.sentence_view, "私は<b>中国人</b>です。")
+        self.window.sentence_furigana_entry.set_text("私[わたし]は<b>中国人[ちゅうごくじん]</b>です。")
+        _set_text(self.window.glossary_view, "<ol><li>Chinese person</li></ol>")
+        self.window.hint_entry.set_text("国籍")
+        self.window.misc_info_entry.set_text("NHK News")
+        self.window.tags_entry.set_text("hiroba news")
+        self.window.set_audio_attachment(audio_file)
+        self.window._audio_attached_source = "jpod101"
+        self.window._audio_attached_expr = "中国人"
+        self.window._audio_attached_reading = "ちゅうごくじん"
+        self.window.set_picture_attachment(pic_file, detail="截图 100x50")
+        self.window.picture_attach_check.set_active(True)
+
+        self.assertFalse(self.window.undo_btn.get_visible())
+
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), 1)
+        self.assertEqual(self.window.expression_entry.get_text(), "")
+        self.assertTrue(self.window.undo_btn.get_visible())
+        self.assertEqual(len(self.window._anki_undo_stack), 1)
+
+        # Simulate pressing Ctrl+Z right after adding (even with text input focused)
+        self.window._is_text_input_focused = lambda: True  # type: ignore[method-assign]
+        handled = self.window._on_undo_shortcut_activated(is_ctrl_z=True)
+        self.assertTrue(handled)
+        self.assertEqual(self.anki.deleted_notes, [[1700000001]])
+        self.assertFalse(self.window.undo_btn.get_visible())
+        self.assertEqual(len(self.window._anki_undo_stack), 0)
+
+        # Verify every field and attachment was faithfully restored
+        self.assertEqual(self.window.expression_entry.get_text(), "中国人")
+        self.assertEqual(self.window.reading_entry.get_text(), "ちゅうごくじん")
+        self.assertEqual(self.window.furigana_entry.get_text(), "中[ちゅう]国[ごく]人[じん]")
+        self.assertTrue(self.window._furigana_manual)
+        self.assertEqual(self.window.pitch_entry.get_text(), "4")
+        self.assertEqual(_get_text(self.window.main_def_view), "中国人，中国籍人士")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は<b>中国人</b>です。")
+        self.assertEqual(
+            self.window.sentence_furigana_entry.get_text(),
+            "私[わたし]は<b>中国人[ちゅうごくじん]</b>です。",
+        )
+        self.assertEqual(_get_text(self.window.glossary_view), "<ol><li>Chinese person</li></ol>")
+        self.assertEqual(self.window.hint_entry.get_text(), "国籍")
+        self.assertEqual(self.window.misc_info_entry.get_text(), "NHK News")
+        self.assertEqual(self.window.tags_entry.get_text(), "hiroba news")
+        self.assertEqual(self.window.get_card_type(), CardType.WORD_AND_SENTENCE)
+        self.assertEqual(self.window.get_selected_deck(), "japanese::mining")
+        self.assertEqual(self.window._audio_path, str(audio_file))
+        self.assertTrue(self.window.audio_badge_box.get_visible())
+        self.assertEqual(self.window._picture_path, str(pic_file))
+        self.assertTrue(self.window.picture_revealer.get_reveal_child())
+        self.assertTrue(self.window.picture_attach_check.get_active())
+
+    def test_undo_ctrl_z_defers_to_text_undo_when_editing_new_card(self) -> None:
+        self.window.expression_entry.set_text("食べる")
+        _set_text(self.window.main_def_view, "吃")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), 1)
+
+        # User starts typing a brand-new card inside a focused text input
+        self.window.expression_entry.set_text("飲む")
+        self.window._is_text_input_focused = lambda: True  # type: ignore[method-assign]
+
+        # Plain Ctrl+Z must defer (return False) so GTK handles text editing undo
+        self.assertFalse(self.window._on_undo_shortcut_activated(is_ctrl_z=True))
+        self.assertEqual(self.anki.deleted_notes, [])
+        self.assertEqual(self.window.expression_entry.get_text(), "飲む")
+
+        # Custom non-Ctrl+Z shortcut (or clicking undo_btn) still undoes the Anki note
+        self.assertTrue(self.window._on_undo_shortcut_activated(is_ctrl_z=False))
+        self.assertEqual(self.anki.deleted_notes, [[1700000001]])
+        self.assertEqual(self.window.expression_entry.get_text(), "食べる")
+
+    def test_undo_works_with_keep_sentence_and_english_mode(self) -> None:
+        # 1) Keep-sentence mode: Ctrl+Z right after add restores word fields + bolded sentence
+        self.window.keep_sentence_btn.set_active(True)
+        _set_text(self.window.sentence_view, "私は<b>中国人</b>です。")
+        self.window.expression_entry.set_text("中国人")
+        _set_text(self.window.main_def_view, "Chinese")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(self.window.expression_entry.get_text(), "")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は中国人です。")
+
+        self.window._is_text_input_focused = lambda: True  # type: ignore[method-assign]
+        self.assertTrue(self.window._on_undo_shortcut_activated(is_ctrl_z=True))
+        self.assertEqual(self.anki.deleted_notes, [[1700000001]])
+        self.assertEqual(self.window.expression_entry.get_text(), "中国人")
+        self.assertEqual(_get_text(self.window.sentence_view), "私は<b>中国人</b>です。")
+        self.window.keep_sentence_btn.set_active(False)
+
+        # 2) English mode: restores language_mode, POS, sentence translation, and English deck
+        self.window.set_language_mode("en")
+        self.window.expression_entry.set_text("ephemeral")
+        self.window.reading_entry.set_text("/ɪˈfemərəl/")
+        self.window.pos_entry.set_text("adj.")
+        _set_text(self.window.main_def_view, "短暂的")
+        _set_text(self.window.sentence_view, "Fame is <b>ephemeral</b>.")
+        self.window.sentence_translation_entry.set_text("名声是短暂的。")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.anki.added_notes), 2)
+
+        self.window.set_language_mode("ja")  # even if switched away before undo
+        self.assertTrue(self.window.trigger_undo_last_add())
+        self.assertEqual(self.anki.deleted_notes[-1], [1700000002])
+        self.assertEqual(self.window.get_language_mode(), "en")
+        self.assertEqual(self.window.expression_entry.get_text(), "ephemeral")
+        self.assertEqual(self.window.pos_entry.get_text(), "adj.")
+        self.assertEqual(self.window.sentence_translation_entry.get_text(), "名声是短暂的。")
+
+    def test_undo_toast_expected_note_id_and_delete_failure_preserves_stack(self) -> None:
+        # Add two notes
+        self.window.expression_entry.set_text("第一")
+        self.window.trigger_add_to_anki()
+        self.window.expression_entry.set_text("第二")
+        self.window.trigger_add_to_anki()
+        self.assertEqual(len(self.window._anki_undo_stack), 2)
+
+        # Undo second note via Ctrl+Z
+        self.assertTrue(self.window.trigger_undo_last_add())
+        self.assertEqual(self.anki.deleted_notes, [[1700000002]])
+        self.assertEqual(self.window.expression_entry.get_text(), "第二")
+
+        # Clicking stale toast button for note #2 must NOT delete note #1
+        self.assertFalse(self.window.trigger_undo_last_add(expected_note_id=1700000002))
+        self.assertEqual(self.anki.deleted_notes, [[1700000002]])
+        self.assertEqual(len(self.window._anki_undo_stack), 1)
+
+        # If AnkiConnect delete_notes fails, keep entry in stack and do not overwrite form
+        orig_delete = self.anki.delete_notes
+
+        def _fail_delete(_ids: list[int]) -> None:
+            raise RuntimeError("Failed to connect to AnkiConnect")
+
+        self.anki.delete_notes = _fail_delete  # type: ignore[method-assign]
+        try:
+            self.window.trigger_undo_last_add()
+        finally:
+            self.anki.delete_notes = orig_delete  # type: ignore[method-assign]
+
+        self.assertEqual(len(self.window._anki_undo_stack), 1)
+        self.assertEqual(self.window._anki_undo_stack[0].note_id, 1700000001)
+        self.assertEqual(self.window.expression_entry.get_text(), "第二")
+        self.assertTrue(self.window.undo_btn.get_visible())
+        self.assertTrue(self.window.undo_btn.get_sensitive())
+
+        # Retry succeeds once AnkiConnect recovers
+        self.assertTrue(self.window.trigger_undo_last_add())
+        self.assertEqual(self.anki.deleted_notes[-1], [1700000001])
+        self.assertEqual(self.window.expression_entry.get_text(), "第一")
+        self.assertFalse(self.window.undo_btn.get_visible())
 
     @staticmethod
     def _run_sync(fn, ok=None, err=None):

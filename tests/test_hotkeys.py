@@ -132,13 +132,17 @@ class TestHotkeysAndShortcuts(unittest.TestCase):
             # SettingsWindow shortcut editing persists to config and reloads MainWindow tooltips
             sw = SettingsWindow(services=services, transient_for=win)
             try:
+                self.assertEqual(sw._shortcut_values.get("shortcut_undo_add"), "<Control>z")
                 sw._shortcut_values["shortcut_clear"] = "<Control>BackSpace"
+                sw._shortcut_values["shortcut_undo_add"] = "<Control><Shift>z"
                 sw._shortcut_values["global_shortcut_clipboard_text"] = "<Super>c"
                 updated = sw.apply_to_config()
                 self.assertEqual(updated.shortcut_clear, "<Control>BackSpace")
+                self.assertEqual(updated.shortcut_undo_add, "<Control><Shift>z")
                 self.assertEqual(updated.global_shortcut_clipboard_text, "<Super>c")
                 win.reload_shortcuts()
                 self.assertIn("Ctrl+Backspace", win.clear_btn.get_tooltip_text() or "")
+                self.assertIn("Ctrl+Shift+Z", win.undo_btn.get_tooltip_text() or "")
             finally:
                 sw.destroy()
         finally:

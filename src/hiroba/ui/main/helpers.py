@@ -69,6 +69,54 @@ def _set_text(text_view: Gtk.TextView, text: str) -> None:
 
 
 @dataclass
+class _AddedNoteUndoEntry:
+    """Snapshot of a submitted card and Anki note ID so Ctrl+Z can delete & restore it."""
+
+    note_id: int
+    display_expr: str
+    expression: str
+    reading: str
+    furigana: str
+    furigana_manual: bool
+    pitch_text: str
+    pitch_position_html: str
+    pitch_categories: str
+    pitch_is_verb_or_adj: bool
+    pitch_badge_text: str
+    pitch_badge_tooltip: str
+    pitch_badge_visible: bool
+    frequency_html: str
+    freq_sort: str
+    freq_badge_text: str
+    freq_badge_tooltip: str
+    freq_badge_visible: bool
+    pos: str
+    main_definition: str
+    sentence: str
+    sentence_furigana: str
+    sentence_translation: str
+    glossary: str
+    hint: str
+    misc_info: str
+    tags_text: str
+    card_type: CardType
+    deck_name: str
+    language_mode: str
+    audio_path: str | None = None
+    audio_attached_source: str | None = None
+    audio_attached_expr: str = ""
+    audio_attached_reading: str = ""
+    recorded_audio_path: str | None = None
+    current_audio_source: str = ""
+    audio_source_overridden: bool = False
+    audio_cleared_by_user: bool = False
+    picture_path: str | None = None
+    picture_attach_active: bool = False
+    picture_info_text: str = ""
+    selected_token_range: tuple[int, int] | None = None
+
+
+@dataclass
 class _InFlightAudioFetch:
     """Tracks an active background word-audio fetch so a fast Add can reuse its result."""
 

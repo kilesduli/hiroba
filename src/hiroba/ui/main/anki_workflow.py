@@ -10,8 +10,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib
+from gi.repository import Adw, GLib, Gtk
 
+from hiroba.hotkeys import format_accel_human
 from hiroba.models import (
     CardType,
     LapisNoteDraft,
@@ -24,12 +25,16 @@ from hiroba.services.enrichment import (
     should_auto_translate_sentence,
 )
 from hiroba.ui.main.helpers import (
+    _AddedNoteUndoEntry,
     _InFlightAudioFetch,
     _get_text,
+    _set_text,
 )
 from hiroba.ui.services import safe_build_furigana
 
 logger = logging.getLogger(__name__)
+
+_MAX_ANKI_UNDO_HISTORY = 20
 
 
 class MainWindowAnkiWorkflowMixin:
@@ -349,6 +354,279 @@ class MainWindowAnkiWorkflowMixin:
             ),
         }
 
+    def _current_form_fingerprint(self) -> tuple[str, ...]:
+        """Snapshot of editable text fields used to distinguish post-add state from active editing."""
+        return (
+            self.expression_entry.get_text(),
+            self.reading_entry.get_text(),
+            self.furigana_entry.get_text(),
+            self.pitch_entry.get_text(),
+            self.pos_entry.get_text(),
+            _get_text(self.main_def_view),
+            _get_text(self.sentence_view),
+            self.sentence_furigana_entry.get_text(),
+            self.sentence_translation_entry.get_text(),
+            _get_text(self.glossary_view),
+            self.hint_entry.get_text(),
+            self.misc_info_entry.get_text(),
+        )
+
+    def _is_form_empty(self) -> bool:
+        return not any(part.strip() for part in self._current_form_fingerprint())
+
+    def _is_text_input_focused(self) -> bool:
+        focus = self.get_focus()
+        if focus is None:
+            return False
+        return isinstance(focus, (Gtk.Editable, Gtk.TextView))
+
+    def _sync_undo_button(self) -> None:
+        if not hasattr(self, "undo_btn"):
+            return
+        undo_hint = format_accel_human(getattr(self.config, "shortcut_undo_add", "<Control>z"))
+        hint_suffix = f" ({undo_hint})" if undo_hint != "未设置" else ""
+        if self._anki_undo_stack:
+            latest = self._anki_undo_stack[-1]
+            expr_label = latest.display_expr or f"#{latest.note_id}"
+            self.undo_btn.set_tooltip_text(
+                f"撤销刚添加的「{expr_label}」(#{latest.note_id}){hint_suffix}"
+            )
+            self.undo_btn.set_visible(True)
+            self.undo_btn.set_sensitive(not self._undo_in_flight)
+        else:
+            self.undo_btn.set_tooltip_text(f"撤销刚添加到 Anki 的卡片{hint_suffix}")
+            self.undo_btn.set_visible(False)
+
+    def _snapshot_form_for_undo(self, draft: LapisNoteDraft) -> _AddedNoteUndoEntry:
+        """Capture the full UI form state before submission clears or resets fields."""
+        return _AddedNoteUndoEntry(
+            note_id=0,
+            display_expr=(draft.expression or self.expression_entry.get_text()).strip(),
+            expression=self.expression_entry.get_text(),
+            reading=self.reading_entry.get_text(),
+            furigana=self.furigana_entry.get_text(),
+            furigana_manual=bool(self._furigana_manual),
+            pitch_text=self.pitch_entry.get_text(),
+            pitch_position_html=self._pitch_position_html,
+            pitch_categories=self._pitch_categories,
+            pitch_is_verb_or_adj=bool(self._pitch_is_verb_or_adj),
+            pitch_badge_text=self.pitch_badge.get_text(),
+            pitch_badge_tooltip=self.pitch_badge.get_tooltip_text() or "",
+            pitch_badge_visible=bool(self.pitch_badge.get_visible()),
+            frequency_html=self._frequency_html,
+            freq_sort=self._freq_sort,
+            freq_badge_text=self.freq_badge.get_text(),
+            freq_badge_tooltip=self.freq_badge.get_tooltip_text() or "",
+            freq_badge_visible=bool(self.freq_badge.get_visible()),
+            pos=self.pos_entry.get_text(),
+            main_definition=_get_text(self.main_def_view),
+            sentence=_get_text(self.sentence_view),
+            sentence_furigana=self.sentence_furigana_entry.get_text(),
+            sentence_translation=self.sentence_translation_entry.get_text(),
+            glossary=_get_text(self.glossary_view),
+            hint=self.hint_entry.get_text(),
+            misc_info=self.misc_info_entry.get_text(),
+            tags_text=self.tags_entry.get_text(),
+            card_type=self.get_card_type(),
+            deck_name=self.get_selected_deck(),
+            language_mode=self._language_mode,
+            audio_path=draft.expression_audio_path or self._audio_path,
+            audio_attached_source=self._audio_attached_source,
+            audio_attached_expr=self._audio_attached_expr,
+            audio_attached_reading=self._audio_attached_reading,
+            recorded_audio_path=self._recorded_audio_path,
+            current_audio_source=self._current_audio_source,
+            audio_source_overridden=bool(self._audio_source_overridden),
+            audio_cleared_by_user=bool(self._audio_cleared_by_user),
+            picture_path=self._picture_path,
+            picture_attach_active=bool(self.picture_attach_check.get_active()),
+            picture_info_text=self.picture_info_label.get_text(),
+            selected_token_range=self._selected_token_range,
+        )
+
+    def _restore_undo_entry(self, entry: _AddedNoteUndoEntry) -> None:
+        """Restore the UI form state captured in ``entry`` after deleting the Anki note."""
+        self._tasks.invalidate("lookup")
+        self._tasks.invalidate("llm")
+        self._tasks.invalidate("audio")
+        self._tasks.invalidate("dup")
+        if self._dup_timeout_id is not None:
+            GLib.source_remove(self._dup_timeout_id)
+            self._dup_timeout_id = None
+        if self._sentence_token_timeout_id is not None:
+            GLib.source_remove(self._sentence_token_timeout_id)
+            self._sentence_token_timeout_id = None
+
+        self._post_add_form_fingerprint = None
+        self._last_lookup = None
+        self._sense_pick_buttons.clear()
+        self._duplicate_note_ids = []
+        self._duplicate_allow_auto = False
+        self.dup_badge.set_visible(False)
+        self.lookup_revealer.set_reveal_child(False)
+        self._inflight_audio_fetch = None
+
+        self.set_language_mode(entry.language_mode, sync_deck=False)
+        self.expression_entry.set_text(entry.expression)
+        if self._language_mode != entry.language_mode:
+            self.set_language_mode(entry.language_mode, sync_deck=False)
+        self.set_selected_deck(entry.deck_name)
+        self.set_card_type(entry.card_type)
+
+        self._set_reading_programmatic(entry.reading, auto=False)
+        self._set_furigana_programmatic(entry.furigana, manual=entry.furigana_manual)
+
+        self._pitch_position_html = entry.pitch_position_html
+        self._pitch_categories = entry.pitch_categories
+        self._pitch_is_verb_or_adj = entry.pitch_is_verb_or_adj
+        self._updating_pitch = True
+        try:
+            self.pitch_entry.set_text(entry.pitch_text)
+        finally:
+            self._updating_pitch = False
+        self.pitch_badge.set_text(entry.pitch_badge_text)
+        self.pitch_badge.set_tooltip_text(entry.pitch_badge_tooltip or None)
+        self.pitch_badge.set_visible(entry.pitch_badge_visible and entry.language_mode != "en")
+
+        self._frequency_html = entry.frequency_html
+        self._freq_sort = entry.freq_sort
+        self.freq_badge.set_text(entry.freq_badge_text)
+        self.freq_badge.set_tooltip_text(entry.freq_badge_tooltip or None)
+        self.freq_badge.set_visible(entry.freq_badge_visible)
+
+        self.pos_entry.set_text(entry.pos)
+        _set_text(self.main_def_view, entry.main_definition)
+
+        self._set_sentence_programmatic(entry.sentence)
+        if entry.sentence.strip():
+            self.refresh_sentence_tokens(entry.sentence)
+            if entry.selected_token_range is not None:
+                lo, hi = entry.selected_token_range
+                if 0 <= lo <= hi < len(self._sentence_tokens):
+                    self._set_active_token_range((lo, hi))
+        else:
+            self._clear_sentence_tokens()
+
+        self.sentence_furigana_entry.set_text(entry.sentence_furigana)
+        self.sentence_translation_entry.set_text(entry.sentence_translation)
+        _set_text(self.glossary_view, entry.glossary)
+        self.hint_entry.set_text(entry.hint)
+        self.misc_info_entry.set_text(entry.misc_info)
+        self.tags_entry.set_text(entry.tags_text)
+
+        self._recorded_audio_path = entry.recorded_audio_path
+        self._current_audio_source = entry.current_audio_source or self._default_concrete_audio_source()
+        self._audio_source_overridden = entry.audio_source_overridden
+        if entry.audio_path and Path(entry.audio_path).is_file():
+            self.set_audio_attachment(entry.audio_path)
+            self._audio_attached_source = entry.audio_attached_source
+            self._audio_attached_expr = entry.audio_attached_expr
+            self._audio_attached_reading = entry.audio_attached_reading
+        else:
+            self.set_audio_attachment(None)
+        self._audio_cleared_by_user = entry.audio_cleared_by_user
+        self._sync_audio_source_button()
+
+        if entry.picture_path:
+            self.set_picture_attachment(entry.picture_path, detail=entry.picture_info_text)
+            self.picture_attach_check.set_active(entry.picture_attach_active)
+        else:
+            self.set_picture_attachment(None)
+
+        self._schedule_duplicate_check()
+        self.focus_expression()
+
+    def _on_undo_shortcut_activated(self, *, is_ctrl_z: bool = True) -> bool:
+        """Handle the undo-add shortcut, deferring Ctrl+Z to GTK text widgets during text editing."""
+        if not self._anki_undo_stack:
+            if is_ctrl_z and self._is_text_input_focused():
+                return False
+            self.show_toast("没有可撤销的 Anki 制卡记录")
+            return True
+
+        if is_ctrl_z and self._is_text_input_focused():
+            untouched_after_add = (
+                self._post_add_form_fingerprint is not None
+                and self._current_form_fingerprint() == self._post_add_form_fingerprint
+            )
+            if not (untouched_after_add or self._is_form_empty()):
+                return False
+
+        self.trigger_undo_last_add()
+        return True
+
+    def trigger_undo_last_add(self, *, expected_note_id: int | None = None) -> bool:
+        """Delete the most recently added Anki note (or ``expected_note_id``) and restore its form."""
+        if self._undo_in_flight:
+            return False
+
+        if not self._anki_undo_stack:
+            if expected_note_id is None:
+                self.show_toast("没有可撤销的 Anki 制卡记录")
+            return False
+
+        anki = self.services.anki
+        if anki is None:
+            self.show_toast("AnkiConnect 客户端未初始化")
+            return False
+        if not hasattr(anki, "delete_notes"):
+            self.show_toast("当前 Anki 客户端不支持撤销删除")
+            return False
+
+        pop_index: int | None = None
+        if expected_note_id is None:
+            pop_index = len(self._anki_undo_stack) - 1
+        else:
+            for idx in range(len(self._anki_undo_stack) - 1, -1, -1):
+                if self._anki_undo_stack[idx].note_id == expected_note_id:
+                    pop_index = idx
+                    break
+            if pop_index is None:
+                return False
+
+        entry = self._anki_undo_stack.pop(pop_index)
+        note_id = entry.note_id
+        self._undone_note_ids.add(note_id)
+        self._tasks.invalidate(f"post_add_audio:{note_id}")
+        self._tasks.invalidate(f"post_add_pitch:{note_id}")
+        self._tasks.invalidate(f"post_add_tr:{note_id}")
+
+        self._undo_in_flight = True
+        self._sync_undo_button()
+        self._set_busy(True, f"正在撤销 #{note_id}...")
+
+        def _work() -> None:
+            anki.delete_notes([note_id])
+
+        def _ok(_res: Any) -> None:
+            self._undo_in_flight = False
+            self._restore_undo_entry(entry)
+            self._sync_undo_button()
+            label = f"「{entry.display_expr}」" if entry.display_expr else ""
+            self._set_busy(False, f"已撤销添加 {label} (#{note_id})".strip())
+            self.show_toast(f"↩ 已从 Anki 撤销{label} (#{note_id})，已恢复表单")
+
+        def _err(exc: Exception) -> None:
+            self._undo_in_flight = False
+            self._undone_note_ids.discard(note_id)
+            insert_at = min(pop_index, len(self._anki_undo_stack))
+            self._anki_undo_stack.insert(insert_at, entry)
+            self._sync_undo_button()
+            msg = str(exc)
+            low_msg = msg.lower()
+            if any(k in low_msg for k in ("failed to connect", "connection refused", "timed out")):
+                self.set_anki_status(False, detail=msg)
+            self._set_busy(False, "撤销失败")
+            self.show_toast(f"撤销失败: {msg}", timeout=5)
+
+        def _discard() -> None:
+            self._undo_in_flight = False
+            self._sync_undo_button()
+            self._set_busy(False)
+
+        self._tasks.submit(_work, _ok, _err, key="undo_add_note", on_discard=_discard)
+        return True
+
     def _submit_draft_to_anki(self, draft: LapisNoteDraft, *, allow_duplicate: bool = False) -> None:
         anki = self.services.anki
         if anki is None:
@@ -365,6 +643,7 @@ class MainWindowAnkiWorkflowMixin:
         ):
             draft.expression_audio_path = self._audio_path
 
+        undo_snapshot = self._snapshot_form_for_undo(draft)
         pending_audio_ctx = self._capture_pending_audio_context(draft)
 
         self.add_btn.set_sensitive(False)
@@ -377,17 +656,43 @@ class MainWindowAnkiWorkflowMixin:
             self.add_btn.set_sensitive(True)
             if not self._anki_connected:
                 self.set_anki_status(True, version=self._anki_version)
+            undo_snapshot.note_id = note_id
+            self._undone_note_ids.discard(note_id)
+            self._anki_undo_stack.append(undo_snapshot)
+            if len(self._anki_undo_stack) > _MAX_ANKI_UNDO_HISTORY:
+                del self._anki_undo_stack[:-_MAX_ANKI_UNDO_HISTORY]
+
+            undo_hint = format_accel_human(getattr(self.config, "shortcut_undo_add", "<Control>z"))
+            btn_lbl = f"撤销 ({undo_hint})" if undo_hint != "未设置" else "撤销"
             self._set_busy(False, f"已添加 #{note_id}")
-            self.show_toast(f"✓ 已添加到 Anki (#{note_id})")
+            self.show_toast(
+                f"✓ 已添加到 Anki (#{note_id})",
+                timeout=5,
+                button_label=btn_lbl,
+                on_button_clicked=lambda nid=note_id: self.trigger_undo_last_add(
+                    expected_note_id=nid
+                ),
+            )
             if self.keep_sentence_btn.get_active() and _get_text(self.sentence_view).strip():
                 plain_sent = strip_bold_tags(_get_text(self.sentence_view))
                 self._clear_word_fields()
                 self._set_sentence_programmatic(plain_sent)
                 self._sync_sentence_furigana(plain_sent)
                 self._set_active_token_range(None)
-                self.status_label.set_text(f"已添加 #{note_id}（已保留例句，可继续点选下一个词）")
+                self.status_label.set_text(
+                    f"已添加 #{note_id}（已保留例句，{undo_hint} 可撤销）"
+                    if undo_hint != "未设置"
+                    else f"已添加 #{note_id}（已保留例句，可继续点选下一个词）"
+                )
             else:
                 self.clear_fields()
+                self.status_label.set_text(
+                    f"已添加 #{note_id}（{undo_hint} 可撤销）"
+                    if undo_hint != "未设置"
+                    else f"已添加 #{note_id}"
+                )
+            self._post_add_form_fingerprint = self._current_form_fingerprint()
+            self._sync_undo_button()
             self._maybe_post_add_audio(note_id, draft, pending_audio_ctx)
             self._maybe_post_add_llm_pitch(note_id, draft)
             self._maybe_post_add_llm_sentence_translation(note_id, draft)
@@ -467,6 +772,8 @@ class MainWindowAnkiWorkflowMixin:
         try_mdx = bool(expr) and (req_source == "mdx" or not source_overridden)
 
         def _work() -> tuple[str, str, str] | None:
+            if note_id in self._undone_note_ids:
+                return None
             audio_path: Path | None = None
             actual_source = ""
             if inflight is not None and inflight.path is not None and Path(inflight.path).is_file():
@@ -490,7 +797,7 @@ class MainWindowAnkiWorkflowMixin:
                     audio_path = Path(resolved)
                     actual_source = src
 
-            if audio_path is None:
+            if audio_path is None or note_id in self._undone_note_ids:
                 return None
 
             attached = attach_audio_to_anki_note(
@@ -506,7 +813,7 @@ class MainWindowAnkiWorkflowMixin:
             return audio_field, stored, actual_source
 
         def _ok(res: tuple[str, str, str] | None) -> None:
-            if not res:
+            if not res or note_id in self._undone_note_ids:
                 return
             audio_field, stored, actual_source = res
             logger.info(
@@ -521,12 +828,20 @@ class MainWindowAnkiWorkflowMixin:
                 self.show_toast(f"✓ 已为「{expr or reading}」自动补充发音")
 
         def _err(exc: Exception) -> None:
+            if note_id in self._undone_note_ids:
+                return
             logger.warning("[音频补充] 卡片 #%d (%s) 音频获取或回写失败: %s", note_id, expr or reading, exc)
 
+        task_key = f"post_add_audio:{note_id}"
         if inflight is not None:
-            inflight.add_done_callback(lambda _inf: self._tasks.submit(_work, _ok, _err))
+            def _on_inflight_done(_inf: _InFlightAudioFetch) -> None:
+                if self._destroyed or note_id in self._undone_note_ids:
+                    return
+                self._tasks.submit(_work, _ok, _err, key=task_key)
+
+            inflight.add_done_callback(_on_inflight_done)
         else:
-            self._tasks.submit(_work, _ok, _err)
+            self._tasks.submit(_work, _ok, _err, key=task_key)
 
     def _is_llm_configured(self) -> bool:
         from hiroba.services.card_builder import is_llm_configured
@@ -557,6 +872,8 @@ class MainWindowAnkiWorkflowMixin:
         from hiroba.services.enrichment import enrich_note_pitch
 
         def _work() -> tuple[str, str] | None:
+            if note_id in self._undone_note_ids:
+                return None
             pitch_html, pitch_cat = enrich_note_pitch(
                 note_id=note_id,
                 draft=draft,
@@ -566,7 +883,7 @@ class MainWindowAnkiWorkflowMixin:
             return (pitch_html, pitch_cat) if pitch_html else None
 
         def _ok(res: tuple[str, str] | None) -> None:
-            if not res:
+            if not res or note_id in self._undone_note_ids:
                 return
             pitch_html, pitch_cat = res
             logger.info(
@@ -579,9 +896,11 @@ class MainWindowAnkiWorkflowMixin:
             self.show_toast(f"✓ 已为「{expr}」自动补充声调")
 
         def _err(exc: Exception) -> None:
+            if note_id in self._undone_note_ids:
+                return
             logger.warning("[声调补充] 卡片 #%d (%s) 声调分析或回写失败: %s", note_id, expr, exc)
 
-        self._tasks.submit(_work, _ok, _err)
+        self._tasks.submit(_work, _ok, _err, key=f"post_add_pitch:{note_id}")
 
     def _maybe_post_add_llm_sentence_translation(self, note_id: int, draft: LapisNoteDraft) -> None:
         """Asynchronously translate a whole-sentence card (no target word selected) and patch Anki."""
@@ -604,6 +923,8 @@ class MainWindowAnkiWorkflowMixin:
         target_lang = (self.config.llm_target_lang or "简体中文").strip()
 
         def _work() -> str | None:
+            if note_id in self._undone_note_ids:
+                return None
             tr = enrich_note_sentence_translation(
                 note_id=note_id,
                 draft=draft,
@@ -614,16 +935,18 @@ class MainWindowAnkiWorkflowMixin:
             return tr or None
 
         def _ok(tr: str | None) -> None:
-            if not tr:
+            if not tr or note_id in self._undone_note_ids:
                 return
             logger.info("[整句翻译] 已为卡片 #%d 回写翻译: %s", note_id, tr)
             preview = tr[:24] + ("…" if len(tr) > 24 else "")
             self.show_toast(f"✓ 已为整句卡自动补充翻译: {preview}")
 
         def _err(exc: Exception) -> None:
+            if note_id in self._undone_note_ids:
+                return
             logger.warning("[整句翻译] 卡片 #%d 翻译或回写失败: %s", note_id, exc)
 
-        self._tasks.submit(_work, _ok, _err)
+        self._tasks.submit(_work, _ok, _err, key=f"post_add_tr:{note_id}")
 
     def _prompt_force_duplicate(
         self,

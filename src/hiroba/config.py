@@ -103,6 +103,7 @@ class AppConfig:
     # In-window keyboard shortcuts (GTK accelerator format)
     shortcut_clear: str = "<Alt>r"
     shortcut_add_note: str = "<Control>Return"
+    shortcut_undo_add: str = "<Control>z"
     shortcut_focus_expr: str = "<Control>l"
     shortcut_llm_analyze: str = "<Control><Shift>a"
     shortcut_ocr_screenshot: str = "<Control><Shift>s"

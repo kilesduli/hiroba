@@ -45,6 +45,7 @@ class SettingsShortcutsMixin:
         ("shortcut_clear", "清空当前卡片", "一键清空词条、读音、释义、例句与附件"),
         ("shortcut_clipboard_text", "剪贴板文本取词", "读取剪贴板文字并自动查词"),
         ("shortcut_add_note", "添加到 Anki", "提交当前 Lapis 卡片到 Anki"),
+        ("shortcut_undo_add", "撤销添加到 Anki", "删除刚添加到 Anki 的卡片并恢复表单内容"),
         ("shortcut_focus_expr", "聚焦词条输入框", "快速回到词条输入框继续输入"),
         ("shortcut_llm_analyze", "AI 补全读音与释义", "调用 LLM 接口解析当前词条/句子"),
         ("shortcut_ocr_screenshot", "区域截图 OCR", "框选屏幕区域并执行 OCR 识别"),

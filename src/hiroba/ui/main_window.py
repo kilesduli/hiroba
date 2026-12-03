@@ -10,7 +10,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 from hiroba.hotkeys import format_accel_human
 from hiroba.models import (
@@ -22,6 +22,7 @@ from hiroba.models import (
 from hiroba.ui.async_runner import AsyncTaskRunner
 from hiroba.ui.main import (
     CARD_TYPE_ITEMS,
+    _AddedNoteUndoEntry,
     _InFlightAudioFetch,
     MainWindowAnkiWorkflowMixin,
     MainWindowAudioMixin,
@@ -128,6 +129,10 @@ class MainWindow(
         self._anki_poll_timeout_id: int | None = None
         self._anki_poll_in_flight: bool = False
         self._anki_decks_loaded: bool = False
+        self._anki_undo_stack: list[_AddedNoteUndoEntry] = []
+        self._undone_note_ids: set[int] = set()
+        self._post_add_form_fingerprint: tuple[str, ...] | None = None
+        self._undo_in_flight: bool = False
 
         # Window geometry & styling
         self.set_title("Hiroba")
@@ -151,8 +156,23 @@ class MainWindow(
             self.refresh_anki_status()
             self._start_anki_status_polling()
 
+    @staticmethod
+    def _is_ctrl_z_accel(accel: str) -> bool:
+        """Return True when ``accel`` is plain Ctrl+Z (which overlaps GTK text-entry undo)."""
+        raw = (accel or "").strip()
+        if not raw:
+            return False
+        ok, keyval, mods = Gtk.accelerator_parse(raw)
+        if not ok or keyval == 0:
+            return False
+        return (
+            Gdk.keyval_to_lower(keyval) == Gdk.KEY_z
+            and mods == Gdk.ModifierType.CONTROL_MASK
+        )
+
     def _setup_shortcuts(self) -> None:
         self._shortcut_controller: Gtk.ShortcutController | None = None
+        self._undo_shortcut_controller: Gtk.ShortcutController | None = None
         self.reload_shortcuts()
 
     def reload_shortcuts(self) -> None:
@@ -160,6 +180,9 @@ class MainWindow(
         if self._shortcut_controller is not None:
             self.remove_controller(self._shortcut_controller)
             self._shortcut_controller = None
+        if self._undo_shortcut_controller is not None:
+            self.remove_controller(self._undo_shortcut_controller)
+            self._undo_shortcut_controller = None
 
         controller = Gtk.ShortcutController()
         controller.set_scope(Gtk.ShortcutScope.MANAGED)
@@ -193,6 +216,26 @@ class MainWindow(
         self._shortcut_controller = controller
         self.add_controller(controller)
 
+        # Bind post-add undo in CAPTURE phase so Ctrl+Z works right after adding to Anki
+        # (even while focus is on expression_entry), while returning False to let GTK handle
+        # normal text editing undo whenever the user is editing text.
+        undo_raw = (getattr(self.config, "shortcut_undo_add", "<Control>z") or "").strip()
+        if undo_raw:
+            undo_trigger = Gtk.ShortcutTrigger.parse_string(undo_raw)
+            if undo_trigger is not None:
+                undo_ctrl = Gtk.ShortcutController()
+                undo_ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+                undo_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                is_ctrl_z = self._is_ctrl_z_accel(undo_raw)
+                undo_action = Gtk.CallbackAction.new(
+                    lambda _w, _a, cz=is_ctrl_z: bool(
+                        self._on_undo_shortcut_activated(is_ctrl_z=cz)
+                    )
+                )
+                undo_ctrl.add_shortcut(Gtk.Shortcut.new(undo_trigger, undo_action))
+                self._undo_shortcut_controller = undo_ctrl
+                self.add_controller(undo_ctrl)
+
         # Keep button tooltips synchronized with current shortcuts
         clear_hint = format_accel_human(self.config.shortcut_clear)
         add_hint = format_accel_human(self.config.shortcut_add_note)
@@ -209,6 +252,8 @@ class MainWindow(
             self.screenshot_ocr_btn.set_tooltip_text(f"区域截图 OCR 取词/取句 ({ocr_s_hint})")
         if hasattr(self, "clipboard_ocr_btn"):
             self.clipboard_ocr_btn.set_tooltip_text(f"剪贴板图片 OCR ({ocr_c_hint})")
+        if hasattr(self, "undo_btn"):
+            self._sync_undo_button()
 
     def _apply_initial_config(self) -> None:
         try:
@@ -269,10 +314,22 @@ class MainWindow(
         self.expression_entry.grab_focus()
         self.expression_entry.select_region(0, -1)
 
-    def show_toast(self, message: str, timeout: int = 3) -> None:
+    def show_toast(
+        self,
+        message: str,
+        timeout: int = 3,
+        *,
+        button_label: str | None = None,
+        on_button_clicked: Callable[[], Any] | None = None,
+    ) -> Adw.Toast:
         toast = Adw.Toast.new(message)
         toast.set_timeout(timeout)
+        if button_label:
+            toast.set_button_label(button_label)
+            if on_button_clicked is not None:
+                toast.connect("button-clicked", lambda *_args: on_button_clicked())
         self.toast_overlay.add_toast(toast)
+        return toast
 
     def _set_busy(self, busy: bool, message: str | None = None) -> None:
         self._busy_count = max(0, self._busy_count + (1 if busy else -1))
