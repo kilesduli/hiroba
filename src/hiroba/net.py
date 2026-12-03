@@ -6,9 +6,10 @@ import ipaddress
 import logging
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 from urllib.parse import urlparse
 
 import requests
@@ -17,6 +18,8 @@ from requests.adapters import HTTPAdapter
 logger = logging.getLogger(__name__)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
 
 
 def is_local_url(url: str) -> bool:
@@ -73,6 +76,56 @@ def create_http_session(pool_maxsize: int = 8) -> requests.Session:
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session
+
+
+class PooledHttpClient:
+    """Closeable pooled HTTP client that preserves ``requests.get/post`` monkeypatch hooks."""
+
+    def __init__(self, *, pool_maxsize: int = 4) -> None:
+        self._pool_maxsize = pool_maxsize
+        self._lock = threading.Lock()
+        self._session: requests.Session | None = create_http_session(pool_maxsize=pool_maxsize)
+        self._closed = False
+
+    def _get_session(self) -> requests.Session:
+        with self._lock:
+            if self._session is None:
+                self._session = create_http_session(pool_maxsize=self._pool_maxsize)
+                self._closed = False
+            return self._session
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def get(self, url: str, **kwargs: Any) -> requests.Response:
+        if requests.get is not _ORIG_REQUESTS_GET:
+            return requests.get(url, **kwargs)
+        return self._get_session().get(url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> requests.Response:
+        if requests.post is not _ORIG_REQUESTS_POST:
+            return requests.post(url, **kwargs)
+        return self._get_session().post(url, **kwargs)
+
+    def close(self) -> None:
+        """Close the underlying pooled ``requests.Session`` (idempotent)."""
+        with self._lock:
+            session = self._session
+            self._session = None
+            self._closed = True
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __enter__(self) -> "PooledHttpClient":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> Path:

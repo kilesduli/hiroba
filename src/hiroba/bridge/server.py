@@ -74,6 +74,7 @@ def _enrich_lookup_payload(
     payload: dict[str, Any],
     *,
     sentence: str = "",
+    use_external_tagger: bool = True,
 ) -> dict[str, Any]:
     """Attach unified parser summaries & contextual POS so browser matches Hiroba 1:1."""
     from hiroba.formatting import summarize_compound_result, summarize_entry_text
@@ -85,7 +86,11 @@ def _enrich_lookup_payload(
         deduped_dicts: list[dict[str, Any]] = []
         seen_keys: set[tuple[str, str]] = set()
         for entry, item in zip(result.exact_entries, exact_dicts):
-            summary = summarize_entry_text(entry, sentence=sent)
+            summary = summarize_entry_text(
+                entry,
+                sentence=sent,
+                use_external_tagger=use_external_tagger,
+            )
             item["summary"] = summary
             item["clean_lines"] = [ln for ln in summary.splitlines() if ln.strip()]
             if detect_language(entry.expression) == "en":
@@ -93,6 +98,7 @@ def _enrich_lookup_payload(
                     [entry],
                     word=entry.expression,
                     sentence=sent,
+                    use_external_tagger=use_external_tagger,
                 )
             else:
                 item["pos"] = ""
@@ -109,7 +115,9 @@ def _enrich_lookup_payload(
 
     if result.exact_entries and not result.is_compound_fallback:
         payload["summary_definition"] = summarize_entry_text(
-            result.exact_entries[0], sentence=sent
+            result.exact_entries[0],
+            sentence=sent,
+            use_external_tagger=use_external_tagger,
         )
     elif result.components:
         payload["summary_definition"] = summarize_compound_result(result)
@@ -125,12 +133,13 @@ class BridgeServer:
         self,
         host: str = "127.0.0.1",
         port: int = 18765,
-        lookup_fn: Callable[[str], LookupResult] | None = None,
+        lookup_fn: Callable[..., LookupResult] | None = None,
         on_capture: Callable[[CapturePayload], None] | None = None,
         on_quick_add: Callable[[CapturePayload], dict[str, Any]] | None = None,
         lookup_prefix_fn: Callable[[str, int], LookupResult] | None = None,
         on_action: Callable[[str], bool] | None = None,
         auth_token: str = "",
+        use_english_pos_tagger_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.host = host
         self._requested_port = int(port)
@@ -140,6 +149,7 @@ class BridgeServer:
         self.on_quick_add = on_quick_add
         self.on_action = on_action
         self.auth_token = (auth_token or "").strip()
+        self.use_english_pos_tagger_fn = use_english_pos_tagger_fn
 
         self._server: _ReusableThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -218,13 +228,16 @@ class BridgeServer:
             def _send_json(self, status: int, data: dict[str, Any]) -> None:
                 body = json.dumps(data, ensure_ascii=False).encode("utf-8")
                 self.close_connection = True
-                self.send_response(status)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    logger.debug("bridge client disconnected while sending HTTP %s", status)
 
             def _read_json_body(self) -> dict[str, Any] | None:
                 raw_len = self.headers.get("Content-Length")
@@ -291,10 +304,23 @@ class BridgeServer:
                         result = bridge.lookup_prefix_fn(text, offset)
                     else:
                         assert bridge.lookup_fn is not None
-                        result = bridge.lookup_fn(query)
+                        try:
+                            result = bridge.lookup_fn(query, sentence=sentence)
+                        except TypeError:
+                            result = bridge.lookup_fn(query)
                     payload = result.to_dict() if hasattr(result, "to_dict") else dict(result)
                     if isinstance(result, LookupResult):
-                        payload = _enrich_lookup_payload(result, payload, sentence=sentence)
+                        use_ext_tagger = (
+                            bool(bridge.use_english_pos_tagger_fn())
+                            if bridge.use_english_pos_tagger_fn is not None
+                            else True
+                        )
+                        payload = _enrich_lookup_payload(
+                            result,
+                            payload,
+                            sentence=sentence,
+                            use_external_tagger=use_ext_tagger,
+                        )
                     self._send_json(HTTPStatus.OK, payload)
                 except Exception as exc:
                     logger.exception("Bridge /api/lookup error")
@@ -307,11 +333,14 @@ class BridgeServer:
                 if not self._check_origin():
                     return
                 self.close_connection = True
-                self.send_response(HTTPStatus.NO_CONTENT)
-                self._send_cors_headers()
-                self.send_header("Content-Length", "0")
-                self.send_header("Connection", "close")
-                self.end_headers()
+                try:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self._send_cors_headers()
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    logger.debug("bridge client disconnected during OPTIONS preflight")
 
             def do_GET(self) -> None:  # noqa: N802
                 if not self._check_origin():
@@ -322,7 +351,12 @@ class BridgeServer:
                 if path == "/api/health":
                     self._send_json(
                         HTTPStatus.OK,
-                        {"ok": True, "app": "hiroba", "version": __version__},
+                        {
+                            "ok": True,
+                            "app": "hiroba",
+                            "version": __version__,
+                            "auth_required": bool(bridge.auth_token),
+                        },
                     )
                     return
 

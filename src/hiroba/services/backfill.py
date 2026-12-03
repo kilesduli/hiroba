@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from hiroba.formatting import (
+    is_japanese_verb_or_adj_entry,
     safe_format_pitch_fields,
     safe_parse_pitch_hint,
 )
@@ -34,7 +35,13 @@ def backfill_hiroba_pitch_and_audio(
 ) -> dict[str, Any]:
     """Backfill missing PitchPosition/PitchCategories and/or word audio for Hiroba-mined cards."""
     from hiroba.language import detect_language
-    from hiroba.models import strip_bold_tags
+    from hiroba.models import (
+        HIROBA_ENGLISH_SCHEMA,
+        LAPIS_SCHEMA,
+        NoteModelSchema,
+        resolve_note_schema,
+        strip_bold_tags,
+    )
     from hiroba.yomitan.furigana import furigana_to_reading
 
     raw_models: list[str] = []
@@ -79,7 +86,7 @@ def backfill_hiroba_pitch_and_audio(
 
     infos = anki.notes_info(note_ids)
 
-    candidates: list[tuple[int, str, str, str, str, str, str, bool, bool]] = []
+    candidates: list[tuple[int, str, NoteModelSchema, str, str, str, str, str, bool, bool]] = []
     skipped = 0
     for info in infos:
         nid = int(info.get("noteId", 0))
@@ -87,29 +94,34 @@ def backfill_hiroba_pitch_and_audio(
         fields = info.get("fields") or {}
 
         def _fval(name: str) -> str:
+            if not name:
+                return ""
             obj = fields.get(name)
             if isinstance(obj, dict):
                 return str(obj.get("value") or "").strip()
             return str(obj or "").strip()
 
-        if _fval("IsSentenceCard"):
-            skipped += 1
-            continue
-
-        if "Word" in fields:
-            expr_field = "Word"
-        elif "Expression" in fields:
-            expr_field = "Expression"
+        if HIROBA_ENGLISH_SCHEMA.expression_field in fields:
+            schema = HIROBA_ENGLISH_SCHEMA
+        elif LAPIS_SCHEMA.expression_field in fields:
+            schema = LAPIS_SCHEMA
         else:
+            schema = resolve_note_schema("", note_model)
+            if schema.expression_field not in fields:
+                skipped += 1
+                continue
+
+        if _fval(schema.is_sentence_card_field):
             skipped += 1
             continue
 
+        expr_field = schema.expression_field
         expr = strip_bold_tags(_fval(expr_field)).strip()
         if not expr:
             skipped += 1
             continue
 
-        lang = "en" if expr_field == "Word" else detect_language(expr)
+        lang = "en" if schema.key == "hiroba_english" else detect_language(expr)
         if lang not in ("ja", "en"):
             skipped += 1
             continue
@@ -118,31 +130,37 @@ def backfill_hiroba_pitch_and_audio(
             skipped += 1
             continue
 
+        pitch_pos_field = schema.pitch_position_field
         needs_pitch = bool(
             backfill_pitch
             and lang == "ja"
-            and "PitchPosition" in fields
-            and not _fval("PitchPosition")
+            and pitch_pos_field
+            and pitch_pos_field in fields
+            and not _fval(pitch_pos_field)
         )
-        audio_field = (
-            "WordAudio"
-            if "WordAudio" in fields
-            else ("ExpressionAudio" if "ExpressionAudio" in fields else "")
-        )
+        audio_field = ""
+        for cand_audio in (
+            schema.audio_field,
+            HIROBA_ENGLISH_SCHEMA.audio_field,
+            LAPIS_SCHEMA.audio_field,
+        ):
+            if cand_audio and cand_audio in fields:
+                audio_field = cand_audio
+                break
         needs_audio = bool(backfill_audio and audio_field and not _fval(audio_field))
 
         if not needs_pitch and not needs_audio:
             skipped += 1
             continue
 
-        reading = _fval("ExpressionReading") if lang == "ja" else ""
+        reading = _fval(schema.reading_field) if lang == "ja" else ""
         if lang == "ja" and not reading:
-            furi = _fval("ExpressionFurigana")
+            furi = _fval(schema.furigana_field)
             if furi:
                 reading = furigana_to_reading(furi).strip()
-        sentence = strip_bold_tags(_fval("Sentence")).strip()
+        sentence = strip_bold_tags(_fval(schema.sentence_field)).strip()
         candidates.append(
-            (nid, note_model, expr, reading, sentence, lang, audio_field, needs_pitch, needs_audio)
+            (nid, note_model, schema, expr, reading, sentence, lang, audio_field, needs_pitch, needs_audio)
         )
 
     total = len(candidates)
@@ -156,6 +174,7 @@ def backfill_hiroba_pitch_and_audio(
     for idx, (
         nid,
         note_model,
+        schema,
         expr,
         reading,
         sentence,
@@ -189,7 +208,8 @@ def backfill_hiroba_pitch_and_audio(
         if needs_pitch:
             try:
                 pitches = list(getattr(lres, "pitches", None) or [])
-                is_va = False
+                exact_entries = list(getattr(lres, "exact_entries", None) or [])
+                is_va = bool(exact_entries and is_japanese_verb_or_adj_entry(exact_entries[0]))
                 if not pitches and llm is not None:
                     hint, is_va = llm.analyze_pitch(
                         expr,
@@ -208,9 +228,10 @@ def backfill_hiroba_pitch_and_audio(
                         eff_reading,
                         is_verb_or_adj=is_va,
                     )
-                    if pitch_html:
-                        updates["PitchPosition"] = pitch_html
-                        updates["PitchCategories"] = pitch_cat
+                    if pitch_html and schema.pitch_position_field:
+                        updates[schema.pitch_position_field] = pitch_html
+                        if schema.pitch_categories_field:
+                            updates[schema.pitch_categories_field] = pitch_cat
                         got_pitch = True
             except Exception as exc:  # noqa: BLE001
                 card_errors.append(f"pitch: {exc}")

@@ -42,6 +42,13 @@ def resolve_log_level(default: int = logging.INFO) -> int:
     return default
 
 
+class RedactingFormatter(logging.Formatter):
+    """Logging formatter that masks bearer tokens and JSON API secrets."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
 class HirobaLogBuffer(logging.Handler):
     """Thread-safe ring-buffer logging handler powering Hiroba's live Log Viewer."""
 
@@ -50,43 +57,40 @@ class HirobaLogBuffer(logging.Handler):
         self._lock = threading.Lock()
         self._lines: deque[str] = deque(maxlen=maxlen)
         self._listeners: list[Callable[[str], None]] = []
-        self.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+        self.setFormatter(RedactingFormatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+
+    def _format_and_append(
+        self, record: logging.LogRecord
+    ) -> tuple[str | None, list[Callable[[str], None]]]:
+        try:
+            line = self.format(record)
+        except Exception:
+            self.handleError(record)
+            return None, []
+        with self._lock:
+            self._lines.append(line)
+            return line, list(self._listeners)
 
     def handle(self, record: logging.LogRecord) -> bool:
         """Append record under Handler.lock, then notify listeners outside Handler.lock."""
-        rv = self.filter(record)
-        if not rv:
+        if not self.filter(record):
             return False
-        line: str | None = None
-        listeners: list[Callable[[str], None]] = []
         self.acquire()
         try:
-            try:
-                line = redact_secrets(self.format(record))
-            except Exception:
-                self.handleError(record)
-                return True
-            with self._lock:
-                self._lines.append(line)
-                listeners = list(self._listeners)
+            line, listeners = self._format_and_append(record)
         finally:
             self.release()
 
-        for cb in listeners:
-            try:
-                cb(line)
-            except Exception:
-                pass
+        if line is not None:
+            for cb in listeners:
+                try:
+                    cb(line)
+                except Exception:
+                    pass
         return True
 
     def emit(self, record: logging.LogRecord) -> None:
-        try:
-            line = redact_secrets(self.format(record))
-        except Exception:
-            self.handleError(record)
-            return
-        with self._lock:
-            self._lines.append(line)
+        self._format_and_append(record)
 
     def get_lines(self) -> list[str]:
         with self._lock:
@@ -124,7 +128,7 @@ def setup_logging(level: int | None = None) -> HirobaLogBuffer:
     if not _SETUP_DONE or _GLOBAL_LOG_BUFFER not in root.handlers:
         if not root.handlers:
             stream_handler = logging.StreamHandler()
-            stream_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+            stream_handler.setFormatter(RedactingFormatter(LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
             root.addHandler(stream_handler)
         if _GLOBAL_LOG_BUFFER not in root.handlers:
             root.addHandler(_GLOBAL_LOG_BUFFER)
