@@ -1,5 +1,7 @@
 # Hiroba
 
+# ATTENSION: THIS APP IS FULLY VIBED FOR PERSONAL USE. NOT GUARANTEE ANYTHING.
+
 小巧紧凑的 Python GTK4 + Libadwaita Anki 制卡工具，通过 **AnkiConnect** 原生适配 **Lapis** 模板，专为记录**复合词**（如词典里分开的 `中国` + `人` → 整体记录 `中国人` `ちゅうごくじん`）和**完整句子**设计。
 
 ## 核心特性
