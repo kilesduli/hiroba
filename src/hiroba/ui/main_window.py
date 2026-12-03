@@ -10,26 +10,18 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, GLib, Gtk
 
 from hiroba.hotkeys import format_accel_human
 from hiroba.models import (
-    CapturePayload,
     CardType,
-    LLMAnalysisResult,
-    LapisNoteDraft,
     LookupResult,
-    OCRResult,
     PitchAccentEntry,
     SentenceToken,
-    apply_bold_span,
-    strip_bold_tags,
 )
 from hiroba.ui.async_runner import AsyncTaskRunner
 from hiroba.ui.main import (
     CARD_TYPE_ITEMS,
-    QUICK_AUDIO_SOURCES,
-    _CONCRETE_AUDIO_SOURCE_IDS,
     _InFlightAudioFetch,
     MainWindowAnkiWorkflowMixin,
     MainWindowAudioMixin,
@@ -44,13 +36,17 @@ from hiroba.ui.services import (
     UIServices,
     default_run_async,
     safe_build_furigana,
-    safe_format_frequency_fields,
-    safe_format_glossary_html,
     safe_format_pitch_fields,
     safe_parse_pitch_hint,
-    summarize_compound_result,
-    summarize_entry_text,
 )
+
+__all__ = [
+    "CARD_TYPE_ITEMS",
+    "MainWindow",
+    "_get_text",
+    "_set_text",
+    "load_css",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +121,6 @@ class MainWindow(
         self._sentence_token_timeout_id: int | None = None
         self._language_mode: str = "ja"  # "ja" | "en"
         self._settings_window: Any | None = None
-        self._destroyed: bool = False
         self._anki_poll_interval_sec: int = 4
         self._anki_poll_timeout_id: int | None = None
         self._anki_poll_in_flight: bool = False
@@ -159,8 +154,6 @@ class MainWindow(
 
     def reload_shortcuts(self) -> None:
         """Bind or rebind in-window keyboard shortcuts from self.config."""
-        from hiroba.hotkeys import format_accel_human
-
         if self._shortcut_controller is not None:
             self.remove_controller(self._shortcut_controller)
             self._shortcut_controller = None

@@ -4,17 +4,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 import logging
-import threading
-from pathlib import Path
 from typing import Any, Callable
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
-
-from hiroba.ui.main_window import CARD_TYPE_ITEMS
+from gi.repository import Adw, Gdk, GObject, Gtk
 
 logger = logging.getLogger(__name__)
 

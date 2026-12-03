@@ -13,12 +13,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from hiroba.config import AppConfig
+from hiroba.models import CardType
 from hiroba.ui.async_runner import AsyncTaskRunner
-from hiroba.ui.main_window import CARD_TYPE_ITEMS, load_css
+from hiroba.ui.main.helpers import CARD_TYPE_ITEMS, load_css
 from hiroba.ui.services import UIServices, default_run_async
 from hiroba.ui.settings import (
-    LLM_PRESETS,
-    TARGET_LANGUAGES,
     SettingsAnkiLlmMixin,
     SettingsDictionaryMixin,
     SettingsOcrAudioMixin,

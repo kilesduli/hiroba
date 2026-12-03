@@ -4,25 +4,17 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Adw, GLib
 
-from hiroba.hotkeys import format_accel_human
 from hiroba.models import (
-    CapturePayload,
     CardType,
-    LLMAnalysisResult,
     LapisNoteDraft,
-    LookupResult,
-    OCRResult,
-    PitchAccentEntry,
-    SentenceToken,
-    apply_bold_span,
     strip_bold_tags,
 )
 from hiroba.services.enrichment import (
@@ -30,23 +22,10 @@ from hiroba.services.enrichment import (
     resolve_word_audio_file,
 )
 from hiroba.ui.main.helpers import (
-    CARD_TYPE_ITEMS,
-    QUICK_AUDIO_SOURCES,
-    _CONCRETE_AUDIO_SOURCE_IDS,
     _InFlightAudioFetch,
     _get_text,
-    _set_text,
 )
-from hiroba.ui.services import (
-    extract_local_mdx_audio,
-    safe_build_furigana,
-    safe_format_frequency_fields,
-    safe_format_glossary_html,
-    safe_format_pitch_fields,
-    safe_parse_pitch_hint,
-    summarize_compound_result,
-    summarize_entry_text,
-)
+from hiroba.ui.services import safe_build_furigana
 
 logger = logging.getLogger(__name__)
 
