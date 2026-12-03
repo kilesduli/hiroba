@@ -139,22 +139,32 @@
     });
   }
 
+  let activeStorageArea = EXT && EXT.storage && EXT.storage.sync ? "sync" : "local";
+
   async function initSettings() {
     const res = await sendBgMessage({ type: "LAPIS_GET_SETTINGS" });
     if (res && res.ok && res.data) {
       settings = { ...Scanner.DEFAULT_SETTINGS, ...res.data };
+      if (typeof res.storageArea === "string" && res.storageArea) {
+        activeStorageArea = res.storageArea;
+      }
     }
     syncTabBadge();
     if (EXT && EXT.storage && EXT.storage.onChanged) {
-      EXT.storage.onChanged.addListener((changes) => {
+      EXT.storage.onChanged.addListener((changes, areaName) => {
+        if (!changes || typeof changes !== "object") return;
+        if (areaName && areaName !== "sync" && areaName !== "local") return;
+        if (areaName && activeStorageArea && areaName !== activeStorageArea) return;
+        let touched = false;
         for (const [key, change] of Object.entries(changes)) {
-          if (key in settings && change && "newValue" in change) {
+          if (key in Scanner.DEFAULT_SETTINGS && change && "newValue" in change) {
             settings[key] = change.newValue;
+            touched = true;
           }
         }
+        if (!touched) return;
         syncTabBadge();
         if (!isPageActive()) {
-          clearTimeout(hoverTimer);
           hidePopup();
           hideSelectionPill();
           return;
@@ -648,6 +658,11 @@
   }
 
   function hidePopup() {
+    activeLookupSeq += 1;
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
     if (autoCloseTimer) {
       clearTimeout(autoCloseTimer);
       autoCloseTimer = null;
@@ -1081,33 +1096,24 @@
       }
 
       // Pitch & Frequency pills
-      const hasPills = summary.pitches.length > 0 || summary.frequencies.length > 0;
-      if (hasPills) {
+      const pitchBadges = Scanner.collectPitchBadges(summary.pitches, 4);
+      const freqBadges = Scanner.collectFrequencyBadges(summary.frequencies, 4);
+      if (pitchBadges.length > 0 || freqBadges.length > 0) {
         const pills = document.createElement("div");
         pills.className = "lm-pills";
 
-        const seenPitch = new Set();
-        for (const p of summary.pitches.slice(0, 4)) {
-          const label = Scanner.formatPitchLabel(p.position, p.reading || summary.reading);
-          if (!label || seenPitch.has(label)) continue;
-          seenPitch.add(label);
+        for (const badge of pitchBadges) {
           const tag = document.createElement("span");
           tag.className = "lm-pill-tag lm-pill-pitch";
-          tag.textContent = label;
-          if (p.dictionary) tag.title = p.dictionary;
+          tag.textContent = badge.label;
+          if (badge.dictionary) tag.title = badge.dictionary;
           pills.appendChild(tag);
         }
 
-        const seenFreq = new Set();
-        for (const f of summary.frequencies.slice(0, 4)) {
-          const val = f.display_value || (f.value != null ? String(f.value) : "");
-          if (!val) continue;
-          const label = f.dictionary ? `${f.dictionary}: ${val}` : val;
-          if (seenFreq.has(label)) continue;
-          seenFreq.add(label);
+        for (const badge of freqBadges) {
           const tag = document.createElement("span");
           tag.className = "lm-pill-tag lm-pill-freq";
-          tag.textContent = label;
+          tag.textContent = badge.label;
           pills.appendChild(tag);
         }
 
@@ -1151,22 +1157,8 @@
 
           const glossList = document.createElement("ol");
           glossList.className = "lm-gloss-list";
-          let texts = [];
-          if (Array.isArray(entry.clean_lines) && entry.clean_lines.length > 0) {
-            texts = entry.clean_lines;
-          } else if (typeof entry.summary === "string" && entry.summary.trim()) {
-            texts = entry.summary
-              .split(/\r?\n/)
-              .map((s) => s.trim())
-              .filter(Boolean);
-          } else {
-            const rawTexts = Array.isArray(entry.glossary_text) ? entry.glossary_text : [];
-            texts =
-              typeof Scanner.filterCleanGlossaryLines === "function"
-                ? Scanner.filterCleanGlossaryLines(rawTexts, entry.expression || summary.expression)
-                : rawTexts;
-          }
-          for (const g of texts.slice(0, 4)) {
+          const texts = Scanner.extractEntryGlossaryLines(entry, summary.expression, 4);
+          for (const g of texts) {
             const li = document.createElement("li");
             li.textContent = g;
             glossList.appendChild(li);
@@ -1301,7 +1293,7 @@
       mode,
       sentence: sentence || "",
     });
-    if (seq !== activeLookupSeq) return;
+    if (seq !== activeLookupSeq || (response && response.aborted)) return;
     renderLookupPopup(response, queryText, sentence, anchorX, anchorY);
   }
 
@@ -1340,6 +1332,7 @@
       const x = event.clientX;
       const y = event.clientY;
       hoverTimer = setTimeout(() => {
+        hoverTimer = null;
         triggerHoverScan(x, y);
       }, 110);
     },
@@ -1357,17 +1350,22 @@
 
     if (!isPageActive()) return;
 
-    // Shortcut: Alt+L sends selected text immediately
+    // Shortcut: Alt+L sends selected text immediately (matches primary pill button: 词+句 / + 制卡)
     if (event.altKey && !event.ctrlKey && !event.metaKey && event.key && event.key.toLowerCase() === "l") {
       const ctx = getSelectionContext();
       if (ctx && ctx.expression) {
         event.preventDefault();
+        const hasContextSentence = Boolean(
+          ctx.sentence && ctx.sentence.trim() !== ctx.expression.trim()
+        );
+        const cardType = hasContextSentence ? "word_and_sentence" : "vocab";
         const payload = Scanner.buildCapturePayload({
           expression: ctx.expression,
-          sentence: ctx.sentence,
+          sentence: cardType === "vocab" ? "" : ctx.sentence,
           url: ctx.url,
           title: ctx.title,
           isSentence: false,
+          cardType,
         });
         sendCaptureToBridge(payload, null);
       }

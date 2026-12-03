@@ -5,44 +5,70 @@
  */
 "use strict";
 
-const EXT = typeof browser !== "undefined" ? browser : chrome;
+if (typeof importScripts === "function" && !globalThis.LapisTextScanner) {
+  importScripts("text_scanner.js");
+}
 
-const DEFAULT_SETTINGS = {
-  bridgeUrl: "http://127.0.0.1:18765",
-  enabled: true,
-  autoEnableSites: [],
-  hoverModifier: "shift",
-  enableSelectionPill: true,
-  autoCloseAfterCapture: true,
-  scanLength: 24,
-};
+const Scanner =
+  globalThis.LapisTextScanner ||
+  (typeof require === "function" ? require("./text_scanner.js") : null);
+
+const EXT =
+  typeof browser !== "undefined"
+    ? browser
+    : typeof chrome !== "undefined"
+      ? chrome
+      : null;
+
+const DEFAULT_SETTINGS = Scanner
+  ? Scanner.DEFAULT_SETTINGS
+  : {
+      bridgeUrl: "http://127.0.0.1:18765",
+      bridgeToken: "",
+      enabled: true,
+      autoEnableSites: [],
+      hoverModifier: "shift",
+      enableSelectionPill: true,
+      autoCloseAfterCapture: true,
+      scanLength: 24,
+    };
+
+const normalizeBridgeUrl = Scanner
+  ? Scanner.normalizeBridgeUrl
+  : (rawUrl) => rawUrl || DEFAULT_SETTINGS.bridgeUrl;
+
+const parseSiteRules = Scanner
+  ? Scanner.parseSiteRules
+  : (raw) => (Array.isArray(raw) ? raw : []);
 
 const MENU_CAPTURE_SELECTION = "lapis-capture-selection";
 const MENU_CAPTURE_SENTENCE = "lapis-capture-sentence";
-
-function normalizeBridgeUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return DEFAULT_SETTINGS.bridgeUrl;
-  const trimmed = rawUrl.trim().replace(/\/+$/, "");
-  if (!trimmed) return DEFAULT_SETTINGS.bridgeUrl;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return DEFAULT_SETTINGS.bridgeUrl;
-    }
-    return parsed.origin;
-  } catch (_) {
-    return DEFAULT_SETTINGS.bridgeUrl;
-  }
-}
 
 let _preferLocalStorage = false;
 let _cachedSettings = null;
 const _lookupControllersByTab = new Map();
 
 if (EXT && EXT.storage && EXT.storage.onChanged) {
-  EXT.storage.onChanged.addListener(() => {
-    _cachedSettings = null;
+  EXT.storage.onChanged.addListener((_changes, areaName) => {
+    if (!areaName || areaName === "sync" || areaName === "local") {
+      _cachedSettings = null;
+    }
   });
+}
+
+function getStorageAreaName() {
+  if (EXT && EXT.storage) {
+    if (_preferLocalStorage && EXT.storage.local) {
+      return "local";
+    }
+    if (EXT.storage.sync) {
+      return "sync";
+    }
+    if (EXT.storage.local) {
+      return "local";
+    }
+  }
+  return "";
 }
 
 function getStorageArea() {
@@ -99,24 +125,14 @@ function saveSettings(partial) {
     if ("bridgeUrl" in clean) {
       clean.bridgeUrl = normalizeBridgeUrl(clean.bridgeUrl);
     }
+    if ("bridgeToken" in clean) {
+      clean.bridgeToken = typeof clean.bridgeToken === "string" ? clean.bridgeToken.trim() : "";
+    }
     if ("enabled" in clean) {
       clean.enabled = Boolean(clean.enabled);
     }
     if ("autoEnableSites" in clean) {
-      const rawList = Array.isArray(clean.autoEnableSites)
-        ? clean.autoEnableSites
-        : typeof clean.autoEnableSites === "string"
-          ? clean.autoEnableSites.split(/\r?\n/)
-          : [];
-      const seen = new Set();
-      clean.autoEnableSites = [];
-      for (const item of rawList) {
-        if (typeof item !== "string") continue;
-        const trimmed = item.trim();
-        if (!trimmed || trimmed.startsWith("#") || seen.has(trimmed)) continue;
-        seen.add(trimmed);
-        clean.autoEnableSites.push(trimmed);
-      }
+      clean.autoEnableSites = parseSiteRules(clean.autoEnableSites);
     }
     _cachedSettings = null;
     try {
@@ -145,12 +161,44 @@ function saveSettings(partial) {
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const opts = options || {};
+  const callerSignal = opts.signal || null;
+  if (callerSignal && callerSignal.aborted) {
+    return {
+      ok: false,
+      status: 0,
+      offline: false,
+      aborted: true,
+      error: "请求已取消",
+    };
+  }
+
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, timeoutMs);
+
+  let signal = timeoutController.signal;
+  let onCallerAbort = null;
+  if (callerSignal) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+      signal = AbortSignal.any([callerSignal, timeoutController.signal]);
+    } else {
+      const combinedController = new AbortController();
+      onCallerAbort = () => combinedController.abort();
+      const onTimeoutAbort = () => combinedController.abort();
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      timeoutController.signal.addEventListener("abort", onTimeoutAbort, { once: true });
+      signal = combinedController.signal;
+    }
+  }
+
   try {
     const response = await fetch(url, {
-      ...options,
-      signal: controller.signal,
+      ...opts,
+      signal,
     });
     const text = await response.text();
     let data = null;
@@ -171,17 +219,31 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     }
     return { ok: true, status: response.status, data };
   } catch (err) {
-    const isAbort = err && err.name === "AbortError";
+    const isCallerAbort = Boolean(callerSignal && callerSignal.aborted && !timedOut);
+    if (isCallerAbort) {
+      return {
+        ok: false,
+        status: 0,
+        offline: false,
+        aborted: true,
+        error: "请求已取消",
+      };
+    }
+    const isTimeout = timedOut || (err && err.name === "AbortError");
     return {
       ok: false,
       status: 0,
       offline: true,
-      error: isAbort
+      aborted: false,
+      error: isTimeout
         ? "未连接到 Hiroba 桌面端（连接超时，请确认桌面应用已启动）。"
         : "未连接到 Hiroba 桌面端，请确认桌面应用已启动且监听端口正确。",
     };
   } finally {
     clearTimeout(timer);
+    if (callerSignal && onCallerAbort) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
   }
 }
 
@@ -237,19 +299,7 @@ async function callLookup(text, offset, mode, sentence, tabKey) {
     if (controller) {
       opts.signal = controller.signal;
     }
-    let res = await fetchWithTimeout(`${baseUrl}/api/lookup`, opts, 4500);
-    // Fallback to GET /api/lookup?text=... if server only accepts GET
-    if (!res.ok && res.status === 405) {
-      const q = encodeURIComponent(payload.text.slice(payload.offset));
-      const s = payload.sentence ? `&sentence=${encodeURIComponent(payload.sentence)}` : "";
-      const m = `&mode=${encodeURIComponent(payload.mode)}`;
-      res = await fetchWithTimeout(
-        `${baseUrl}/api/lookup?text=${q}${m}${s}`,
-        { method: "GET", headers: buildBridgeHeaders(settings) },
-        4500
-      );
-    }
-    return res;
+    return await fetchWithTimeout(`${baseUrl}/api/lookup`, opts, 4500);
   } finally {
     if (controller && _lookupControllersByTab.get(tabKey) === controller) {
       _lookupControllersByTab.delete(tabKey);
@@ -426,10 +476,14 @@ if (EXT && EXT.runtime && EXT.runtime.onMessage) {
           return callCapture(message.payload || {}, "capture");
         case "LAPIS_QUICK_ADD":
           return callCapture(message.payload || {}, "quick-add");
-        case "LAPIS_GET_SETTINGS":
-          return { ok: true, data: await loadSettings() };
-        case "LAPIS_SAVE_SETTINGS":
-          return { ok: true, data: await saveSettings(message.settings || {}) };
+        case "LAPIS_GET_SETTINGS": {
+          const data = await loadSettings();
+          return { ok: true, data, storageArea: getStorageAreaName() };
+        }
+        case "LAPIS_SAVE_SETTINGS": {
+          const data = await saveSettings(message.settings || {});
+          return { ok: true, data, storageArea: getStorageAreaName() };
+        }
         case "LAPIS_UPDATE_TAB_BADGE": {
           const tabId =
             typeof message.tabId === "number"
@@ -451,4 +505,20 @@ if (EXT && EXT.runtime && EXT.runtime.onMessage) {
 
     return true; // Keep message channel open for async response
   });
+}
+
+if (typeof module === "object" && module.exports) {
+  module.exports = {
+    DEFAULT_SETTINGS,
+    normalizeBridgeUrl,
+    parseSiteRules,
+    buildBridgeHeaders,
+    fetchWithTimeout,
+    callHealth,
+    callLookup,
+    callCapture,
+    loadSettings,
+    saveSettings,
+    getStorageAreaName,
+  };
 }

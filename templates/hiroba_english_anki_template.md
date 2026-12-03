@@ -56,6 +56,7 @@
     <div id="click" class="tappable">
       <div class="front-vocab">{{Word}}</div>
     </div>
+    <template id="hiroba-click-sentence"><div class="front-sentence">{{Sentence}}</div></template>
     {{/IsClickCard}}
 
     <!-- 5. Audio Card (clozes <b>target</b> into [...]) -->
@@ -77,22 +78,29 @@
 
 <script>
 (function() {
-  if (`{{IsClickCard}}`) {
-    const el = document.getElementById("click");
-    if (el) {
-      const orig = el.innerHTML;
-      const revealed = `<div class="front-sentence">{{Sentence}}</div>`;
-      const toggle = () => {
-        el.innerHTML = (el.innerHTML === orig) ? revealed : orig;
-      };
-      el.addEventListener("click", toggle);
-      document.addEventListener("keydown", (e) => {
-        if (e.key === "c" || e.key === "C") toggle();
-      });
-    }
+  if (window._hirobaClickKeyHandler) {
+    document.removeEventListener("keydown", window._hirobaClickKeyHandler);
+    window._hirobaClickKeyHandler = null;
   }
-  if (`{{IsAudioCard}}`) {
-    document.querySelectorAll("#audio b").forEach((node) => {
+  const clickEl = document.getElementById("click");
+  const sentenceTpl = document.getElementById("hiroba-click-sentence");
+  if (clickEl && sentenceTpl) {
+    const orig = clickEl.innerHTML;
+    const revealed = sentenceTpl.innerHTML;
+    let showingSentence = false;
+    const toggle = () => {
+      showingSentence = !showingSentence;
+      clickEl.innerHTML = showingSentence ? revealed : orig;
+    };
+    clickEl.addEventListener("click", toggle);
+    window._hirobaClickKeyHandler = (e) => {
+      if (e.key === "c" || e.key === "C") toggle();
+    };
+    document.addEventListener("keydown", window._hirobaClickKeyHandler);
+  }
+  const audioEl = document.getElementById("audio");
+  if (audioEl) {
+    audioEl.querySelectorAll("b").forEach((node) => {
       node.innerText = "[...]";
     });
   }
@@ -243,6 +251,7 @@
   margin: 0 auto;
 }
 
+/* Front */
 .front-vocab {
   font-family: var(--font-serif);
   font-size: 46px;
@@ -273,6 +282,7 @@
   cursor: pointer;
 }
 
+/* Back Header */
 .def-header {
   display: flex;
   flex-wrap: wrap;
@@ -331,6 +341,7 @@
   object-fit: cover;
 }
 
+/* Sentence block */
 .sentence-card {
   margin: 18px auto 12px;
   padding: 12px 16px;
@@ -351,6 +362,7 @@
   line-height: 1.5;
 }
 
+/* Definition container */
 .def-info {
   font-size: 13px;
   color: var(--fg-subtle);
