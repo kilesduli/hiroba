@@ -42,6 +42,7 @@ def build_mdx_v2(
     description: str = "Test Japanese MDX dictionary",
     encrypted_key_info: bool = False,
     comp_type: int = 2,
+    record_block_size: int | None = None,
 ) -> Path:
     """Write a spec-compliant MDict v2.0 .mdx binary file."""
     enc_flag = "2" if encrypted_key_info else "0"
@@ -61,8 +62,20 @@ def build_mdx_v2(
         rec_raw.extend(definition.encode("utf-8") + b"\x00")
 
     rec_raw_bytes = bytes(rec_raw)
-    rec_block = _pack_mdx_block(rec_raw_bytes, comp_type=comp_type)
-    rec_block_info = struct.pack(">QQ", len(rec_block), len(rec_raw_bytes))
+    if record_block_size and record_block_size > 0:
+        raw_chunks = [
+            rec_raw_bytes[i : i + record_block_size]
+            for i in range(0, len(rec_raw_bytes), record_block_size)
+        ]
+    else:
+        raw_chunks = [rec_raw_bytes]
+
+    rec_blocks_packed = bytearray()
+    rec_block_info = bytearray()
+    for chunk in raw_chunks:
+        packed = _pack_mdx_block(chunk, comp_type=comp_type)
+        rec_blocks_packed.extend(packed)
+        rec_block_info.extend(struct.pack(">QQ", len(packed), len(chunk)))
 
     # Build single key block
     kb_raw = bytearray()
@@ -104,10 +117,10 @@ def build_mdx_v2(
     # Record section header (4 x uint64)
     rec_hdr = struct.pack(
         ">QQQQ",
-        1,  # num_record_blocks
+        len(raw_chunks),  # num_record_blocks
         len(key_entries),
         len(rec_block_info),
-        len(rec_block),
+        len(rec_blocks_packed),
     )
 
     with path.open("wb") as f:
@@ -120,7 +133,7 @@ def build_mdx_v2(
         f.write(kb_packed)
         f.write(rec_hdr)
         f.write(rec_block_info)
-        f.write(rec_block)
+        f.write(rec_blocks_packed)
 
     return path
 
@@ -386,6 +399,172 @@ class TestMDXDirectReader(unittest.TestCase):
             assert extracted is not None
             self.assertEqual(extracted[0], fake_mp3)
             self.assertEqual(extracted[1], ".mp3")
+        finally:
+            db.close()
+
+    def test_cross_block_mdx_and_mdd_reads_never_truncate(self) -> None:
+        from hiroba.mdx.reader import MDDReader
+
+        long_middle_def = "<div>" + ("alpha-definition-segment-" * 12) + "END_MID</div>"
+        long_last_def = "<div>" + ("omega-final-segment-" * 14) + "END_LAST</div>"
+        mdx_path = build_mdx_v2(
+            self.tmp / "multiblock.mdx",
+            [
+                ("alpha", long_middle_def),
+                ("beta", "<div>short</div>"),
+                ("omega", long_last_def),
+            ],
+            record_block_size=40,
+        )
+
+        reader = MDXReader(mdx_path)
+        try:
+            self.assertGreater(len(reader._rec_blocks), 5)
+            mid_hits = reader.lookup_exact("alpha")
+            self.assertEqual(len(mid_hits), 1)
+            self.assertIn("END_MID", " ".join(mid_hits[0]["glossary_text"]))
+            self.assertEqual(" ".join(mid_hits[0]["glossary_text"]).count("alpha-definition-segment-"), 12)
+
+            # Last record has rec_end == -1 and also spans multiple record blocks
+            last_hits = reader.lookup_exact("omega")
+            self.assertEqual(len(last_hits), 1)
+            self.assertIn("END_LAST", " ".join(last_hits[0]["glossary_text"]))
+            self.assertEqual(" ".join(last_hits[0]["glossary_text"]).count("omega-final-segment-"), 14)
+        finally:
+            reader.close()
+
+        # Multi-block MDD binary resource (e.g. MP3 audio spanning several blocks)
+        big_audio = bytes(range(256)) * 3 + b"TAIL_MARKER"
+        small_blob = b"SMALL"
+        header_xml = (
+            '<Library_Data GeneratedByEngineVersion="2.0" RequiredEngineVersion="2.0" '
+            'Encrypted="0" Encoding="" Format="" KeyCaseSensitive="No"/>\x00'
+        )
+        header_bytes = header_xml.encode("utf-16-le")
+        header_adler = struct.pack("<I", zlib.adler32(header_bytes) & 0xFFFFFFFF)
+        sorted_items = [("\\audio.mp3", big_audio), ("\\z_last.bin", big_audio[::-1])]
+        rec_raw = bytearray()
+        key_entries: list[tuple[int, str]] = []
+        for k, blob in sorted_items:
+            key_entries.append((len(rec_raw), k))
+            rec_raw.extend(blob)
+        rec_raw_bytes = bytes(rec_raw)
+        raw_chunks = [rec_raw_bytes[i : i + 64] for i in range(0, len(rec_raw_bytes), 64)]
+        rec_packed = bytearray()
+        rec_info = bytearray()
+        for ch in raw_chunks:
+            p = _pack_mdx_block(ch, comp_type=2)
+            rec_packed.extend(p)
+            rec_info.extend(struct.pack(">QQ", len(p), len(ch)))
+
+        kb_raw = bytearray()
+        for off, k in key_entries:
+            kb_raw.extend(struct.pack(">Q", off))
+            kb_raw.extend(k.encode("utf-16-le") + b"\x00\x00")
+        kb_packed = _pack_mdx_block(bytes(kb_raw), comp_type=2)
+        fk, lk = key_entries[0][1], key_entries[-1][1]
+        kbi_raw = (
+            struct.pack(">Q", len(key_entries))
+            + struct.pack(">H", len(fk)) + fk.encode("utf-16-le") + b"\x00\x00"
+            + struct.pack(">H", len(lk)) + lk.encode("utf-16-le") + b"\x00\x00"
+            + struct.pack(">QQ", len(kb_packed), len(kb_raw))
+        )
+        kbi_packed = _pack_mdx_block(kbi_raw, comp_type=2)
+        key_hdr = struct.pack(">QQQQQ", 1, len(key_entries), len(kbi_raw), len(kbi_packed), len(kb_packed))
+        key_hdr_adler = struct.pack(">I", zlib.adler32(key_hdr) & 0xFFFFFFFF)
+        rec_hdr = struct.pack(">QQQQ", len(raw_chunks), len(key_entries), len(rec_info), len(rec_packed))
+        mdd_path = self.tmp / "multiblock.mdd"
+        with mdd_path.open("wb") as f:
+            for seg in (
+                struct.pack(">I", len(header_bytes)),
+                header_bytes,
+                header_adler,
+                key_hdr,
+                key_hdr_adler,
+                kbi_packed,
+                kb_packed,
+                rec_hdr,
+                rec_info,
+                rec_packed,
+            ):
+                f.write(seg)
+
+        mdd_reader = MDDReader(mdd_path)
+        try:
+            self.assertGreater(len(mdd_reader._rec_blocks), 10)
+            self.assertEqual(mdd_reader.lookup_resource("sound://audio.mp3"), big_audio)
+            self.assertEqual(mdd_reader.lookup_resource("sound://z_last.bin"), big_audio[::-1])
+        finally:
+            mdd_reader.close()
+
+    def test_closed_mdx_reader_refuses_to_reopen_fd(self) -> None:
+        mdx_path = build_mdx_v2(
+            self.tmp / "close_guard.mdx",
+            [("中国", "<div>ちゅうごく【中国】 China</div>")],
+        )
+        reader = MDXReader(mdx_path)
+        self.assertEqual(len(reader.lookup_exact("中国")), 1)
+        self.assertIsNotNone(reader._fh)
+
+        reader.close()
+        self.assertTrue(reader.is_closed)
+        self.assertIsNone(reader._fh)
+
+        # Direct _ensure_fh() raises MDXError and never reopens FD
+        with self.assertRaises(MDXError):
+            reader._ensure_fh()
+        self.assertIsNone(reader._fh)
+
+        # Public lookup methods return empty cleanly without reopening FD
+        self.assertEqual(reader.lookup_exact("中国"), [])
+        self.assertEqual(reader.lookup_by_kana("ちゅうごく"), [])
+        self.assertEqual(reader.sample_headwords(10), [])
+        self.assertIsNone(reader._fh)
+
+    def test_on_demand_katakana_prolonged_mark_lookup_and_ambiguous_mdx_lang(self) -> None:
+        entries = sorted(
+            [
+                ("コーヒー", "<div>コーヒー coffee</div>"),
+                ("ラーメン", "<div>ラーメン ramen</div>"),
+                ("学校", "<div>がっこう【学校】 school</div>"),
+                ("先生", "<div>せんせい【先生】 teacher</div>"),
+                ("学生", "<div>がくせい【学生】 student</div>"),
+                ("中国", "<div>ちゅうごく【中国】 China</div>"),
+            ],
+            key=lambda kv: kv[0].lower(),
+        )
+        # Ambiguous title & filename ("custom_dict.mdx") -> add_mdx uses sample_headwords to classify as 'ja'
+        mdx_path = build_mdx_v2(
+            self.tmp / "custom_dict.mdx",
+            entries,
+            title="Custom Lexicon",
+            description="User dictionary",
+        )
+        reader = MDXReader(mdx_path)
+        try:
+            # Force on-demand key-block bisect mode (as used for >20k entry dictionaries)
+            reader._on_demand_keys = True
+            hits_from_hira = reader.lookup_by_kana("こーひー")
+            self.assertEqual(len(hits_from_hira), 1)
+            self.assertEqual(hits_from_hira[0]["expression"], "コーヒー")
+
+            hits_from_kata = reader.lookup_by_kana("ラーメン")
+            self.assertEqual(len(hits_from_kata), 1)
+            self.assertEqual(hits_from_kata[0]["expression"], "ラーメン")
+        finally:
+            reader.close()
+
+        db = DictionaryDatabase(self.tmp / "ambig_mdx.db")
+        try:
+            info = db.add_mdx(mdx_path)
+            self.assertEqual(info.language, "ja")
+            # Deleting dictionary evicts and closes the cached reader in MdxDictionarySource
+            cached_reader = db.mdx_source._mdx_readers.get(info.id)
+            self.assertIsNotNone(cached_reader)
+            db.delete_dictionary(info.id)
+            self.assertNotIn(info.id, db.mdx_source._mdx_readers)
+            assert cached_reader is not None
+            self.assertTrue(cached_reader.is_closed)
         finally:
             db.close()
 

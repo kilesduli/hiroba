@@ -7,58 +7,38 @@ so definitions, parts of speech, phonetics, and local MDD audio links stay 100% 
 
 from __future__ import annotations
 
+import hashlib
 import html
-from html.parser import HTMLParser
 import re
 import threading
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from typing import Any, Callable
 
+from hiroba.language import (
+    _EN_POS_CANONICAL_MAP,
+    extract_english_ipa_from_text,
+    normalize_english_pos,
+)
 from hiroba.models import TermEntry
 
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
-_IPA_RE = re.compile(r"/[^/\n]{1,48}/")
 _SOUND_URI_RE = re.compile(r"""sound://[^\s"'<>)]+""", re.IGNORECASE)
 
-_EN_POS_CANONICAL_MAP: dict[str, str] = {
-    "n": "noun",
-    "n.": "noun",
-    "noun": "noun",
-    "v": "verb",
-    "v.": "verb",
-    "vt": "verb",
-    "vt.": "verb",
-    "vi": "verb",
-    "vi.": "verb",
-    "verb": "verb",
-    "adj": "adjective",
-    "adj.": "adjective",
-    "adjective": "adjective",
-    "adv": "adverb",
-    "adv.": "adverb",
-    "adverb": "adverb",
-    "prep": "preposition",
-    "prep.": "preposition",
-    "preposition": "preposition",
-    "conj": "conjunction",
-    "conj.": "conjunction",
-    "conjunction": "conjunction",
-    "pron": "pronoun",
-    "pron.": "pronoun",
-    "pronoun": "pronoun",
-    "interj": "interjection",
-    "interj.": "interjection",
-    "interjection": "interjection",
-    "exclamation": "interjection",
-    "det": "determiner",
-    "det.": "determiner",
-    "determiner": "determiner",
-    "phrasal verb": "phrasal verb",
-    "idiom": "idiom",
-    "auxiliary verb": "auxiliary verb",
-    "modal verb": "modal verb",
-}
+_PLAIN_POS_SCAN_KEYWORDS = (
+    "phrasal verb",
+    "adjective",
+    "adverb",
+    "preposition",
+    "conjunction",
+    "noun",
+    "verb",
+)
+_PLAIN_POS_SCAN_RES = tuple(
+    (kw, re.compile(rf"\b{re.escape(kw)}\b")) for kw in _PLAIN_POS_SCAN_KEYWORDS
+)
 
 _NOISE_LINE_PREFIXES = (
     "word family",
@@ -107,33 +87,6 @@ class ParsedEntry:
     parser_name: str = ""
 
 
-def normalize_english_pos(raw: str) -> str:
-    """Normalize a raw POS label (e.g. 'adj.', 'adjective') to a canonical English POS."""
-    cleaned = re.sub(r"\s+", " ", (raw or "").strip().lower()).strip("()[].,;:")
-    if not cleaned:
-        return ""
-    if cleaned in _EN_POS_CANONICAL_MAP:
-        return _EN_POS_CANONICAL_MAP[cleaned]
-    for kw in (
-        "phrasal verb",
-        "modal verb",
-        "auxiliary verb",
-        "adjective",
-        "adverb",
-        "preposition",
-        "conjunction",
-        "interjection",
-        "determiner",
-        "pronoun",
-        "noun",
-        "verb",
-        "idiom",
-    ):
-        if re.search(rf"\b{re.escape(kw)}\b", cleaned):
-            return kw
-    return ""
-
-
 def clean_html_fragment(raw_html: str) -> str:
     txt = _HTML_TAG_STRIP_RE.sub(" ", raw_html or "")
     txt = html.unescape(txt)
@@ -166,19 +119,41 @@ def filter_clean_plain_lines(lines: list[str], expression: str = "") -> list[str
     return out
 
 
+def _scan_plain_text_pos_lines(
+    lines: list[str],
+    add_pos: Callable[[str], None],
+) -> None:
+    """Scan plain glossary text lines for canonical English POS headers."""
+    for line in lines:
+        s = (line or "").strip()
+        if not s or len(s) > 95:
+            continue
+        sl = s.lower()
+        if sl.startswith(("word family", "related topics:")):
+            continue
+        if sl in _EN_POS_CANONICAL_MAP:
+            add_pos(sl)
+        elif "/" in s or "[" in s or "●" in s:
+            for kw, kw_re in _PLAIN_POS_SCAN_RES:
+                if kw_re.search(sl):
+                    add_pos(kw)
+                    break
+
+
 def _extract_ipa_from_entry(entry: TermEntry) -> str:
+    """Extract IPA phonetic transcription using the canonical IPA extractor in ``hiroba.language``."""
     if entry.reading and "/" in entry.reading:
-        m = _IPA_RE.search(entry.reading)
-        if m:
-            return m.group(0)
-    for line in entry.glossary_text[:8]:
-        m = _IPA_RE.search(line or "")
-        if m:
-            return m.group(0)
+        ipa = extract_english_ipa_from_text([entry.reading])
+        if ipa:
+            return ipa
+    if entry.glossary_text:
+        ipa = extract_english_ipa_from_text(entry.glossary_text[:8])
+        if ipa:
+            return ipa
     if entry.glossary_html:
-        m = _IPA_RE.search(clean_html_fragment(entry.glossary_html[:2000]))
-        if m:
-            return m.group(0)
+        ipa = extract_english_ipa_from_text([clean_html_fragment(entry.glossary_html[:2000])])
+        if ipa:
+            return ipa
     return ""
 
 
@@ -494,23 +469,7 @@ class YomitanEntryParser(DictionaryEntryParser):
             _add(tag)
 
         if not order:
-            for line in entry.glossary_text:
-                s = (line or "").strip()
-                if not s or len(s) > 95:
-                    continue
-                sl = s.lower()
-                if sl.startswith(("word family", "related topics:")):
-                    continue
-                if sl in _EN_POS_CANONICAL_MAP:
-                    _add(sl)
-                elif any(
-                    re.search(rf"\b{kw}\b", sl)
-                    for kw in ("phrasal verb", "noun", "verb", "adjective", "adverb", "preposition", "conjunction")
-                ) and ("/" in s or "[" in s or "●" in s):
-                    for kw in ("phrasal verb", "adjective", "adverb", "preposition", "conjunction", "noun", "verb"):
-                        if re.search(rf"\b{kw}\b", sl):
-                            _add(kw)
-                            break
+            _scan_plain_text_pos_lines(entry.glossary_text, _add)
 
         clean_lines = filter_clean_plain_lines(entry.glossary_text, entry.expression)
         raw_lines = [g.strip() for g in entry.glossary_text if g and g.strip()]
@@ -561,23 +520,7 @@ class GenericHtmlEntryParser(DictionaryEntryParser):
         for tag in entry.definition_tags:
             _add(tag)
 
-        for line in entry.glossary_text:
-            s = (line or "").strip()
-            if not s or len(s) > 95:
-                continue
-            sl = s.lower()
-            if sl.startswith(("word family", "related topics:")):
-                continue
-            if sl in _EN_POS_CANONICAL_MAP:
-                _add(sl)
-            elif any(
-                re.search(rf"\b{kw}\b", sl)
-                for kw in ("phrasal verb", "noun", "verb", "adjective", "adverb", "preposition", "conjunction")
-            ) and ("/" in s or "[" in s or "●" in s):
-                for kw in ("phrasal verb", "adjective", "adverb", "preposition", "conjunction", "noun", "verb"):
-                    if re.search(rf"\b{kw}\b", sl):
-                        _add(kw)
-                        break
+        _scan_plain_text_pos_lines(entry.glossary_text, _add)
 
         audio_refs: list[AudioRef] = []
         seen_uri: set[str] = set()
@@ -626,13 +569,16 @@ class DictionaryParserRegistry:
             return list(self._parsers)
 
     def parse_entry(self, entry: TermEntry) -> ParsedEntry:
+        html_raw = entry.glossary_html or ""
+        html_digest = hashlib.blake2b(html_raw.encode("utf-8", errors="replace"), digest_size=16).digest()
         cache_key = (
             entry.dictionary,
             entry.expression,
             entry.reading,
-            hash(entry.glossary_html or ""),
-            tuple((entry.glossary_text or ())[:4]),
-            tuple((entry.definition_tags or ())[:4]),
+            len(html_raw),
+            html_digest,
+            tuple(entry.glossary_text or ()),
+            tuple(entry.definition_tags or ()),
         )
         with self._lock:
             cached = self._parse_cache.get(cache_key)
