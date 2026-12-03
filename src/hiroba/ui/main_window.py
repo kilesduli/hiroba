@@ -25,6 +25,7 @@ from hiroba.ui.main import (
     _InFlightAudioFetch,
     MainWindowAnkiWorkflowMixin,
     MainWindowAudioMixin,
+    MainWindowCaptureActionsMixin,
     MainWindowLayoutMixin,
     MainWindowLookupDrawerMixin,
     MainWindowSentenceTokensMixin,
@@ -56,6 +57,7 @@ class MainWindow(
     MainWindowAudioMixin,
     MainWindowSentenceTokensMixin,
     MainWindowLookupDrawerMixin,
+    MainWindowCaptureActionsMixin,
     MainWindowAnkiWorkflowMixin,
     Adw.ApplicationWindow,
 ):

@@ -12,6 +12,8 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
+from hiroba.config import AppConfig
+from hiroba.models import CardType
 from hiroba.ui.main.helpers import CARD_TYPE_ITEMS
 
 logger = logging.getLogger(__name__)
@@ -220,6 +222,38 @@ class SettingsAnkiLlmMixin:
 
         page.add(auto_group)
         self.add(page)
+
+    def _apply_anki_llm_to_config(self, cfg: AppConfig) -> None:
+        """Persist Anki, Lapis/English model, and LLM tab widget values into ``cfg``."""
+        cfg.ankiconnect_url = self.anki_url_row.get_text().strip() or "http://127.0.0.1:8765"
+        cfg.ankiconnect_api_key = self.anki_key_row.get_text().strip()
+        cfg.default_deck = self.default_deck_row.get_text().strip() or "japanese"
+        cfg.default_model = self.default_model_row.get_text().strip() or "Lapis"
+        cfg.auto_detect_language = bool(self.auto_detect_lang_row.get_active())
+        cfg.english_deck = self.english_deck_row.get_text().strip() or "english"
+        cfg.english_model = self.english_model_row.get_text().strip() or "Hiroba English"
+
+        ct_idx = self.default_card_type_row.get_selected()
+        if 0 <= ct_idx < len(CARD_TYPE_ITEMS):
+            cfg.default_card_type = CARD_TYPE_ITEMS[ct_idx][0].value
+        else:
+            cfg.default_card_type = CardType.VOCAB.value
+
+        cfg.default_tags = [t for t in self.default_tags_row.get_text().split() if t]
+
+        cfg.llm_base_url = (
+            self.llm_base_url_row.get_text().strip() or "https://api.openai.com/v1"
+        )
+        cfg.llm_api_key = self.llm_api_key_row.get_text().strip()
+        cfg.llm_model = self.llm_model_row.get_text().strip() or "gpt-4o-mini"
+        cfg.llm_vision_model = self.llm_vision_model_row.get_text().strip()
+        lang_idx = self.llm_lang_row.get_selected()
+        if 0 <= lang_idx < len(self._target_langs):
+            cfg.llm_target_lang = self._target_langs[lang_idx]
+        cfg.llm_auto_pitch_after_add = bool(self.llm_auto_pitch_row.get_active())
+        cfg.llm_auto_translate_sentence_after_add = bool(
+            self.llm_auto_translate_sentence_row.get_active()
+        )
 
     def _detect_llm_preset_index(self) -> int:
         cur = (self.config.llm_base_url or "").rstrip("/")

@@ -12,6 +12,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
+from hiroba.config import AppConfig
 from hiroba.ui.settings.drag_reorder import attach_drag_reorder, reorder_id_list
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,36 @@ class SettingsOcrAudioMixin:
 
         page.add(tray_group)
         self.add(page)
+
+    def _apply_ocr_audio_to_config(self, cfg: AppConfig) -> None:
+        """Persist OCR, audio, bridge, and tray widget values into ``cfg``."""
+        if cfg.ocr_backend != "none":
+            cfg.ocr_backend = "auto"
+        cfg.ocr_backend_order = list(self._ocr_order)
+        cfg.ocr_enabled_backends = [bid for bid in self._ocr_order if bid in self._ocr_enabled]
+        cfg.ocr_tesseract_lang = self._tesseract_lang_value.strip() or "jpn+jpn_vert+eng"
+        cfg.ocr_attach_screenshot = bool(self.ocr_attach_row.get_active())
+
+        if cfg.audio_source != "none":
+            cfg.audio_source = "auto"
+        cfg.audio_source_order = list(self._audio_order)
+        cfg.audio_enabled_sources = [sid for sid in self._audio_order if sid in self._audio_enabled]
+        cfg.audio_auto_play_on_fetch = bool(self.audio_auto_play_row.get_active())
+        acc_idx = self.english_accent_row.get_selected()
+        cfg.english_accent = (
+            self._english_accent_codes[acc_idx]
+            if 0 <= acc_idx < len(self._english_accent_codes)
+            else "us"
+        )
+        cfg.voicevox_url = self._voicevox_url_value.strip() or "http://127.0.0.1:50021"
+        cfg.voicevox_speaker = int(self._voicevox_speaker_value)
+
+        cfg.bridge_enabled = bool(self.bridge_enable_row.get_active())
+        cfg.bridge_port = int(self.bridge_port_row.get_value())
+        cfg.bridge_token = self.bridge_token_row.get_text().strip()
+
+        cfg.enable_tray = bool(self.enable_tray_row.get_active())
+        cfg.minimize_to_tray = bool(self.minimize_to_tray_row.get_active())
 
     def _make_tesseract_config_button(self, parent_row: Adw.ActionRow, base_detail: str) -> Gtk.MenuButton:
         """Create a compact gear popover button for Tesseract language settings."""

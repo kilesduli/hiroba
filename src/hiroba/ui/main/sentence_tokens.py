@@ -82,19 +82,17 @@ class MainWindowSentenceTokensMixin:
         self.selection_to_expr_btn.set_visible(False)
 
     def _is_sentence_text(self, text: str) -> bool:
+        from hiroba.language import detect_language
+        from hiroba.services.card_builder import is_sentence_heuristic
+
         cleaned = strip_bold_tags(text or "").strip()
         if not cleaned:
             return False
-        engine = self.services.lookup_engine
-        if engine is not None and hasattr(engine, "is_sentence"):
-            try:
-                return bool(engine.is_sentence(cleaned))
-            except Exception:
-                pass
-        return (
-            len(cleaned) >= 12
-            or any(p in cleaned for p in ("。", "！", "？", "!", "?", "\n"))
-            or ("、" in cleaned and len(cleaned) >= 6)
+        lang = detect_language(cleaned, default=self._language_mode)
+        return is_sentence_heuristic(
+            cleaned,
+            language=lang,
+            lookup_engine=self.services.lookup_engine,
         )
 
     def _rerank_english_pos_for_current_sentence(self) -> None:

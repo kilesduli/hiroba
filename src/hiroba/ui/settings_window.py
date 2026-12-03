@@ -14,9 +14,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from hiroba.config import AppConfig
-from hiroba.models import CardType
 from hiroba.ui.async_runner import AsyncTaskRunner
-from hiroba.ui.main.helpers import CARD_TYPE_ITEMS, load_css
+from hiroba.ui.main.helpers import load_css
 from hiroba.ui.services import UIServices, default_run_async
 from hiroba.ui.settings import (
     SettingsAnkiLlmMixin,
@@ -81,88 +80,11 @@ class SettingsWindow(
         self.connect("destroy", self._on_destroy)
 
     def apply_to_config(self) -> AppConfig:
-        """Read all form values back into self.config."""
-        self.config.ankiconnect_url = self.anki_url_row.get_text().strip() or "http://127.0.0.1:8765"
-        self.config.ankiconnect_api_key = self.anki_key_row.get_text().strip()
-        self.config.default_deck = self.default_deck_row.get_text().strip() or "japanese"
-        self.config.default_model = self.default_model_row.get_text().strip() or "Lapis"
-        self.config.auto_detect_language = bool(self.auto_detect_lang_row.get_active())
-        self.config.english_deck = self.english_deck_row.get_text().strip() or "english"
-        self.config.english_model = self.english_model_row.get_text().strip() or "Hiroba English"
-
-        ct_idx = self.default_card_type_row.get_selected()
-        if 0 <= ct_idx < len(CARD_TYPE_ITEMS):
-            self.config.default_card_type = CARD_TYPE_ITEMS[ct_idx][0].value
-        else:
-            self.config.default_card_type = CardType.VOCAB.value
-
-        tags = [t for t in self.default_tags_row.get_text().split() if t]
-        self.config.default_tags = tags
-
-        # LLM
-        self.config.llm_base_url = (
-            self.llm_base_url_row.get_text().strip() or "https://api.openai.com/v1"
-        )
-        self.config.llm_api_key = self.llm_api_key_row.get_text().strip()
-        self.config.llm_model = self.llm_model_row.get_text().strip() or "gpt-4o-mini"
-        self.config.llm_vision_model = self.llm_vision_model_row.get_text().strip()
-        lang_idx = self.llm_lang_row.get_selected()
-        if 0 <= lang_idx < len(self._target_langs):
-            self.config.llm_target_lang = self._target_langs[lang_idx]
-        self.config.llm_auto_pitch_after_add = bool(self.llm_auto_pitch_row.get_active())
-        self.config.llm_auto_translate_sentence_after_add = bool(
-            self.llm_auto_translate_sentence_row.get_active()
-        )
-
-        # OCR (drag-order + enable switches; preserve explicit 'none' override)
-        if self.config.ocr_backend != "none":
-            self.config.ocr_backend = "auto"
-        self.config.ocr_backend_order = list(self._ocr_order)
-        self.config.ocr_enabled_backends = [
-            bid for bid in self._ocr_order if bid in self._ocr_enabled
-        ]
-        self.config.ocr_tesseract_lang = (
-            self._tesseract_lang_value.strip() or "jpn+jpn_vert+eng"
-        )
-        self.config.ocr_attach_screenshot = bool(self.ocr_attach_row.get_active())
-
-        # Audio (drag-order + enable switches; preserve explicit 'none' override)
-        if self.config.audio_source != "none":
-            self.config.audio_source = "auto"
-        self.config.audio_source_order = list(self._audio_order)
-        self.config.audio_enabled_sources = [
-            sid for sid in self._audio_order if sid in self._audio_enabled
-        ]
-        self.config.audio_auto_play_on_fetch = bool(self.audio_auto_play_row.get_active())
-        acc_idx = self.english_accent_row.get_selected()
-        self.config.english_accent = (
-            self._english_accent_codes[acc_idx]
-            if 0 <= acc_idx < len(self._english_accent_codes)
-            else "us"
-        )
-        self.config.voicevox_url = (
-            self._voicevox_url_value.strip() or "http://127.0.0.1:50021"
-        )
-        self.config.voicevox_speaker = int(self._voicevox_speaker_value)
-
-        # Dictionary tokenizer & English POS engine
-        self.config.use_morphological_tokenizer = bool(self.use_morph_tok_row.get_active())
-        self.config.use_english_pos_tagger = bool(self.use_en_pos_row.get_active())
-
-        # Bridge
-        self.config.bridge_enabled = bool(self.bridge_enable_row.get_active())
-        self.config.bridge_port = int(self.bridge_port_row.get_value())
-        self.config.bridge_token = self.bridge_token_row.get_text().strip()
-
-        # Tray & Background Resident
-        self.config.enable_tray = bool(self.enable_tray_row.get_active())
-        self.config.minimize_to_tray = bool(self.minimize_to_tray_row.get_active())
-
-        # In-window & global shortcuts
-        for field_name, accel in self._shortcut_values.items():
-            if hasattr(self.config, field_name):
-                setattr(self.config, field_name, accel)
-
+        """Read all preference page values back into self.config and commit atomically."""
+        self._apply_anki_llm_to_config(self.config)
+        self._apply_dictionary_to_config(self.config)
+        self._apply_ocr_audio_to_config(self.config)
+        self._apply_shortcuts_to_config(self.config)
         self._commit_draft_to_live()
         return self._live_config
 

@@ -12,6 +12,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from hiroba.config import AppConfig
 from hiroba.models import DictionaryInfo
 from hiroba.ui.settings.drag_reorder import attach_drag_reorder, reorder_id_list
 
@@ -276,6 +277,11 @@ class SettingsDictionaryMixin:
 
         self.refresh_mdx_folders()
         self.refresh_dictionaries()
+
+    def _apply_dictionary_to_config(self, cfg: AppConfig) -> None:
+        """Persist dictionary tokenizer and English POS tagger settings into ``cfg``."""
+        cfg.use_morphological_tokenizer = bool(self.use_morph_tok_row.get_active())
+        cfg.use_english_pos_tagger = bool(self.use_en_pos_row.get_active())
 
     def refresh_mdx_folders(self) -> None:
         for row in self._folder_rows:
