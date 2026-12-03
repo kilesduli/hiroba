@@ -563,5 +563,524 @@ class TestBridgeHTTPContract(unittest.TestCase):
             bridge.stop()
 
 
+class TestExtensionBehaviorFixes(unittest.TestCase):
+    """Node-backed unit tests for AbortSignal combining, hidePopup, bridgeToken, and shared helpers."""
+
+    def test_default_settings_bridge_token_and_shared_scanner_helpers(self) -> None:
+        out = _run_node_json(
+            """
+            const S = require('./browser-extension/text_scanner.js');
+            const bg = require('./browser-extension/background.js');
+
+            const glossaryClean = S.extractEntryGlossaryLines(
+              { clean_lines: [' line1 ', '', 'line2', 'line3'], summary: 'fallback' },
+              'test',
+              2
+            );
+            const glossarySummary = S.extractEntryGlossaryLines(
+              { summary: 'first\\n\\n second \\nthird' },
+              'test',
+              2
+            );
+            const glossaryRaw = S.extractEntryGlossaryLines(
+              {
+                expression: 'pretend',
+                glossary_text: ['pretend', 'verb', '/prɪˈtend/', 'word family: X', 'to behave as if true', 'to claim'],
+              },
+              'pretend',
+              4
+            );
+            const pitchBadges = S.collectPitchBadges(
+              [
+                { position: 0, dictionary: 'Kanjium' },
+                { position: 0, dictionary: 'NHK' },
+                { position: 2, dictionary: 'NHK' },
+                { position: 4, dictionary: 'Shinmeikai' },
+              ],
+              2
+            );
+            const freqBadges = S.collectFrequencyBadges(
+              [
+                { dictionary: 'JPDB', display_value: '180', value: 180 },
+                { dictionary: 'JPDB', display_value: '180', value: 180 },
+                { dictionary: 'BCCWJ', value: 420 },
+                { dictionary: 'Innocent', display_value: '99' },
+              ],
+              2
+            );
+
+            const headersWithTok = bg.buildBridgeHeaders({ bridgeToken: '  my-secret  ' }, { 'Content-Type': 'application/json' });
+            const headersBlank = bg.buildBridgeHeaders({ bridgeToken: '   ' }, { 'Content-Type': 'application/json' });
+
+            console.log(JSON.stringify({
+              scannerDefaultToken: S.DEFAULT_SETTINGS.bridgeToken,
+              sameDefaults: bg.DEFAULT_SETTINGS === S.DEFAULT_SETTINGS,
+              sameNormalize: bg.normalizeBridgeUrl === S.normalizeBridgeUrl,
+              sameParseSiteRules: bg.parseSiteRules === S.parseSiteRules,
+              pitchSingleArg: S.formatPitchLabel(0),
+              glossaryClean,
+              glossarySummary,
+              glossaryRaw,
+              pitchBadges,
+              freqBadges,
+              headersWithTok,
+              headersBlank,
+            }));
+            """
+        )
+        self.assertEqual(out["scannerDefaultToken"], "")
+        self.assertTrue(out["sameDefaults"])
+        self.assertTrue(out["sameNormalize"])
+        self.assertTrue(out["sameParseSiteRules"])
+        self.assertEqual(out["pitchSingleArg"], "[0]")
+        self.assertEqual(out["glossaryClean"], ["line1", "line2"])
+        self.assertEqual(out["glossarySummary"], ["first", "second"])
+        self.assertEqual(out["glossaryRaw"], ["to behave as if true", "to claim"])
+        self.assertEqual(
+            out["pitchBadges"],
+            [
+                {"label": "[0]", "dictionary": "Kanjium"},
+                {"label": "[2]", "dictionary": "NHK"},
+            ],
+        )
+        self.assertEqual(
+            out["freqBadges"],
+            [
+                {"label": "JPDB: 180", "dictionary": "JPDB"},
+                {"label": "BCCWJ: 420", "dictionary": "BCCWJ"},
+            ],
+        )
+        self.assertEqual(out["headersWithTok"]["X-Hiroba-Token"], "my-secret")
+        self.assertNotIn("X-Hiroba-Token", out["headersBlank"])
+
+        options_html = (EXT_DIR / "options.html").read_text(encoding="utf-8")
+        options_js = (EXT_DIR / "options.js").read_text(encoding="utf-8")
+        self.assertIn('id="bridge-token"', options_html)
+        self.assertIn("bridgeToken", options_js)
+
+    def test_fetch_with_timeout_caller_signal_cancellation_and_timeout(self) -> None:
+        out = _run_node_json(
+            """
+            (async () => {
+              const bg = require('./browser-extension/background.js');
+
+              function makeHangingFetch(onStart) {
+                return (_url, opts) =>
+                  new Promise((_resolve, reject) => {
+                    const sig = opts && opts.signal;
+                    if (onStart) onStart(sig);
+                    const fail = () => {
+                      const err = new Error('Aborted');
+                      err.name = 'AbortError';
+                      reject(err);
+                    };
+                    if (sig && sig.aborted) {
+                      fail();
+                      return;
+                    }
+                    if (sig) sig.addEventListener('abort', fail, { once: true });
+                  });
+              }
+
+              // 1) Pre-aborted caller signal short-circuits before fetch
+              let calledPreAborted = false;
+              globalThis.fetch = () => {
+                calledPreAborted = true;
+                return Promise.resolve();
+              };
+              const preCtrl = new AbortController();
+              preCtrl.abort();
+              const preRes = await bg.fetchWithTimeout('http://127.0.0.1:18765/api/lookup', { signal: preCtrl.signal }, 5000);
+
+              // 2) Caller aborts in-flight (using AbortSignal.any when available)
+              let receivedSignalAny = null;
+              globalThis.fetch = makeHangingFetch((sig) => {
+                receivedSignalAny = sig;
+              });
+              const ctrlAny = new AbortController();
+              const pAny = bg.fetchWithTimeout('http://127.0.0.1:18765/api/lookup', { signal: ctrlAny.signal }, 5000);
+              ctrlAny.abort();
+              const resAny = await pAny;
+
+              // 3) Caller aborts in-flight using fallback listener (without AbortSignal.any)
+              const origAny = AbortSignal.any;
+              AbortSignal.any = undefined;
+              let receivedSignalFallback = null;
+              let resFallback = null;
+              try {
+                globalThis.fetch = makeHangingFetch((sig) => {
+                  receivedSignalFallback = sig;
+                });
+                const ctrlFallback = new AbortController();
+                const pFallback = bg.fetchWithTimeout('http://127.0.0.1:18765/api/lookup', { signal: ctrlFallback.signal }, 5000);
+                ctrlFallback.abort();
+                resFallback = await pFallback;
+              } finally {
+                AbortSignal.any = origAny;
+              }
+
+              // 4) Real timeout without caller abort reports offline timeout
+              globalThis.fetch = makeHangingFetch();
+              const ctrlTimeout = new AbortController();
+              const resTimeout = await bg.fetchWithTimeout('http://127.0.0.1:18765/api/lookup', { signal: ctrlTimeout.signal }, 25);
+
+              // 5) Rapid callLookup on same tabKey cancels first request without fake offline error
+              let callIdx = 0;
+              globalThis.fetch = (_url, opts) => {
+                const idx = ++callIdx;
+                if (idx === 1) {
+                  return makeHangingFetch()(_url, opts);
+                }
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  text: async () => JSON.stringify({ query: '猫', exact_entries: [] }),
+                });
+              };
+              const firstLookup = bg.callLookup('犬', 0, 'prefix', '', 42);
+              await new Promise((r) => setTimeout(r, 5));
+              const secondLookup = bg.callLookup('猫', 0, 'prefix', '', 42);
+              const [r1, r2] = await Promise.all([firstLookup, secondLookup]);
+
+              console.log(JSON.stringify({
+                calledPreAborted,
+                preRes,
+                anySignalAborted: Boolean(receivedSignalAny && receivedSignalAny.aborted),
+                resAny,
+                fallbackSignalAborted: Boolean(receivedSignalFallback && receivedSignalFallback.aborted),
+                resFallback,
+                resTimeout,
+                r1,
+                r2,
+              }));
+            })();
+            """
+        )
+        self.assertFalse(out["calledPreAborted"])
+        self.assertTrue(out["preRes"]["aborted"])
+        self.assertFalse(out["preRes"]["offline"])
+
+        self.assertTrue(out["anySignalAborted"])
+        self.assertTrue(out["resAny"]["aborted"])
+        self.assertFalse(out["resAny"]["offline"])
+        self.assertNotIn("连接超时", out["resAny"]["error"])
+
+        self.assertTrue(out["fallbackSignalAborted"])
+        self.assertTrue(out["resFallback"]["aborted"])
+        self.assertFalse(out["resFallback"]["offline"])
+        self.assertNotIn("连接超时", out["resFallback"]["error"])
+
+        self.assertFalse(out["resTimeout"]["ok"])
+        self.assertTrue(out["resTimeout"]["offline"])
+        self.assertFalse(out["resTimeout"]["aborted"])
+        self.assertIn("连接超时", out["resTimeout"]["error"])
+
+        self.assertTrue(out["r1"]["aborted"])
+        self.assertFalse(out["r1"]["offline"])
+        self.assertTrue(out["r2"]["ok"])
+        self.assertEqual(out["r2"]["data"]["query"], "猫")
+
+    def test_content_hide_popup_non_resurrection_alt_l_and_storage_area(self) -> None:
+        out = _run_node_json(
+            """
+            (async () => {
+              const fs = require('fs');
+              const vm = require('vm');
+              const Scanner = require('./browser-extension/text_scanner.js');
+              const contentSrc = fs.readFileSync('./browser-extension/content.js', 'utf8');
+
+              class FakeClassList {
+                constructor() { this._set = new Set(); }
+                add(...cls) { for (const c of cls) this._set.add(c); }
+                remove(...cls) { for (const c of cls) this._set.delete(c); }
+                contains(c) { return this._set.has(c); }
+              }
+
+              class FakeElement {
+                constructor(tag) {
+                  this.tagName = String(tag || 'DIV').toUpperCase();
+                  this.nodeType = 1;
+                  this.children = [];
+                  this.parentElement = null;
+                  this.style = {};
+                  this.classList = new FakeClassList();
+                  this.listeners = new Map();
+                  this.id = '';
+                  this.title = '';
+                  this._textContent = '';
+                  this._className = '';
+                  this.shadowRoot = null;
+                }
+                get className() { return this._className; }
+                set className(v) {
+                  this._className = String(v || '');
+                  this.classList = new FakeClassList();
+                  for (const part of this._className.split(/\\s+/).filter(Boolean)) {
+                    this.classList.add(part);
+                  }
+                }
+                get textContent() { return this._textContent; }
+                set textContent(v) {
+                  this._textContent = String(v || '');
+                  if (this._textContent === '') this.children = [];
+                }
+                get childElementCount() { return this.children.length; }
+                appendChild(child) {
+                  child.parentElement = this;
+                  this.children.push(child);
+                  return child;
+                }
+                contains(node) {
+                  if (node === this) return true;
+                  return this.children.some((c) => c === node || (c.contains && c.contains(node)));
+                }
+                attachShadow() {
+                  this.shadowRoot = new FakeElement('SHADOW-ROOT');
+                  return this.shadowRoot;
+                }
+                addEventListener(type, fn) {
+                  if (!this.listeners.has(type)) this.listeners.set(type, []);
+                  this.listeners.get(type).push(fn);
+                }
+                getBoundingClientRect() {
+                  return { left: 20, top: 20, right: 120, bottom: 40, width: 100, height: 20 };
+                }
+              }
+
+              const docListeners = new Map();
+              const winListeners = new Map();
+              const storageListeners = [];
+              const capturedPayloads = [];
+              let pendingLookupResolve = null;
+
+              const bodyEl = new FakeElement('BODY');
+              const pEl = new FakeElement('P');
+              const textNode = {
+                nodeType: 3,
+                nodeValue: '私は中国人です。',
+                parentElement: pEl,
+              };
+              pEl.children.push(textNode);
+              bodyEl.appendChild(pEl);
+              const docEl = new FakeElement('HTML');
+              docEl.appendChild(bodyEl);
+
+              const documentMock = {
+                documentElement: docEl,
+                body: bodyEl,
+                title: 'Test Page',
+                activeElement: null,
+                createElement: (tag) => new FakeElement(tag),
+                createRange: () => ({
+                  setStart() {},
+                  setEnd() {},
+                  getClientRects: () => [{ left: 0, right: 200, top: 0, bottom: 200 }],
+                  getBoundingClientRect: () => ({ left: 20, top: 20, right: 80, bottom: 40, width: 60, height: 20 }),
+                }),
+                createTreeWalker: () => ({
+                  currentNode: textNode,
+                  previousNode: () => null,
+                  nextNode: () => null,
+                }),
+                caretPositionFromPoint: () => ({ offsetNode: textNode, offset: 2 }),
+                addEventListener: (type, fn) => {
+                  if (!docListeners.has(type)) docListeners.set(type, []);
+                  docListeners.get(type).push(fn);
+                },
+              };
+
+              const windowMock = {
+                location: { href: 'https://example.com/article' },
+                innerWidth: 1280,
+                innerHeight: 800,
+                addEventListener: (type, fn) => {
+                  if (!winListeners.has(type)) winListeners.set(type, []);
+                  winListeners.get(type).push(fn);
+                },
+                getSelection: () => ({
+                  isCollapsed: false,
+                  rangeCount: 1,
+                  toString: () => '中国人',
+                  getRangeAt: () => ({
+                    commonAncestorContainer: pEl,
+                    startContainer: textNode,
+                    startOffset: 2,
+                    endContainer: textNode,
+                    endOffset: 5,
+                    getBoundingClientRect: () => ({ left: 20, top: 20, right: 80, bottom: 40, width: 60, height: 20 }),
+                  }),
+                }),
+              };
+
+              const chromeMock = {
+                storage: {
+                  sync: {},
+                  local: {},
+                  onChanged: { addListener: (fn) => storageListeners.push(fn) },
+                },
+                runtime: {
+                  lastError: null,
+                  onMessage: { addListener: () => {} },
+                  sendMessage: (msg, cb) => {
+                    if (msg.type === 'LAPIS_GET_SETTINGS') {
+                      cb({ ok: true, data: { ...Scanner.DEFAULT_SETTINGS }, storageArea: 'sync' });
+                      return;
+                    }
+                    if (msg.type === 'LAPIS_LOOKUP') {
+                      pendingLookupResolve = cb;
+                      return;
+                    }
+                    if (msg.type === 'LAPIS_CAPTURE') {
+                      capturedPayloads.push(msg.payload);
+                      cb({ ok: true });
+                      return;
+                    }
+                    cb({ ok: true });
+                  },
+                },
+              };
+
+              const timers = new Map();
+              let nextTimerId = 1;
+              const setTimeoutMock = (fn, _ms) => {
+                const id = nextTimerId++;
+                timers.set(id, fn);
+                return id;
+              };
+              const clearTimeoutMock = (id) => {
+                timers.delete(id);
+              };
+
+              const sandbox = {
+                globalThis: null,
+                window: windowMock,
+                document: documentMock,
+                chrome: chromeMock,
+                Node: { TEXT_NODE: 3 },
+                NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
+                LapisTextScanner: Scanner,
+                setTimeout: setTimeoutMock,
+                clearTimeout: clearTimeoutMock,
+                URL,
+                Set,
+                Map,
+                Promise,
+                console,
+              };
+              sandbox.globalThis = sandbox;
+              vm.runInNewContext(contentSrc, sandbox);
+              await new Promise((r) => setImmediate(r));
+
+              const dispatchDoc = (type, evt) => {
+                for (const fn of docListeners.get(type) || []) fn(evt);
+              };
+
+              // 1) Schedule hover debounce timer, then dismiss via Escape -> timer must be cleared
+              dispatchDoc('mousemove', { clientX: 50, clientY: 50, shiftKey: true, target: pEl });
+              const pendingTimersBeforeEsc = timers.size;
+              dispatchDoc('keydown', { key: 'Escape', repeat: false });
+              const pendingTimersAfterEsc = timers.size;
+
+              // 2) Start an in-flight lookup (Shift keydown at lastMouse), dismiss via Escape,
+              //    then resolve stale lookup -> popup must NOT resurrect.
+              dispatchDoc('keydown', { key: 'Shift', repeat: false });
+              const hostEl = docEl.children.find((c) => c.id === 'hiroba-root');
+              const popupEl = hostEl.shadowRoot.children.find((c) => c.className.includes('lm-card'));
+              const visibleWhileLoading = popupEl.classList.contains('lm-visible');
+              dispatchDoc('keydown', { key: 'Escape', repeat: false });
+              const visibleAfterEsc = popupEl.classList.contains('lm-visible');
+
+              // Resolve stale in-flight lookup response after popup was dismissed
+              pendingLookupResolve({
+                ok: true,
+                data: {
+                  query: '中国人',
+                  suggested_reading: 'ちゅうごくじん',
+                  exact_entries: [{ expression: '中国人', reading: 'ちゅうごくじん', dictionary: 'JMdict', glossary_text: ['Chinese person'] }],
+                },
+              });
+              await new Promise((r) => setImmediate(r));
+              const visibleAfterStaleResolve = popupEl.classList.contains('lm-visible');
+
+              // 3) Alt+L shortcut with context sentence sends card_type: 'word_and_sentence'
+              dispatchDoc('keydown', {
+                key: 'l',
+                altKey: true,
+                ctrlKey: false,
+                metaKey: false,
+                repeat: false,
+                preventDefault() {},
+              });
+              await new Promise((r) => setImmediate(r));
+
+              // 4) storage.onChanged from non-matching area ('local' or 'session') must NOT disable sync-backed extension
+              for (const fn of storageListeners) {
+                fn({ enabled: { newValue: false } }, 'session');
+                fn({ enabled: { newValue: false } }, 'local');
+              }
+              dispatchDoc('keydown', {
+                key: 'l',
+                altKey: true,
+                ctrlKey: false,
+                metaKey: false,
+                repeat: false,
+                preventDefault() {},
+              });
+              await new Promise((r) => setImmediate(r));
+
+              // Matching 'sync' area disabling extension blocks subsequent Alt+L
+              for (const fn of storageListeners) {
+                fn({ enabled: { newValue: false } }, 'sync');
+              }
+              dispatchDoc('keydown', {
+                key: 'l',
+                altKey: true,
+                ctrlKey: false,
+                metaKey: false,
+                repeat: false,
+                preventDefault() {},
+              });
+              await new Promise((r) => setImmediate(r));
+
+              console.log(JSON.stringify({
+                pendingTimersBeforeEsc,
+                pendingTimersAfterEsc,
+                visibleWhileLoading,
+                visibleAfterEsc,
+                visibleAfterStaleResolve,
+                captureCount: capturedPayloads.length,
+                firstCapture: capturedPayloads[0] || null,
+              }));
+            })();
+            """
+        )
+        self.assertEqual(out["pendingTimersBeforeEsc"], 1)
+        self.assertEqual(out["pendingTimersAfterEsc"], 0)
+        self.assertTrue(out["visibleWhileLoading"])
+        self.assertFalse(out["visibleAfterEsc"])
+        self.assertFalse(out["visibleAfterStaleResolve"])
+        self.assertEqual(out["captureCount"], 2)
+        self.assertEqual(out["firstCapture"]["card_type"], "word_and_sentence")
+        self.assertEqual(out["firstCapture"]["expression"], "中国人")
+        self.assertEqual(out["firstCapture"]["sentence"], "私は中国人です。")
+
+    def test_english_anki_template_markdown_matches_python_constants(self) -> None:
+        from hiroba.anki.templates import (
+            HIROBA_ENGLISH_BACK_HTML,
+            HIROBA_ENGLISH_CSS,
+            HIROBA_ENGLISH_FRONT_HTML,
+        )
+
+        md_path = REPO_ROOT / "templates" / "hiroba_english_anki_template.md"
+        md_text = md_path.read_text(encoding="utf-8")
+        html_blocks = re.findall(r"```html\n(.*?)\n```", md_text, flags=re.DOTALL)
+        css_blocks = re.findall(r"```css\n(.*?)\n```", md_text, flags=re.DOTALL)
+        self.assertEqual(len(html_blocks), 2)
+        self.assertEqual(len(css_blocks), 1)
+        self.assertEqual(html_blocks[0].strip(), HIROBA_ENGLISH_FRONT_HTML.strip())
+        self.assertEqual(html_blocks[1].strip(), HIROBA_ENGLISH_BACK_HTML.strip())
+        self.assertEqual(css_blocks[0].strip(), HIROBA_ENGLISH_CSS.strip())
+
+
 if __name__ == "__main__":
     unittest.main()

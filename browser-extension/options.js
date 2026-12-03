@@ -7,6 +7,7 @@
 
   const form = document.getElementById("options-form");
   const bridgeUrlInput = document.getElementById("bridge-url");
+  const bridgeTokenInput = document.getElementById("bridge-token");
   const extensionEnabledCheck = document.getElementById("extension-enabled");
   const autoEnableSitesTextarea = document.getElementById("auto-enable-sites");
   const hoverModifierSelect = document.getElementById("hover-modifier");
@@ -39,6 +40,7 @@
   function applyToForm(data) {
     const s = { ...Scanner.DEFAULT_SETTINGS, ...(data || {}) };
     bridgeUrlInput.value = s.bridgeUrl;
+    bridgeTokenInput.value = typeof s.bridgeToken === "string" ? s.bridgeToken : "";
     extensionEnabledCheck.checked = s.enabled !== false;
     autoEnableSitesTextarea.value = Scanner.parseSiteRules(s.autoEnableSites).join("\n");
     const mod = s.hoverModifier === "none" ? "off" : s.hoverModifier;
@@ -78,6 +80,7 @@
     const scanLen = Math.max(6, Math.min(64, Number.parseInt(scanLengthInput.value, 10) || 24));
     const newSettings = {
       bridgeUrl: Scanner.normalizeBridgeUrl(bridgeUrlInput.value),
+      bridgeToken: bridgeTokenInput.value.trim(),
       enabled: extensionEnabledCheck.checked,
       autoEnableSites: Scanner.parseSiteRules(autoEnableSitesTextarea.value),
       hoverModifier: hoverModifierSelect.value,
